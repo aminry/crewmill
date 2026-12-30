@@ -1,3 +1,4 @@
+import { projectHome, readRegistry } from './projects.ts';
 // Reading and writing through the fold. state.json is the single written fold
 // (the collect run writes it); every reader loads it and folds only the log's
 // tail after its offset, so a read is always current (G5 change 3), and a
@@ -110,7 +111,10 @@ function needsOutageBackfill(state: FactoryState): boolean {
   });
 }
 
-type OwnerOptions = Pick<FoldOptions, 'ownerKeys' | 'ownerOrigin'> & {
+type OwnerOptions = Pick<
+  FoldOptions,
+  'ownerKeys' | 'ownerOrigin' | 'ownerProject'
+> & {
   ownerRegistry?: LoadedOwnerKeys;
 };
 
@@ -151,6 +155,21 @@ export function loadRevocationTail(
   return { tail, ownerRevocations };
 }
 
+// The installer launches its collector without a project selector. Resolve
+// the log's registered home even there, including disabled historical logs.
+export function ownerProjectFor(
+  paths: Paths,
+  installation = sharedRoot(paths),
+) {
+  const registry = readRegistry(installation);
+  if (!registry) return '';
+  const entry = registry.projects.find(
+    (p) => projectHome(installation, p) === resolve(paths.root),
+  );
+  if (!entry) throw new Error('This log has no registered project home.');
+  return entry.id;
+}
+
 /** The current state: the snapshot plus every complete line after it. */
 export function current(
   paths: Paths,
@@ -169,11 +188,10 @@ export function current(
   const revoked = loaded?.revoked ?? [];
   const revision = revoked.length ? ownerRegistryDigest(revoked) : undefined;
   const allowLegacyOwnerProof = allowsLegacyOwnerProof(paths);
+  const project = options.ownerProject ?? ownerProjectFor(paths);
   const scope =
     `${PRODUCT_REPO.toLowerCase()}:${allowLegacyOwnerProof}` +
-    (process.env.FACTORY_PROJECT_ID
-      ? ':' + process.env.FACTORY_PROJECT_ID
-      : '');
+    (project ? ':' + project : '');
   if (
     state.owner_log_scope !== scope ||
     state.owner_key_revocations !== revision ||
@@ -198,6 +216,7 @@ export function current(
   return foldTail(state, history.tail, {
     ownerKeys: options.ownerKeys ?? options.ownerRegistry?.keys,
     ownerOrigin: options.ownerOrigin,
+    ownerProject: project,
     ownerRevocations: history.ownerRevocations,
     allowLegacyOwnerProof,
   });
@@ -208,7 +227,11 @@ function foldTail(
   tail: ReturnType<typeof readTail>,
   options: Pick<
     FoldOptions,
-    'ownerKeys' | 'ownerOrigin' | 'ownerRevocations' | 'allowLegacyOwnerProof'
+    | 'ownerKeys'
+    | 'ownerOrigin'
+    | 'ownerProject'
+    | 'ownerRevocations'
+    | 'allowLegacyOwnerProof'
   >,
 ) {
   foldLines(
@@ -269,10 +292,12 @@ export function recordBatch(
   return withLock(
     paths.lock,
     () => {
+      const project = options.ownerProject ?? ownerProjectFor(paths);
       const state = current(paths, {
         ownerRegistry: options.ownerRegistry,
         ownerKeys: options.ownerKeys ?? options.ownerRegistry?.keys,
         ownerOrigin: options.ownerOrigin,
+        ownerProject: project,
       });
       const batch = decide(state);
       if ('skip' in batch)
@@ -307,6 +332,7 @@ export function recordBatch(
           line: state.log_lines + index + 1,
           ownerKeys: options.ownerKeys ?? options.ownerRegistry?.keys,
           ownerOrigin: options.ownerOrigin,
+          ownerProject: project,
           allowLegacyOwnerProof: allowsLegacyOwnerProof(paths),
         });
         if (ignored.length)

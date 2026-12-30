@@ -236,6 +236,7 @@ export interface FoldOptions {
   allowLegacyOwnerProof?: boolean;
   /** Optional configured tailnet origin to enforce alongside the event's origin. */
   ownerOrigin?: string;
+  ownerProject?: string;
   /** Optional callback receiving every problem without the 50-entry recent cap. */
   onProblem?: (
     kind: 'malformed' | 'ignored',
@@ -340,6 +341,7 @@ export function foldLines(
       ownerKeys: getOwnerKeys,
       ownerRevocations: options.ownerRevocations,
       ownerOrigin: options.ownerOrigin,
+      ownerProject: options.ownerProject,
       allowLegacyOwnerProof: options.allowLegacyOwnerProof,
     })) {
       problem(state, 'ignored', line, reason);
@@ -550,6 +552,12 @@ export function applyEvent(
       const passkey = event.fields!.passkey as PasskeyField;
       if (
         passkey.batch &&
+        requiresVerifiedAnswer(existing.id, existing.fields.approval)
+      )
+        return ['this question requires separate owner confirmation'];
+
+      if (
+        passkey.batch &&
         Date.parse(event.ts) >= Date.parse(passkey.expires_at)
       )
         return ['expired owner answer batch'];
@@ -605,6 +613,7 @@ export function applyEvent(
           : (options.ownerKeys ?? loadOwnerKeysFromGit().keys);
       const checked = verifyPasskeyAssertion(passkey, payload, keys, {
         expectedOrigin: options.ownerOrigin,
+        expectedProject: options.ownerProject,
       });
       if (!checked.ok)
         return [

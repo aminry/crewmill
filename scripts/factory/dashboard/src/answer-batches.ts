@@ -1,8 +1,10 @@
+import { refusalLogger } from './answers.ts';
 import {
   canonicalJson,
   challengeBytes,
   encodeBase64Url,
   MAX_BATCH,
+  MAX_BATCH_BYTES,
   randomNonce,
   type AnswerBatch,
   type AskChallengePayload,
@@ -11,19 +13,27 @@ import { stamp } from '../../schema.ts';
 import { CHALLENGE_TTL_MS, MAX_CHALLENGES, type ApiResult } from './answers.ts';
 import type { DashboardProject } from './http.ts';
 
-function refuse(error: string, status = 400): ApiResult {
-  return { status, body: { error } };
-}
-
 /** Only this process holds unspent nonces. Workers receive trusted IPC messages. */
 export class AnswerBatches {
   private readonly pending = new Map<string, AnswerBatch>();
   private readonly projects: readonly DashboardProject[];
-  constructor(projects: readonly DashboardProject[]) {
+  private readonly now: () => number;
+  readonly log: ReturnType<typeof refusalLogger>;
+  constructor(
+    projects: readonly DashboardProject[],
+    now = Date.now,
+    log = refusalLogger(now),
+  ) {
+    this.now = now;
+    this.log = log;
     this.projects = projects;
   }
 
   async challenge(origin: string, raw: unknown): Promise<ApiResult> {
+    const refuse = (reason: string, status = 400): ApiResult => {
+      this.log('/api/ask/batch/challenge', status, 'batch challenge refused');
+      return { status, body: { error: reason } };
+    };
     const drafts = (raw as { items?: unknown })?.items;
     if (!Array.isArray(drafts) || !drafts.length || drafts.length > MAX_BATCH)
       return refuse(`Choose between 1 and ${MAX_BATCH} answers.`);
@@ -31,7 +41,7 @@ export class AnswerBatches {
     const seen = new Set<string>();
     const nonce = randomNonce();
     // Keep the time spent building the list inside the signed lifetime.
-    const expires_at = stamp(new Date(Date.now() + CHALLENGE_TTL_MS));
+    const expires_at = stamp(new Date(this.now() + CHALLENGE_TTL_MS));
     let credentials: string[] | undefined;
     for (const draft of drafts) {
       if (
@@ -42,9 +52,7 @@ export class AnswerBatches {
       )
         return refuse('Invalid draft.');
 
-      const routes = this.projects.find(
-        (p) => p.id === draft?.project,
-      )?.answers;
+      const routes = this.projects.find((p) => p.id === draft.project)?.answers;
       if (!routes?.prepare || routes.origin !== origin)
         return refuse('Project unavailable.', 403);
       const key = JSON.stringify([draft.project, draft.ask]);
@@ -52,12 +60,19 @@ export class AnswerBatches {
       seen.add(key);
       // Each worker reads its own fold. Only the ordered, reviewed cards
       // may be bundled, including options in their original order.
-      const result = await routes.prepare(draft);
-      if (result.status !== 200)
+      let result: ApiResult;
+      try {
+        result = await routes.prepare(draft);
+      } catch {
+        return refuse('Could not read a project. Try again.', 503);
+      }
+      if (result.status !== 200) {
+        this.log('/api/ask/batch/challenge', result.status, 'draft refused');
         return {
           status: result.status,
           body: { ...result.body, index: items.length },
         };
+      }
       const item = result.body.payload as AskChallengePayload;
       if (
         item.ask !== draft.ask ||
@@ -70,7 +85,8 @@ export class AnswerBatches {
         item.answer !== draft.answer ||
         item.answer_text !== draft.answer_text ||
         item.note !== draft.note
-      )
+      ) {
+        this.log('/api/ask/batch/challenge', 409, 'stale draft');
         return {
           status: 409,
           body: {
@@ -78,16 +94,17 @@ export class AnswerBatches {
             error: 'Question or answer changed. Review it again.',
           },
         };
+      }
       const ids = result.body.allowCredentials as string[];
       credentials = credentials?.filter((id) => ids.includes(id)) ?? ids;
       items.push({ ...item, project: draft.project, nonce });
     }
     if (!credentials?.length) return refuse('No common owner passkey.', 403);
-    if (Date.now() >= Date.parse(expires_at))
+    if (this.now() >= Date.parse(expires_at))
       return refuse('Challenge expired.', 410);
     for (const item of items) item.expires_at = expires_at;
     const batch: AnswerBatch = { v: 3, origin, nonce, expires_at, items };
-    if (Buffer.byteLength(canonicalJson(batch)) > 48 * 1024)
+    if (Buffer.byteLength(canonicalJson(batch)) > MAX_BATCH_BYTES)
       return refuse('The list is too long. Confirm fewer answers.', 413);
     while (this.pending.size >= MAX_CHALLENGES)
       this.pending.delete(this.pending.keys().next().value!);
@@ -98,7 +115,7 @@ export class AnswerBatches {
         nonce,
         challenge: encodeBase64Url(challengeBytes(batch)),
         rpId: new URL(origin).hostname,
-        timeoutMs: Date.parse(expires_at) - Date.now(),
+        timeoutMs: Date.parse(expires_at) - this.now(),
         allowCredentials: credentials,
         batch,
       },
@@ -106,6 +123,10 @@ export class AnswerBatches {
   }
 
   async answer(origin: string, raw: unknown): Promise<ApiResult> {
+    const refuse = (reason: string, status = 400): ApiResult => {
+      this.log('/api/ask/batch/answer', status, 'batch response refused');
+      return { status, body: { error: reason } };
+    };
     const body = raw as {
       nonce: string;
       batch: AnswerBatch;
@@ -116,7 +137,7 @@ export class AnswerBatches {
     const batch = this.pending.get(body.nonce);
     if (!batch) return refuse('Challenge unknown or already used.');
     this.pending.delete(batch.nonce);
-    if (Date.now() >= Date.parse(batch.expires_at))
+    if (this.now() >= Date.parse(batch.expires_at))
       return refuse('Challenge expired.', 410);
     if (
       batch.origin !== origin ||
@@ -134,6 +155,12 @@ export class AnswerBatches {
           index,
           assertion: body.assertion,
         });
+        if (result?.status !== 200)
+          this.log(
+            '/api/ask/batch/answer',
+            result?.status ?? 503,
+            'item refused',
+          );
         results.push(
           result?.status === 200
             ? { ok: true }
@@ -143,6 +170,7 @@ export class AnswerBatches {
               },
         );
       } catch {
+        this.log('/api/ask/batch/answer', 503, 'worker unavailable');
         results.push({
           error: 'Could not verify the result. Refresh before retrying.',
         });

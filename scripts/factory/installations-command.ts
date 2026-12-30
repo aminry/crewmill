@@ -1,6 +1,3 @@
-import { ownerDashboardUrl } from './dashboard/src/config.ts';
-import { FACTORY_PATHS } from './project.ts';
-import { pathsWithName } from './installation.ts';
 // `crewmill installations`: the separate installations on this Mac, and the way
 // to run a command in one of them (installation.ts says what an installation is).
 //
@@ -25,7 +22,9 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { commandNames, InstallationError } from './installation.ts';
+import { installationDashboardUrl } from './dashboard/src/owner-address.ts';
+import { FACTORY_CONFIG } from './project-bootstrap.ts';
+import { commandNames, InstallationError, withName } from './installation.ts';
 import {
   DEFAULT_PORTS,
   defaultHome,
@@ -185,19 +184,17 @@ export function installationsCommand(
       if (json) deps.out(JSON.stringify(rows, null, 2));
       else
         for (const row of rows) {
-          const paths =
+          const active =
+            row.name === (deps.env.FACTORY_INSTALLATION || 'default');
+          const folder =
             row.name === 'default'
-              ? FACTORY_PATHS
-              : pathsWithName(FACTORY_PATHS, row.name);
-          const url = ownerDashboardUrl(
-            {
-              FACTORY_INSTALLATION_HOME: row.home,
-              FACTORY_DASHBOARD_CONFIG: join(deps.home, paths.dashboardConfig),
-              FACTORY_PROJECT_ID: deps.env.FACTORY_PROJECT_ID,
-            },
-            deps.home,
+              ? (legacyInstallationIfValid()?.configDir ?? FACTORY_CONFIG)
+              : withName(FACTORY_CONFIG, row.name);
+          const url = installationDashboardUrl(
+            join(deps.home, folder, 'dashboard.json'),
+            row.home,
+            active ? deps.env.FACTORY_PROJECT_ID : undefined,
           );
-
           deps.out(
             `${row.name.padEnd(12)} ${row.home}  dashboard ${url ?? `http://127.0.0.1:${row.port}/`}  ${row.commands.join(', ')}${row.present ? '' : '  (no home yet)'}`,
           );

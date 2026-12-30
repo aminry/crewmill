@@ -414,18 +414,6 @@ try {
       (await cdp.send('WebAuthn.getCredentials', { authenticatorId }))
         .credentials[0]!.signCount;
 
-    // The production project workers get this binding before module load.
-    // Run their synchronous handlers in the matching scope on disposable logs.
-    function asProject<T>(id: string, run: () => T) {
-      const previous = process.env.FACTORY_PROJECT_ID;
-      process.env.FACTORY_PROJECT_ID = id;
-      try {
-        return run();
-      } finally {
-        if (previous === undefined) delete process.env.FACTORY_PROJECT_ID;
-        else process.env.FACTORY_PROJECT_ID = previous;
-      }
-    }
     const homes = ['planning', 'operations'].map((id) => {
       const home = join(scratch, 'batch-' + id);
       mkdirSync(home);
@@ -448,8 +436,9 @@ try {
         logs.log,
         questions.map((q) => JSON.stringify(q)).join('\n') + '\n',
       );
-      asProject(id, () => writeSnapshot(logs, new Date(now)));
+      writeSnapshot(logs, new Date(now), { ownerProject: id });
       const worker = new Answers({
+        project: id,
         paths: logs,
         origin,
         loadKeys,
@@ -470,8 +459,8 @@ try {
           recordRefusal: () => undefined,
           issueChallenge: worker.issueChallenge.bind(worker),
           submitAnswer: worker.submitAnswer.bind(worker),
-          prepare: (body: unknown) => asProject(id, () => worker.prepare(body)),
-          commit: (body: unknown) => asProject(id, () => worker.commit(body)),
+          prepare: (body: unknown) => worker.prepare(body),
+          commit: (body: unknown) => worker.commit(body),
         },
       };
     });
@@ -549,12 +538,11 @@ try {
             'each answer retains all three items',
           );
           const replay = emptyState();
-          asProject(home.id, () =>
-            foldLines(replay, [...opened, line], {
-              ownerKeys: registeredKeys,
-              ownerOrigin: origin,
-            }),
-          );
+          foldLines(replay, [...opened, line], {
+            ownerProject: home.id,
+            ownerKeys: registeredKeys,
+            ownerOrigin: origin,
+          });
           assert(
             replay.subjects[event.subject]?.state === 'resolved',
             'independent replay verifies the item',

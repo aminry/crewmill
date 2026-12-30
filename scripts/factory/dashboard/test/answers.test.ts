@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
@@ -10,7 +10,14 @@ import { issueAnswerContext } from '../../issue-decisions.ts';
 import { slotIssues } from '../../task-runner.ts';
 import { factoryPaths } from '../../log.ts';
 import { notifyDecision } from '../../decision-notice.ts';
-import { decodeBase64Url } from '../../passkey.ts';
+import {
+  passkeyFieldProblem,
+  decodeBase64Url,
+  encodeBase64Url,
+  challengeBytes,
+  type AskChallengePayload,
+} from '../../passkey.ts';
+import { stamp } from '../../schema.ts';
 import { current, writeSnapshot } from '../../state.ts';
 import { Answers } from '../src/answers.ts';
 import { createDashboard, type Dashboard } from '../src/http.ts';
@@ -169,6 +176,7 @@ async function setup(
   const askerNotices: string[] = [];
   const refusals: string[] = [];
   const answers = new Answers({
+    project: opts.batchProject,
     ...(opts.currentGoal ? { currentGoal: opts.currentGoal } : {}),
     paths,
     origin: ORIGIN,
@@ -217,6 +225,9 @@ async function setup(
     now: () => clock,
   });
   const dashboard = createDashboard({
+    batchNow: () => clock,
+    batchRefusal: answers.recordRefusal,
+
     ...(opts.batchProject
       ? { projects: [{ id: opts.batchProject, store, answers }] }
       : { store, answers }),
@@ -273,7 +284,7 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
   test('one confirmation signs the exact list, consumes the nonce and resolves the remaining open questions', async () => {
     let revoked = false;
     const t = await setup({
-      batchProject: process.env.FACTORY_PROJECT_ID,
+      batchProject: 'planning',
       revoked: () => revoked,
       useWallTime: true,
     });
@@ -289,8 +300,8 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
       );
       return { status: response.status, ...JSON.parse(response.body) };
     };
-    const state = current(t.paths);
-    const project = process.env.FACTORY_PROJECT_ID ?? '';
+    const state = current(t.paths, { ownerProject: 'planning' });
+    const project = 'planning';
     const items = [
       ['fleet-routing', '1'],
       ['ack-notice', 'ack'],
@@ -308,12 +319,44 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
         note: 'Reviewed',
       };
     });
+    for (const edit of [
+      { question: 'Different?' },
+      {
+        options: [
+          ...(items[0]!.options as { id: string; label: string }[]),
+        ].reverse(),
+      },
+      { instance: 100 },
+      { issue: '12345' },
+    ]) {
+      const stale = await post('challenge', {
+        items: [items[1], { ...items[0], ...edit }],
+      });
+      expect(stale).toMatchObject({ status: 409, index: 1 });
+    }
     expect(
       (await post('challenge', { items: Array(13).fill(items[0]) })).status,
     ).toBe(400);
     expect(
       (await post('challenge', { items: [items[0], items[0]] })).status,
     ).toBe(400);
+    expect(
+      (
+        await post('challenge', {
+          items: [{ ...items[0], project: 'missing' }],
+        })
+      ).status,
+    ).toBe(403);
+    for (let trial = 0; trial < 15; trial++) {
+      expect(
+        (await post('answer', { nonce: 'untrusted-value-' + trial })).status,
+      ).toBe(400);
+    }
+    expect(
+      t.refusals.filter((line) => line.includes('/api/ask/batch/answer'))
+        .length,
+    ).toBeLessThanOrEqual(5);
+    expect(t.refusals.join(' ')).not.toContain('untrusted-value');
     for (const change of [
       'mutate',
       'append',
@@ -351,9 +394,17 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
         nonce: ticket.nonce,
         assertion,
       });
-      expect(
-        result.results.every((r: { error?: string }) => Boolean(r.error)),
-      ).toBe(true);
+      if (reason === 'expired') {
+        expect(result).toMatchObject({
+          status: 410,
+          error: expect.stringMatching(/expired/i),
+        });
+      } else {
+        expect(result.status).toBe(200);
+        expect(
+          result.results.every((r: { error?: string }) => Boolean(r.error)),
+        ).toBe(true);
+      }
       expect(readFileSync(t.paths.log, 'utf8').trim().split('\n')).toHaveLength(
         4,
       );
@@ -384,11 +435,53 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     expect((await post('answer', proof)).status).toBe(400);
     const lines = readFileSync(t.paths.log, 'utf8').trim().split('\n');
     expect(lines).toHaveLength(7);
+    expect(
+      t.refusals.some((line) => line.includes('/api/ask/batch/challenge')),
+    ).toBe(true);
+    expect(
+      t.refusals.some((line) => line.includes('/api/ask/batch/answer')),
+    ).toBe(true);
+    expect(t.refusals.length).toBeLessThanOrEqual(10);
+    expect(t.refusals.join(' ')).not.toContain('Reviewed');
+    // A collector starts without the routing variables. Rebuild from the
+    // registry at the log root, even after dropping the worker snapshot.
+    unlinkSync(t.paths.state);
+    writeFileSync(
+      join(t.paths.root, 'projects.json'),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          { id: project, repo: PRODUCT_REPO, home: '.', enabled: true },
+        ],
+      }),
+    );
+    const registry = join(t.paths.root, 'projects.json');
+    const installation = JSON.parse(readFileSync(registry, 'utf8'));
+    const collector = writeSnapshot(t.paths, new Date(), {
+      ownerKeys: [t.key.ownerKey],
+      ownerOrigin: ORIGIN,
+    });
+    expect(collector.subjects['ask:' + items[0]!.ask]!.state).toBe('resolved');
+    expect(
+      current(t.paths, { ownerKeys: [t.key.ownerKey], ownerOrigin: ORIGIN })
+        .owner_log_scope,
+    ).toBe(collector.owner_log_scope);
+    // A different registry binding must invalidate the snapshot and fail
+    // verification even though the product and identical log bytes remain.
+    installation.projects[0].id = 'operations';
+    writeFileSync(registry, JSON.stringify(installation));
+    const moved = current(t.paths, {
+      ownerKeys: [t.key.ownerKey],
+      ownerOrigin: ORIGIN,
+    });
+    expect(moved.subjects['ask:' + items[0]!.ask]!.state).toBe('open');
+    expect(moved.owner_log_scope).not.toBe(collector.owner_log_scope);
     const replay = (list: string[]) => {
       const folded = emptyState();
       foldLines(folded, list, {
         ownerKeys: [t.key.ownerKey],
         ownerOrigin: ORIGIN,
+        ownerProject: project,
       });
       return folded;
     };
@@ -397,7 +490,29 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
       const isolated = [...lines.slice(0, 4), line];
       expect(replay(isolated).subjects[event.subject]!.state).toBe('resolved');
       expect(event.fields.passkey.batch).toEqual(proof.batch);
+      const foreign = emptyState();
+      foldLines(foreign, isolated, {
+        ownerKeys: [t.key.ownerKey],
+        ownerProject: 'operations',
+        ownerOrigin: ORIGIN,
+      });
+      expect(foreign.subjects[event.subject]!.state).toBe('open');
+      const twice = replay([...isolated, line]);
+      expect(twice.subjects[event.subject]!.state).toBe('resolved');
+      expect(twice.problems.ignored).toBeGreaterThan(0);
       for (const change of [
+        'version',
+        'extra',
+        'unknown',
+        'opening',
+        'question',
+        'options',
+        'kind',
+        'answer',
+        'other',
+        'note',
+        'issue',
+        'oversize',
         'project',
         'repo',
         'reorder',
@@ -410,6 +525,35 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
       ]) {
         const copy = structuredClone(event);
         const batch = copy.fields.passkey.batch;
+        if (change === 'version') batch.v = 2;
+        if (change === 'extra') batch.unknown = true;
+        if (change === 'unknown') batch.items[0].junk = 'unexpected';
+        if (change === 'opening') batch.items[0].instance = false;
+        if (change === 'question') batch.items[0].question = {};
+        if (change === 'options') batch.items[0].options[0].label = 42;
+        if (change === 'kind') batch.items[1].answer_kind = 'device';
+        if (change === 'answer') batch.items[0].answer = null;
+        if (change === 'other') batch.items[0].answer_text = 33;
+        if (change === 'note') batch.items[0].note = [];
+        if (change === 'issue') batch.items[0].issue = {};
+        if (change === 'oversize') batch.items[0].note = 'x'.repeat(50 * 1024);
+        if (
+          [
+            'version',
+            'extra',
+            'unknown',
+            'opening',
+            'question',
+            'options',
+            'kind',
+            'answer',
+            'other',
+            'note',
+            'issue',
+            'oversize',
+          ].includes(change)
+        )
+          expect(passkeyFieldProblem(copy.fields.passkey), change).toBeTruthy();
         if (change === 'project') batch.items[0].project = 'unrelated';
         if (change === 'repo') batch.items[0].repository = 'sample/another';
         if (change === 'reorder') batch.items.reverse();
@@ -419,6 +563,7 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
         if (change === 'expired') copy.ts = batch.expires_at;
         const state = emptyState();
         foldLines(state, [...lines.slice(0, 4), JSON.stringify(copy)], {
+          ownerProject: project,
           ownerKeys: change === 'revocation' ? [] : [t.key.ownerKey],
           ownerOrigin:
             change === 'origin' ? 'https://another.example.com' : ORIGIN,
@@ -427,6 +572,118 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
       }
     }
   });
+
+  test('goal and approval questions require separate confirmation even with a correctly signed list', async () => {
+    const goal = 'goal-41-aaaaaaaaaaaa';
+    const t = await setup({ goal, currentGoal: () => true });
+    const history = readFileSync(t.paths.log, 'utf8').trim().split('\n');
+    const open = current(t.paths);
+    const root = await t.answers.prepare({ ask: 'ack-notice', answer: 'ack' });
+    expect(root.status).toBe(200);
+    for (const slug of [goal, 'prod-deploy']) {
+      const subject = open.subjects['ask:' + slug]!;
+      const fields = subject.fields;
+      const item = {
+        ...(root.body.payload as AskChallengePayload),
+        project: '',
+        ask: slug,
+        instance: fields.ask_instance as number,
+        question: fields.question as string,
+        options: fields.options as { id: string; label: string }[],
+        answer_kind: 'choice' as const,
+        answer: '1',
+      };
+      const blocked = await httpCall(
+        t.ports.tailnet,
+        '/api/ask/batch/challenge',
+        {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify({ items: [item] }),
+        },
+      );
+      expect(blocked.status).toBe(403);
+      const batch = {
+        v: 3 as const,
+        origin: item.origin,
+        nonce: item.nonce,
+        expires_at: item.expires_at,
+        items: [item],
+      };
+      const assertion = makeAssertion(
+        t.key,
+        encodeBase64Url(challengeBytes(batch)),
+      );
+      const result = t.answers.commit({ batch, index: 0, assertion });
+      expect(result.status).toBe(403);
+      const forged = {
+        v: 1,
+        ts: stamp(new Date(Date.parse(batch.expires_at) - 60_000)),
+        by: 'owner:' + t.key.ownerKey.device,
+        op: 'resolve',
+        subject: 'ask:' + slug,
+        fields: {
+          answer: '1',
+          passkey: {
+            ...assertion,
+            batch,
+            repository: item.repository,
+            nonce: batch.nonce,
+            origin: ORIGIN,
+            expires_at: batch.expires_at,
+          },
+        },
+      };
+      const replay = emptyState();
+      foldLines(replay, [...history, JSON.stringify(forged)], {
+        ownerKeys: [t.key.ownerKey],
+        ownerOrigin: ORIGIN,
+      });
+      expect(replay.subjects[forged.subject]!.state).toBe('open');
+      expect(JSON.stringify(replay.problems)).toMatch(/separate|approval/i);
+    }
+    expect(readFileSync(t.paths.log, 'utf8').trim().split('\n')).toEqual(
+      history,
+    );
+  });
+
+  test.each(['batch/challenge', 'batch/answer'])(
+    'batch listener and header checks for %s',
+    async (route) => {
+      const t = await setup();
+      const post = (port: number, headers: Record<string, string>) =>
+        httpCall(port, '/api/ask/' + route, {
+          method: 'POST',
+          headers,
+          body: '{}',
+        });
+      expect((await post(t.ports.local, t.tailnetHeaders)).status).toBe(405);
+      expect(
+        (
+          await post(t.ports.tailnet, {
+            ...t.tailnetHeaders,
+            Origin: 'https://untrusted.example',
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await post(t.ports.tailnet, {
+            ...t.tailnetHeaders,
+            'Tailscale-User-Login': 'other@example.net',
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await post(t.ports.tailnet, {
+            ...t.tailnetHeaders,
+            'Content-Type': 'text/plain',
+          })
+        ).status,
+      ).toBe(415);
+    },
+  );
 
   test.each([
     ['moved', 409, 'open', 1],

@@ -29,14 +29,25 @@ import {
   type PasskeyField,
   type WebAuthnAssertion,
 } from '../../passkey.ts';
-import { type AskOption, stamp, textProblem } from '../../schema.ts';
-import { current, record, writeSnapshot } from '../../state.ts';
+import {
+  type AskOption,
+  stamp,
+  textProblem,
+  requiresVerifiedAnswer,
+} from '../../schema.ts';
+import {
+  current,
+  record,
+  writeSnapshot,
+  ownerProjectFor,
+} from '../../state.ts';
 
 export const CHALLENGE_TTL_MS = 2 * 60_000;
 export const MAX_CHALLENGES = 20;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 export interface AnswersOptions {
+  project?: string;
   currentGoal?: (slug: string, question: string) => boolean;
   paths: Paths;
   /** Configured tailnet HTTPS origin, e.g. `https://mac.example.ts.net:8445`. */
@@ -104,6 +115,7 @@ export class Answers implements AnswerRoutes {
   readonly origin: string;
   readonly rpId: string;
   private readonly paths: Paths;
+  private readonly project: string;
   private readonly loadKeys: () => LoadedOwnerKeys;
   private readonly notifyResolved?: AnswersOptions['notifyResolved'];
   private readonly logSink: (line: string) => void;
@@ -124,6 +136,7 @@ export class Answers implements AnswerRoutes {
     this.origin = parsed.origin;
     this.rpId = parsed.hostname;
     this.paths = options.paths;
+    this.project = options.project ?? ownerProjectFor(options.paths);
     this.loadKeys = options.loadKeys ?? (() => loadOwnerKeysFromGit());
     this.notifyResolved = options.notifyResolved;
     this.logSink = options.logRefusal ?? ((line) => console.error(line));
@@ -158,7 +171,7 @@ export class Answers implements AnswerRoutes {
       return fail(400, 'Expected a JSON object.');
     const body = raw as Record<string, unknown>;
     const ask = typeof body.ask === 'string' ? body.ask.trim() : '';
-    if (preparing && /^goal-\d+-[a-f0-9]{12}$/.test(ask))
+    if (preparing && requiresVerifiedAnswer(ask, undefined))
       return fail(403, 'Confirm this design separately.');
     if (!SLUG.test(ask)) return fail(400, 'Invalid ask slug.');
     if (typeof body.answer !== 'string' || !body.answer.trim())
@@ -191,6 +204,7 @@ export class Answers implements AnswerRoutes {
     const state = current(this.paths, {
       ownerRegistry: loaded,
       ownerOrigin: this.origin,
+      ownerProject: this.project,
     });
     const subject = state.subjects[`ask:${ask}`];
     if (!subject || subject.state !== 'open')
@@ -290,10 +304,26 @@ export class Answers implements AnswerRoutes {
       index: number;
       assertion: unknown;
     };
+    if (
+      !batch ||
+      batch.v !== 3 ||
+      !Array.isArray(batch.items) ||
+      !Number.isSafeInteger(index) ||
+      !batch.items[index]
+    )
+      return {
+        status: 400,
+        body: { error: 'Invalid answer list or position.' },
+      };
     const { project, ...payload } = batch.items[index]!;
+    if (requiresVerifiedAnswer(payload.ask, undefined))
+      return {
+        status: 403,
+        body: { error: 'Confirm this design separately.' },
+      };
     if (
       batch.origin !== this.origin ||
-      project !== (process.env.FACTORY_PROJECT_ID ?? '') ||
+      project !== this.project ||
       payload.repository !== PRODUCT_REPO.toLowerCase()
     )
       return { status: 403, body: { error: 'Wrong project or repository.' } };
@@ -341,6 +371,8 @@ export class Answers implements AnswerRoutes {
     // One-use: remove immediately before any check so replay always fails.
     this.challenges.delete(nonce);
 
+    if (pending.batch && requiresVerifiedAnswer(ask, undefined))
+      return fail(403, 'Confirm this design separately.');
     const nowMs = this.now();
     if (nowMs > pending.expiresAtMs) return fail(410, 'Challenge expired.');
 
@@ -395,6 +427,7 @@ export class Answers implements AnswerRoutes {
         loaded.keys,
         {
           expectedOrigin: this.origin,
+          expectedProject: this.project,
           expectedRpId: this.rpId,
         },
       );
@@ -422,6 +455,13 @@ export class Answers implements AnswerRoutes {
         if (subject.fields.for !== 'owner') {
           refusalStatus = 403;
           return { refuse: 'This ask is not addressed to the owner.' };
+        }
+        if (
+          pending.batch &&
+          requiresVerifiedAnswer(ask, subject.fields.approval)
+        ) {
+          refusalStatus = 403;
+          return { refuse: 'This answer requires separate confirmation.' };
         }
         if (subject.fields.approval !== undefined) {
           refusalStatus = 403;
@@ -476,6 +516,7 @@ export class Answers implements AnswerRoutes {
           loaded.keys,
           {
             expectedOrigin: this.origin,
+            expectedProject: this.project,
             expectedRpId: this.rpId,
           },
         );
@@ -501,6 +542,7 @@ export class Answers implements AnswerRoutes {
         now: () => new Date(pending.batch ? this.now() : nowMs),
         ownerRegistry: loaded,
         ownerOrigin: this.origin,
+        ownerProject: this.project,
       },
     );
 
@@ -510,6 +552,7 @@ export class Answers implements AnswerRoutes {
       writeSnapshot(this.paths, new Date(nowMs), {
         ownerRegistry: loaded,
         ownerOrigin: this.origin,
+        ownerProject: this.project,
       });
     } catch {
       // Event is already durably written to events.jsonl; collector will refresh snapshot.

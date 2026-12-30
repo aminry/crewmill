@@ -80,6 +80,8 @@ export interface DashboardProject {
 }
 
 export interface DashboardOptions {
+  batchNow?: () => number;
+  batchRefusal?: AnswerRoutes['recordRefusal'];
   /** Keep the listening process free while each project builds its views. */
   background?: boolean;
   /** The one project of a single-project factory; with `projects` it is not given. */
@@ -203,7 +205,11 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   const ids = new Set(projects.map(({ id }) => id));
   if (ids.size !== projects.length)
     throw new Error('the dashboard’s project ids must differ');
-  const batches = new AnswerBatches(projects);
+  const batches = new AnswerBatches(
+    projects,
+    options.batchNow,
+    options.batchRefusal,
+  );
   const hasAnswers = projects.some(({ answers }) => answers);
   const deviceRefusal = refusalLogger();
   const files = new Map<string, { body: Buffer; etag: string }>();
@@ -1146,7 +1152,9 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     pathname: string,
   ): PasskeyTarget => ({
     origin: answers.origin,
-    refuse: answers.recordRefusal.bind(answers),
+    refuse: pathname.startsWith('/api/ask/batch/')
+      ? batches.log
+      : answers.recordRefusal.bind(answers),
     limit: pathname.startsWith('/api/ask/batch/') ? 64 * 1024 : BODY_LIMIT,
     unavailable:
       'Owner passkey state could not be verified. Check the `crewmill doctor` report.',
