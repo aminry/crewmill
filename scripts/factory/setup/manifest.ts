@@ -150,5 +150,12 @@ export async function convert(code: string) {
   delete result.webhook_secret;
   delete result.pem;
   verifySettings(result);
-  return { pem, id, slug, owner, permissions, events };
+  return {
+    pem: Buffer.from(pem) as Buffer | string,
+    id,
+    slug,
+    owner,
+    permissions,
+    events,
+  };
 }

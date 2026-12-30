@@ -32,7 +32,8 @@ export function missingProtection(
         (path) =>
           path.startsWith('.github/workflows/') ||
           path.startsWith('scripts/ci/') ||
-          (path.startsWith('scripts/factory/') &&
+          ((path.startsWith('scripts/factory/') ||
+            path.startsWith('scripts/train/')) &&
             !path.includes('/test/') &&
             !path.endsWith('.test.ts')) ||
           path.startsWith('harness/') ||

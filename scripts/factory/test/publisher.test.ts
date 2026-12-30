@@ -486,7 +486,8 @@ function fresh() {
     'upload ' + f.repo,
     'verify',
   ];
-  const appData = { ...app, owner: { ...owner }, pem: 'sensitive-material' };
+  const material = Buffer.from('sensitive-material');
+  const appData = { ...app, owner: { ...owner }, pem: material };
   const install = {
     app_id: 42,
     account: owner,
@@ -511,9 +512,13 @@ function fresh() {
     tree: [
       { path: '.github/workflows/review-gates.yml' },
       { path: 'scripts/factory/queue.ts' },
+      { path: 'scripts/train/fixed-issues.ts' },
     ],
   };
+  const cancel = new AbortController();
   const state = {
+    interrupt: '',
+    keyReads: 0,
     failKey: false,
     configured: false,
     existing: false,
@@ -523,12 +528,7 @@ function fresh() {
     afterUpload: () => {},
     afterInstall: () => {},
   };
-  const run: Runner = (cmd, args, options) => {
-    if (args[0] === 'secret') {
-      writes.push(args);
-      uploaded = !state.failKey && options?.input === 'sensitive-material';
-      return { code: uploaded ? 0 : 1, stdout: '', stderr: '' };
-    }
+  const run: Runner = (cmd, args) => {
     if (args.includes('POST')) {
       writes.push(args);
       id = true;
@@ -546,6 +546,7 @@ function fresh() {
         return { ...f.variable, value: '17' };
       if (path.includes('/git/trees/')) return tree;
       if (path.endsWith('/secrets')) {
+        if (writes.length) state.keyReads++;
         const present = uploaded || state.configured;
         return { total_count: +present, secrets: present ? [f.secret] : [] };
       }
@@ -570,6 +571,16 @@ function fresh() {
     return { code: 0, stdout: JSON.stringify(read()), stderr: '' };
   };
   const flow = {
+    uploadKey: async (args: string[], key: Buffer, signal?: AbortSignal) => {
+      writes.push(args);
+      uploaded =
+        !state.failKey && key.equals(Buffer.from('sensitive-material'));
+      if (state.interrupt === 'during') {
+        cancel.abort();
+        expect(signal?.aborted).toBe(true);
+      }
+      return uploaded;
+    },
     register: async () => 'temporary-code',
     convert: async () => appData,
     jwt: () => 'ephemeral',
@@ -592,6 +603,10 @@ function fresh() {
       run,
       [f.repo, passing, failing],
       async (prompt) => {
+        if (prompt.startsWith('Type upload') && state.interrupt === 'before') {
+          cancel.abort();
+          cancel.signal.throwIfAborted();
+        }
         const answer = answers.shift()!;
         if (prompt.startsWith('Confirm no prior')) state.afterApproval();
         if (prompt.startsWith('Type upload') && answer === 'upload ' + f.repo)
@@ -610,11 +625,14 @@ function fresh() {
           registered = true;
         }
       },
+      cancel.signal,
     );
   return {
     f,
     run,
     tree,
+    material,
+    cancel,
     repository,
     state,
     stages,
@@ -636,6 +654,7 @@ test('register once, verify after upload and resume read only', async () => {
   expect(await t.start()).toBe(0);
   expect(t.writes).toHaveLength(2);
   expect(t.appData.pem).toBe('');
+  expect(t.material.every((byte) => byte === 0)).toBe(true);
   expect(t.revoked).toEqual(['installation/token']);
   expect(t.stages).toEqual(['registration', 'uploaded']);
   expect(await t.start()).toBe(0);
@@ -930,6 +949,11 @@ const beforeRegistration: [string, (t: Trial) => void][] = [
           paths: [{ source: '^scripts/factory/', flags: '' }],
           gates: [],
         },
+        {
+          name: 'unguarded-train',
+          paths: [{ source: '^scripts/train/', flags: '' }],
+          gates: [],
+        },
       ];
     },
   ],
@@ -948,6 +972,7 @@ test.each(beforeRegistration)(
         'scripts/factory/entry-point.ts',
         'scripts/factory/review-gates-check.ts',
         'scripts/factory/queue.ts',
+        'scripts/train/fixed-issues.ts',
       ])
         expect(t.lines.join(' ')).toContain(path);
     }
@@ -1101,7 +1126,7 @@ test('browser cancellation gives registration recovery without conversion', asyn
   );
   expect(result).toBe(1);
   expect(t.writes).toEqual([]);
-  expect(t.appData.pem).toBe('sensitive-material');
+  expect(t.appData.pem).toEqual(Buffer.from('sensitive-material'));
   expect(t.lines.at(-1)).toContain('missing');
 });
 
@@ -1114,3 +1139,35 @@ test('a 200 response cannot complete a manifest exchange', async () => {
     globalThis.fetch = saved;
   }
 });
+
+test.each(['before', 'after', 'during', 'during-missing'])(
+  'Ctrl-C %s key upload clears the signing buffer and stops subsequent writes',
+  async (when) => {
+    const t = fresh();
+    t.state.interrupt = when;
+    if (when === 'after') t.state.afterInstall = () => t.cancel.abort();
+    if (when === 'during-missing') {
+      t.state.interrupt = 'during';
+      t.state.failKey = true;
+    }
+    expect(await t.start()).toBe(1);
+    expect(t.cancel.signal.aborted).toBe(true);
+    expect(t.material.byteLength).toBeGreaterThan(0);
+    expect(t.material.every((byte) => byte === 0)).toBe(true);
+    expect(t.appData.pem).toBe('');
+    expect(t.stages).toEqual(['registration']);
+    const started = when.startsWith('during');
+    expect(t.writes.map((args) => args[0])).toEqual(started ? ['secret'] : []);
+    expect(t.state.keyReads).toBe(Number(started));
+    const next = t.lines.at(-1)!;
+    if (when === 'during') expect(next).toContain('GitHub now lists the key');
+    else if (when === 'during-missing')
+      expect(next).toContain('missing on readback');
+    else {
+      expect(next).toContain('App is registered');
+      expect(next).toContain('key was not written');
+      expect(next).toContain('remove the unused App');
+    }
+    expect(t.lines.join(' ')).not.toContain('sensitive-material');
+  },
+);

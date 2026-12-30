@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { setImmediate as yieldToTerminal } from 'node:timers/promises';
 import { createSign } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Runner } from '../runner.ts';
@@ -135,12 +137,68 @@ export async function installation(
   }
 }
 
+function clearKey(app: App | undefined) {
+  if (!app) return;
+  if (Buffer.isBuffer(app.pem)) app.pem.fill(0);
+  app.pem = '';
+}
+
 export function recovery(stage: string) {
   if (stage === 'uploaded')
     return 'Check the environment key metadata and App ID. Finish missing pins manually and resume with doctor --publisher on fresh heads. Never replace the uploaded key.';
+  if (stage === 'installation')
+    return 'The App is registered. The environment key was not written and the in-memory copy was cleared. If installation finished, remove the unused App or manually generate and upload a replacement for the missing key.';
   if (stage === 'registered')
     return 'Inspect the App and remove its generated client secret. Check environment key metadata. If missing, manually generate and upload a replacement or remove the unused App. If present, keep it and finish the ID and probes manually.';
   return 'Stop. Run doctor --publisher and inspect existing registrations before any new attempt.';
+}
+
+// Keep the terminal responsive to SIGINT while gh is encrypting or
+// uploading. Await process exit even when interrupted. A server-side write
+// can outlive the client and its exit status cannot settle that question.
+async function uploadKey(args: string[], key: Buffer, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  return new Promise<boolean>((resolve) => {
+    const child = spawn('gh', args, {
+      env: {
+        ...process.env,
+        GH_HOST: 'github.com',
+        GH_DEBUG: '',
+        GH_PROMPT_DISABLED: '1',
+      },
+      stdio: ['pipe', 'ignore', 'ignore'],
+      timeout: 90000,
+      signal,
+    });
+    let failed = false;
+    child.on('error', () => {
+      failed = true;
+    });
+    child.stdin.on('error', () => {
+      failed = true;
+    });
+    child.once('close', (code) => resolve(code === 0 && !failed));
+    child.stdin.end(key);
+  });
+}
+
+function uploadRecovery(run: Runner, repo: string) {
+  try {
+    const result = readApi(
+      run,
+      'repos/' + repo + '/environments/review-gates/secrets',
+    );
+    if (
+      result.total_count === result.secrets.length &&
+      result.secrets.some((s) => s.name === 'REVIEW_GATES_APP_KEY')
+    )
+      return 'Upload result was uncertain. GitHub now lists the key. Keep it, verify the App and finish the App ID and pins manually. Resume with doctor --publisher.';
+    if (result.total_count === 0 && result.secrets.length === 0)
+      return 'Upload result unknown. Key missing on readback. Inspect the installed App and recheck the environment before manual recovery. Never retry the upload automatically.';
+  } catch {
+    // A read failure proves neither presence nor absence.
+  }
+  return 'Upload result unknown. Check the installed App and environment key metadata manually before any further write.';
 }
 
 export async function firstApp(
@@ -148,7 +206,7 @@ export async function firstApp(
   [repo, passing, failing]: string[],
   ask: (message: string) => Promise<string>,
   out: (line: string) => void,
-  flow = { register, convert, github, jwt },
+  flow = { register, convert, github, jwt, uploadKey },
   checkpoint: (id: number, stage: string) => void,
   signal?: AbortSignal,
 ) {
@@ -226,11 +284,13 @@ export async function firstApp(
     out(
       `Install via https://github.com/apps/${plan.slug}/installations/new on only ${repo}. Refuse any user authorization.`,
     );
+    stage = 'installation';
     ensure(
       (await ask('Type upload followed by the repository: ')) ===
         'upload ' + repo,
       'Upload was declined.',
     );
+    signal?.throwIfAborted();
     step = 'installation verification';
     const auth = flow.jwt(app);
     ensure(
@@ -244,27 +304,34 @@ export async function firstApp(
       readApi(run, 'repos/' + repo + '/commits/main').sha === plan.sha,
       'Main moved before upload.',
     );
-    const key = Buffer.from(app.pem);
-    app.pem = '';
+    // The final main read uses a synchronous runner. Deliver queued
+    // terminal interrupts before letting gh see any input.
+    await yieldToTerminal();
+    signal?.throwIfAborted();
+    const key = app.pem;
+    ensure(Buffer.isBuffer(key));
     try {
+      step = 'environment key upload';
+      stage = 'writing';
+      const ok = await flow.uploadKey(
+        [
+          'secret',
+          'set',
+          'REVIEW_GATES_APP_KEY',
+          '--repo',
+          'github.com/' + repo,
+          '--env',
+          'review-gates',
+        ],
+        key,
+        signal,
+      );
       ensure(
-        run(
-          'gh',
-          [
-            'secret',
-            'set',
-            'REVIEW_GATES_APP_KEY',
-            '--repo',
-            'github.com/' + repo,
-            '--env',
-            'review-gates',
-          ],
-          { input: key.toString() },
-        ).code === 0,
+        ok && !signal?.aborted,
         'Environment key upload failed or was interrupted.',
       );
     } finally {
-      key.fill(0);
+      clearKey(app);
     }
     stage = 'uploaded';
     step = 'environment readback';
@@ -274,6 +341,8 @@ export async function firstApp(
         'REVIEW_GATES_APP_KEY',
       'Environment key metadata missing after upload.',
     );
+    await yieldToTerminal();
+    signal?.throwIfAborted();
     ensure(
       run('gh', [
         'api',
@@ -321,14 +390,17 @@ export async function firstApp(
     out('Publisher verified on both heads.');
     return 0;
   } catch (error) {
+    clearKey(app);
     out(
-      error instanceof PublisherRefusal
-        ? error.message
-        : 'Stopped during ' + step + '. Inspect GitHub before continuing.',
+      signal?.aborted
+        ? 'Owner interrupted setup.'
+        : error instanceof PublisherRefusal
+          ? error.message
+          : 'Stopped during ' + step + '. Inspect GitHub before continuing.',
     );
-    out(recovery(stage));
+    out(stage === 'writing' ? uploadRecovery(run, repo!) : recovery(stage));
     return 1;
   } finally {
-    if (app) app.pem = '';
+    clearKey(app);
   }
 }
