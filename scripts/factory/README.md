@@ -3180,10 +3180,17 @@ An admitted pull request keeps its place.
 Reverts, incident fixes and priority work bypass the wait.
 
 For a pair or stack targeting the same base, put a line such as `Land together: #123, #456` in a member's description.
+Only eligible pulls with a branch in the same repository can declare or join a group.
 The job considers the union of their files and lets members of the holder's group through.
+Only same-repository titles can identify a revert without a label.
 When a comparison is unavailable or possibly truncated the job imposes no wait from that comparison.
 The owner gets one notice per wait and `crewmill status` lists the deadline and overlapping files.
 
 Closing, merging, marking the pull request as draft, applying the hold label or losing approval ends the turn.
 A new head that carries approval keeps the original deadline.
 After expiry the pull request must wait two hours before it can earn another turn.
+
+A merge commit resolving a conflict can keep the turn while fresh reviews are pending.
+The job reproduces the merge of the conflicting head and its recorded base in a disposable Git repository.
+The two parents must match and only conflicted paths may differ from Git's automatic merge tree.
+This scheduling check grants no review approval.

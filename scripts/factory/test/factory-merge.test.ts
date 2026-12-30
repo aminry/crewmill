@@ -592,6 +592,11 @@ const run: Runner = (command, args, options) => {
 
   if (
     command === process.execPath &&
+    args[1]?.endsWith('/scripts/factory/turn-resolution.ts')
+  )
+    return { code: 1, stdout: '', stderr: '' };
+  if (
+    command === process.execPath &&
     args[1]?.endsWith('/scripts/factory/review-clean-merge-run.ts')
   )
     return world.proof ?? { code: 1, stdout: '', stderr: '' };
@@ -1160,6 +1165,111 @@ function branchHistory({
 }
 
 describe('a pass', () => {
+  test('a real resolution keeps the turn through delta review, but editing another path loses it', () => {
+    const { git, head, base, remote } = branchHistory({ conflict: true });
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const bin = testTempDir('factory-merge-parallel-bin-');
+    const target = `https://github.com/${FACTORY_REPO}.git`;
+    standIn(
+      join(bin, 'git'),
+      [
+        '#!/bin/sh',
+        'i=0',
+        'n=$#',
+        'while [ "$i" -lt "$n" ]; do',
+        '  arg=$1',
+        '  shift',
+        `  if [ "$arg" = ${JSON.stringify(target)} ]; then`,
+        `    set -- "$@" ${JSON.stringify(remote)}`,
+        '  else',
+        '    set -- "$@" "$arg"',
+        '  fi',
+        '  i=$((i + 1))',
+        'done',
+        `exec ${JSON.stringify(realGit)} "$@"`,
+        '',
+      ].join('\n'),
+    );
+    world.realProofPath = `${bin}:${process.env.PATH ?? ''}`;
+
+    switchOn();
+    const project = { ...FACTORY, turnMinutes: 120 };
+    const tick = (minute: number) =>
+      pass({
+        project,
+        now: new Date(Date.parse(NOW) + minute * 60000).toISOString(),
+      });
+    tick(0);
+    const path = join(paths.root, 'factory-merge.json');
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    expect(saved.turns.candidates[80].conflict).toBe(head);
+    git('switch', 'work-80');
+    expect(() => git('merge', '--no-edit', base)).toThrow();
+    git('checkout', '--ours', 'reviewed.txt');
+    git('add', 'reviewed.txt');
+    git('commit', '-m', 'Resolve conflicting line');
+    const resolved = git('rev-parse', 'HEAD');
+    const replay = (next: string, minute: number) => {
+      git('push', remote, next + ':refs/heads/replay-' + minute);
+      world.pulls[0]!.head!.sha = next;
+      world.compares[next] = {
+        ...ahead([
+          file('reviewed.txt', '@@ -8 +8 @@\n-Main line 8\n+PR line 8'),
+        ]),
+        base_commit: { sha: base },
+      };
+      world.runs[next] = [green(next)];
+      tick(minute);
+      return JSON.parse(readFileSync(path, 'utf8')).turns.candidates[80];
+    };
+    expect(replay(resolved, 5)?.conflict).toBe(head);
+    expect(
+      world.calls.some((args) => args[2]?.endsWith('/turn-resolution.ts')),
+    ).toBe(true);
+    expect(merges()).toEqual([]);
+    git(
+      'update-index',
+      '--add',
+      '--cacheinfo',
+      '100644',
+      git('rev-parse', base + ':reviewed.txt'),
+      'extra.txt',
+    );
+    git('commit', '--amend', '--no-edit');
+    expect(replay(git('rev-parse', 'HEAD'), 10)).toBeUndefined();
+  });
+
+  test('a second direct conflict runs before a competing merge', () => {
+    const { head } = branchHistory({ conflict: true });
+    switchOn();
+    const project = { ...FACTORY, turnMinutes: 120 };
+    const path = join(paths.root, 'factory-merge.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        repo: FACTORY_REPO,
+        turns: {
+          candidates: { 80: { head: OLD, approved: 1, conflict: OLD } },
+          waiting: {},
+        },
+      }),
+    );
+    mergeable(81, sha('4'), [file('reviewed.txt')]);
+    mergeable(82, sha('5'), [file('reviewed.txt')]);
+    Object.assign(world.pulls[2]!.head!, { ref: 'work-82' });
+    world.compares[sha('5')] = { ...(world.compares[head] as Comparison) };
+
+    const result = pass({ project });
+    expect(result.merged).toBeNull();
+    expect(result.lines.join(' ')).toContain('second conflict');
+    expect(result.lines.join(' ')).toContain(
+      '#82 at 55555555: waiting for #80',
+    );
+    expect(
+      JSON.parse(readFileSync(path, 'utf8')).turns.candidates[80],
+    ).toMatchObject({ head, until: Date.parse(NOW) + 120 * 60000 });
+  });
+
   test('updates a clean approved behind branch and waits for CI on its new head', () => {
     const { git, head, base, remoteHead, remote, reviewed } = branchHistory();
     switchOn();
@@ -4775,6 +4885,103 @@ describe('the merge queue (issue 352)', () => {
     const enabled = { ...project, turnMinutes: 120 };
     const tick = (minutes: number) =>
       pass({ project: enabled, now: later(minutes) });
+
+    const receipt = () => readFactoryMerge(paths.root)?.turns?.candidates[80];
+    function holdFiles() {
+      ready(80).mergeable = false;
+      tick(0);
+      world.pulls = [];
+      const holder = ready(80, OLD);
+      holder.mergeable = false;
+      tick(5);
+      expect(receipt()?.until).toBe(Date.parse(later(125)));
+      return holder;
+    }
+
+    test.each(['CHANGES requested', 'WITHDRAWN'])(
+      'a %s verdict releases an admitted holder after dequeue',
+      (word) => {
+        const holder = holdFiles();
+        holder.mergeable = true;
+        tick(10);
+        labelQueued(holder, later(11));
+        tick(15);
+        holder.labels = [{ name: 'dequeued' }];
+        world.comments[80]!.push({
+          user: { login: REVIEWER },
+          body: g5(80, OLD, word, true),
+        });
+        ready(81, sha('4'));
+        const after = tick(20);
+        expect(after.lines.join(' ')).toContain('left the merge queue');
+        expect(receipt()).toBeUndefined();
+        expect(world.posted?.map((p) => p.number)).toEqual([80, 81]);
+      },
+    );
+
+    test('a fold-in releases the turn even before CI completes', () => {
+      holdFiles();
+      world.comments[80]!.push({
+        user: { login: REVIEWER },
+        body: `${g6(OLD)}\n\n**APPROVE**\n\n## Findings\n\n1. [new] [fold-in] scripts/factory/x.ts:12 fix the name\n`,
+      });
+      world.runs[OLD] = [];
+      tick(10);
+      expect(receipt()).toBeUndefined();
+    });
+
+    test('head movement at the last read preserves the turn for revalidation', () => {
+      const holder = holdFiles();
+      world.reread = {
+        80: { ...holder, head: { ...holder.head, sha: sha('9') } },
+      };
+      tick(10);
+      expect(receipt()?.until).toBe(Date.parse(later(125)));
+    });
+
+    test('fresh approvals on the requested head retain the turn', () => {
+      holdFiles();
+      const path = join(paths.root, 'factory-merge.json');
+      const saved = JSON.parse(readFileSync(path, 'utf8'));
+      saved.reviewHeads = { [project.repo]: { 80: OLD } };
+      writeFileSync(path, JSON.stringify(saved));
+      tick(10);
+      expect(receipt()?.until).toBe(Date.parse(later(125)));
+    });
+
+    test('a disabled switch or a different repository discards the old receipt', () => {
+      holdFiles();
+      const path = join(paths.root, 'factory-merge.json');
+      const saved = JSON.parse(readFileSync(path, 'utf8'));
+      queuePass(later(10));
+      expect(JSON.parse(readFileSync(path, 'utf8')).turns).toBeUndefined();
+      writeFileSync(
+        path,
+        JSON.stringify({ ...saved, repo: 'example/another' }),
+      );
+      tick(15);
+      expect(receipt()?.until).toBeUndefined();
+    });
+
+    test.each(['fork', 'draft', 'hold'])(
+      'a %s cannot link the holder and a waiter',
+      (kind) => {
+        holdFiles();
+        const outsider = ready(83, sha('4'));
+        outsider.title = 'Revert "anything"';
+        outsider.body += '\nLand together: #80, #81';
+        if (kind === 'fork')
+          outsider.head!.repo!.full_name = 'example/external';
+        if (kind === 'draft') outsider.draft = true;
+        if (kind === 'hold') outsider.labels = [{ name: project.holdLabel }];
+        ready(81, sha('3'));
+        tick(10);
+        expect(posted()).toEqual([]);
+        expect(
+          world.calls.flat().filter((arg) => arg.includes('...' + sha('4'))),
+        ).toEqual([]);
+      },
+    );
 
     test('a second conflict reserves the files through a fresh head until admission', () => {
       ready(80).mergeable = false;

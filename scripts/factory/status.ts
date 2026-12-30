@@ -1,4 +1,4 @@
-import { turnLines, type Turns } from './merge-turns.ts';
+import { readTurns, turnLines, type Turns } from './merge-turns.ts';
 import { processReading } from './host-readings.ts';
 import { hostStatus } from './host-pressure.ts';
 import { dependencyEnds, type DependencyEnd } from './collectors/backlog.ts';
@@ -1400,7 +1400,7 @@ export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
     if ((book.seed || typeof read.repo === 'string') && !repo) return null;
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
-      turns: read.turns,
+      turns: readTurns(read.turns),
       said: stringRecord(read.said),
       ...(repo ? { repo } : {}),
       unowned: stringRecord(read.unowned),

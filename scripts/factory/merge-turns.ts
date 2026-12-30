@@ -5,6 +5,7 @@ interface Candidate {
   head: string;
   approved: number;
   conflict?: string;
+  base?: string;
   until?: number;
   cooldown?: number;
 }
@@ -12,6 +13,44 @@ interface Candidate {
 export interface Turns {
   candidates: Record<number, Candidate>;
   waiting: Record<number, { holder: number; files: string[] }>;
+}
+
+const timestamp = (value: unknown): value is number =>
+  typeof value === 'number' &&
+  Number.isSafeInteger(value) &&
+  value >= 0 &&
+  value <= 8.64e15;
+
+export function readTurns(raw: Turns | undefined): Turns | undefined {
+  if (!raw?.candidates || !raw.waiting) return;
+  const candidates: Turns['candidates'] = {};
+  const waiting: Turns['waiting'] = {};
+  for (const [key, entry] of Object.entries(raw.candidates)) {
+    if (
+      !/^[1-9]\d*$/.test(key) ||
+      !entry ||
+      typeof entry.head !== 'string' ||
+      !timestamp(entry.approved) ||
+      (entry.conflict !== undefined && typeof entry.conflict !== 'string') ||
+      (entry.base !== undefined && typeof entry.base !== 'string') ||
+      (entry.until !== undefined && !timestamp(entry.until)) ||
+      (entry.cooldown !== undefined && !timestamp(entry.cooldown))
+    )
+      continue;
+    candidates[Number(key)] = entry;
+  }
+  for (const [key, wait] of Object.entries(raw.waiting)) {
+    if (
+      /^[1-9]\d*$/.test(key) &&
+      wait &&
+      Number.isSafeInteger(wait.holder) &&
+      candidates[wait.holder]?.until &&
+      Array.isArray(wait.files) &&
+      wait.files.every((path) => typeof path === 'string')
+    )
+      waiting[Number(key)] = wait;
+  }
+  return { candidates, waiting };
 }
 
 export function turnLines(turns: Turns | undefined, now: number): string[] {
@@ -32,15 +71,17 @@ export function turnLines(turns: Turns | undefined, now: number): string[] {
 }
 
 /** Undirected, transitive membership, even when only one member names the others. */
-function groups(pulls: Pull[]) {
+function groups(pulls: Pull[], trusted: (pull: Pull) => boolean) {
+  const eligible = new Set(pulls.filter(trusted).map((p) => p.number));
   const sets = new Map(pulls.map((p) => [p.number, new Set([p])]));
   for (const pull of pulls) {
+    if (!eligible.has(pull.number)) continue;
     for (const line of (pull.body ?? '').split(/\r?\n/)) {
       if (!/^Land together: *#\d+(?: *, *#\d+)* *$/i.test(line)) continue;
       const group = sets.get(pull.number)!;
       for (const id of line.match(/\d+/g) ?? []) {
         const other = sets.get(Number(id));
-        if (!other || other === group) continue;
+        if (!other || other === group || !eligible.has(Number(id))) continue;
         for (const member of other) {
           group.add(member);
           sets.set(member.number, group);
@@ -51,7 +92,7 @@ function groups(pulls: Pull[]) {
   return sets;
 }
 
-function urgent(pull: Pull) {
+function urgent(pull: Pull, trusted: boolean) {
   return (
     labelUrgency(
       (pull.labels ?? []).map(({ name }) => ({ name: name ?? '' })),
@@ -67,7 +108,7 @@ function urgent(pull: Pull) {
         'release-critical',
       ].includes(name ?? ''),
     ) ||
-    /^revert\b/i.test(pull.title ?? '')
+    (trusted && /^revert\b/i.test(pull.title ?? ''))
   );
 }
 
@@ -77,16 +118,20 @@ export function mergeTurns(
   now: number,
   minutes: number,
   compare: (head: string) => Comparison | null,
+  trusted: (pull: Pull) => boolean = () => true,
 ) {
   const { candidates } = state;
   // Only conflict history belongs in the receipt. Rebuild approval evidence each pass.
   const approvals = new Map<number, Candidate>();
   state.waiting = {};
-  const members = groups(pulls);
+  const members = groups(pulls, trusted);
   const duration = minutes * 60_000;
   for (const [id, entry] of Object.entries(candidates)) {
     const number = Number(id);
-    if (!members.has(number) && (entry.cooldown ?? 0) <= now)
+    if (
+      (entry.cooldown && entry.cooldown <= now) ||
+      (!members.has(number) && (entry.cooldown ?? 0) <= now)
+    )
       delete candidates[number];
     else if (entry.until && now >= entry.until) {
       candidates[number] = {
@@ -102,7 +147,10 @@ export function mergeTurns(
       for (const pull of members.get(number)!) {
         const change = compare(pull.head?.sha ?? '');
         // GitHub caps comparison responses at 300 files.
-        if (!change?.files.length || change.files.length >= 300) return null;
+        if (!change?.files.length || change.files.length >= 300) {
+          if (pull.number === number) return null;
+          continue;
+        }
         for (const file of change.files) {
           if (
             !file.filename ||
@@ -126,17 +174,19 @@ export function mergeTurns(
     if (entry?.conflict) return 1;
     return 2;
   };
-  function blocker(number: number, admitting = true) {
+  function blocker(number: number, admitting = true, pending: number[] = []) {
     const group = members.get(number)!;
     if (
       [...group].some(
-        (p) => (admitting && urgent(p)) || candidates[p.number]?.until,
+        (p) =>
+          (admitting && urgent(p, trusted(p))) || candidates[p.number]?.until,
       )
     )
       return;
     const holders = Object.keys(candidates)
       .map(Number)
-      .filter((id) => candidates[id]?.until);
+      .filter((id) => candidates[id]?.until && members.has(id));
+    holders.push(...pending);
     if (!holders.length) return;
     const own = paths(number);
     if (!own) return;
@@ -146,6 +196,17 @@ export function mergeTurns(
     }
   }
   return {
+    pendingConflict(number: number, updating: number[]) {
+      const contenders = updating.filter(
+        (id) =>
+          candidates[id]?.conflict &&
+          !candidates[id]?.until &&
+          members.get(number) !== members.get(id),
+      );
+      if (!contenders.length) return;
+      const wait = blocker(number, true, contenders);
+      if (wait && contenders.includes(wait.holder)) return wait.holder;
+    },
     order: [...pulls].sort(
       (a, b) =>
         rank(a.number) - rank(b.number) ||
@@ -161,13 +222,9 @@ export function mergeTurns(
     approve(number: number, head: string, approved: number) {
       const entry = candidates[number] ?? { head, approved };
       approvals.set(number, entry);
-      if (entry.cooldown && entry.cooldown <= now) {
-        delete entry.cooldown;
-        entry.approved = approved;
-      }
       entry.head = head;
     },
-    conflict(number: number, head: string) {
+    conflict(number: number, head: string, base?: string) {
       const entry = approvals.get(number);
       if (
         !entry ||
@@ -177,6 +234,7 @@ export function mergeTurns(
         (entry.cooldown ?? 0) > now
       )
         return;
+      if (base) entry.base = base;
       if (
         entry.conflict &&
         ![...members.get(number)!].some((p) => candidates[p.number]?.until) &&

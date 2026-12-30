@@ -1,6 +1,11 @@
 import { expect, test } from 'vitest';
 import type { Pull, Comparison } from '../factory-merge.ts';
-import { mergeTurns, turnLines, type Turns } from '../merge-turns.ts';
+import {
+  readTurns,
+  mergeTurns,
+  turnLines,
+  type Turns,
+} from '../merge-turns.ts';
 
 function scenario() {
   const state: Turns = { candidates: {}, waiting: {} };
@@ -33,7 +38,7 @@ function scenario() {
 }
 
 test('the deadline is fixed and starts two hours without another turn', () => {
-  const { pass, conflict, state } = scenario();
+  const { pass, conflict, state, pulls, compare } = scenario();
   conflict(1, 'c', 20);
   expect(pass(29).wait(2)?.holder).toBe(1);
   expect(turnLines(state, 29 * 60000)).toEqual([
@@ -41,6 +46,11 @@ test('the deadline is fixed and starts two hours without another turn', () => {
     '#2 waits for #1 on shared.ts',
   ]);
   expect(pass(30).wait(2)).toBeUndefined();
+  pass(35).forget(1);
+  expect(state.candidates[1]?.cooldown).toBe(150 * 60000);
+  const expired = structuredClone(state);
+  mergeTurns(expired, pulls, 150 * 60000, 30, compare);
+  expect(expired.candidates[1]).toBeUndefined();
   conflict(1, 'd', 40);
   conflict(1, 'e', 149);
   expect(pass(149).wait(2)).toBeUndefined();
@@ -105,4 +115,53 @@ test.each(['1', '2'])('no hold on an unreadable comparison for %s', (head) => {
       return compare(id);
     }).wait(2),
   ).toBeUndefined();
+});
+
+test('untrusted members cannot join, expand, or bypass a turn by title', () => {
+  const { pulls, state, compare } = scenario();
+  const outsider = pulls[3]!;
+  outsider.title = 'Revert a change';
+  outsider.body = 'Land together: #1, #2';
+  pulls[0]!.body = 'Land together: #4';
+  const reads: string[] = [];
+  const job = mergeTurns(
+    state,
+    pulls,
+    0,
+    30,
+    (head) => {
+      reads.push(head);
+      return compare(head);
+    },
+    (pull) => pull !== outsider,
+  );
+  expect(job.wait(2)?.holder).toBe(1);
+  expect(reads).not.toContain('4');
+  expect(job.wait(4)).toBeUndefined();
+  outsider.head!.sha = '3';
+  expect(job.wait(4)?.holder).toBe(1);
+});
+
+test('renames cover the old path and incomplete comparisons never hold', () => {
+  const { pass, compare } = scenario();
+  const original = compare('1')!.files[0]!;
+  const renamed = { ...original, status: 'renamed', filename: 'moved.ts' };
+  const check = (files: Comparison['files']) =>
+    pass(0, (id) => (id === '1' ? { files } : compare(id))).wait(2);
+  expect(
+    check([{ ...renamed, previous_filename: original.filename }])?.files,
+  ).toEqual([original.filename]);
+  expect(check([renamed])).toBeUndefined();
+  expect(check(Array.from({ length: 300 }, () => original))).toBeUndefined();
+});
+
+test('corrupt receipts cannot supply a deadline or a wait', () => {
+  const { state, pass } = scenario();
+  pass().wait(2);
+  state.waiting[2]!.files = null as unknown as string[];
+  expect(readTurns(state)?.waiting).toEqual({});
+  state.candidates[1]!.until = Number.MAX_VALUE;
+  expect(readTurns(state)?.candidates).toEqual({});
+  state.candidates[1] = null as never;
+  expect(readTurns(state)?.candidates).toEqual({});
 });
