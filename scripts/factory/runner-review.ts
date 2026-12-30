@@ -13,6 +13,7 @@ import {
   checkoutChanges,
   githubRepo,
   metadataProblem,
+  indexProblem,
 } from './checkout-state.ts';
 import { validRepository } from './scratch-git.ts';
 
@@ -70,6 +71,10 @@ export function inspectReview(
   if (existsSync(join(source, 'commondir'))) return 'linked checkout';
   const problem = metadataProblem(source);
   if (problem) return problem;
+  // A clone interrupted before checkout can have objects and refs but
+  // no index. Never infer that its working tree is clean.
+  const index = indexProblem(source);
+  if (index) return index;
   const temp = mkdtempSync(join(home, '.review-read-'));
   try {
     const git = (...args: string[]) => {
@@ -93,13 +98,27 @@ export function inspectReview(
           },
         },
       );
+      // An absent config key is a negative answer, like a non-ignored path.
+      const negative = args[0] === 'config' || args[0] === 'check-ignore';
+      const absent = negative && result.code === 1 && !result.stdout;
       if (
-        (result.code && !(args[0] === 'check-ignore' && result.code === 1)) ||
+        (result.code && !absent) ||
         result.signal ||
         result.stderr ||
         result.stdout.includes('\uFFFD')
       )
-        throw Error('git inspection failed');
+        throw Error(
+          'review git ' +
+            args[0] +
+            ' ' +
+            (result.signal
+              ? 'signal'
+              : result.code
+                ? 'exit ' + result.code
+                : result.stderr
+                  ? 'stderr'
+                  : 'encoding'),
+        );
       return result.stdout;
     };
     let bytes = 0;
@@ -129,8 +148,10 @@ export function inspectReview(
       });
     }
     if (
-      !lstatSync(join(temp, 'index')).isFile() ||
-      !lstatSync(join(source, 'objects')).isDirectory()
+      !lstatSync(join(temp, 'index'), { throwIfNoEntry: false })?.isFile() ||
+      !lstatSync(join(source, 'objects'), {
+        throwIfNoEntry: false,
+      })?.isDirectory()
     )
       return 'unreadable object store';
     symlinkSync(join(source, 'objects'), join(temp, 'objects'));

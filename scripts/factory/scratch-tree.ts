@@ -1,6 +1,38 @@
 import { markedSession, SESSION_MARKER } from './scratch-root.ts';
+import { indexProblem } from './checkout-state.ts';
 import { lstatSync, readdirSync, type Stats } from 'node:fs';
 import { basename, join } from 'node:path';
+
+// Only return diagnostic labels we control. Messages can contain private
+// filesystem paths, Git output or parts of the live review table.
+export function inspectionError(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (typeof code === 'string' && /^E[A-Z0-9_]{1,32}$/.test(code)) return code;
+  if (error instanceof Error) {
+    if (
+      /^review git [a-z-]+ (signal|exit [0-9]+|stderr|encoding)$/.test(
+        error.message,
+      )
+    )
+      return error.message;
+    if (
+      [
+        'checkout time exhausted',
+        'metadata exceeds copy limit',
+        'unsafe git metadata',
+        'untrusted scratch root',
+        'runner unavailable',
+        'runner workspace in use',
+        'invalid review store',
+      ].includes(error.message)
+    )
+      return error.message;
+    if (error instanceof SyntaxError) return 'invalid JSON';
+    if (error instanceof TypeError) return 'type error';
+  }
+  return 'unknown error';
+}
+
 export interface Size {
   own: number;
   linked: Map<string, { blocks: number; links: number; seen: number }>;
@@ -25,7 +57,12 @@ export function merge(into: Size, from: Size) {
 }
 
 export type Tree =
-  | { keep: string; newest?: number; disposableDownloads?: true }
+  | {
+      keep: string;
+      newest?: number;
+      disposableDownloads?: true;
+      vanished?: true;
+    }
   | { newest: number; size: Size; needsCompletion?: true; loose?: true };
 
 /** Walks a folder without following links; stops at the first reason to keep it. */
@@ -54,6 +91,7 @@ export function walk(
   let checkout = false;
   let loose = false;
   let needsCompletion = false;
+  let check = 'root stat';
   const stack = [{ path: top, inside: false, deferredPackage: false }];
   try {
     // The root's, so a volume mounted on the folder itself is seen too.
@@ -61,6 +99,7 @@ export function walk(
     while (stack.length) {
       if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
       const { path, inside, deferredPackage } = stack.pop()!;
+      check = 'entry stat';
       const found = deps.lstat(path);
       if (review && found.uid !== process.getuid?.())
         return { keep: 'another user owns review content' };
@@ -103,6 +142,7 @@ export function walk(
           if (!inside) loose = true;
           if (shortlist) continue;
         }
+        check = 'directory listing';
         const children = shortlist
           ? readdirSync(path, { withFileTypes: true })
           : undefined;
@@ -129,6 +169,24 @@ export function walk(
             checkout = true;
             if (download) return refuseWork('unexpected checkout location');
             if (!inspect) return { keep: 'holds a git checkout' };
+            // Reject an incomplete clone before walking its objects. Only
+            // probe through a real directory, never through a .git link.
+            if (
+              review === true &&
+              listing === 'shortlist' &&
+              children?.[index]?.isDirectory()
+            ) {
+              check = 'checkout index stat';
+              const metadata = join(path, name);
+              if (
+                lstatSync(join(metadata, 'objects'), {
+                  throwIfNoEntry: false,
+                })?.isDirectory()
+              ) {
+                const problem = indexProblem(metadata);
+                if (problem) return { keep: problem };
+              }
+            }
             if (projectAge) {
               if (deferred.length >= 32)
                 return { keep: 'folder exceeds checkout budget' };
@@ -199,14 +257,20 @@ export function walk(
     if (inspect)
       for (const dir of deferred) {
         if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
+        check = 'checkout';
         const keep = inspect(dir);
         if (keep)
           return Date.now() >= until
             ? { keep: 'folder exceeds time limit' }
             : refuseWork(keep);
       }
-  } catch {
-    return { keep: 'something in it could not be read' };
+  } catch (error) {
+    if (!review) return { keep: 'something in it could not be read' };
+    const code = inspectionError(error);
+    return {
+      keep: check + ' failed: ' + code,
+      ...(listing && code === 'ENOENT' ? { vanished: true as const } : {}),
+    };
   }
   if (
     review &&

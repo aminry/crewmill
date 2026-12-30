@@ -7,6 +7,8 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { writePrivate } from './seat-state.ts';
+import { MISSING_INDEX } from './checkout-state.ts';
+import { inspectionError } from './scratch-tree.ts';
 import { finishedReview } from './sweep-reviews.ts';
 import {
   inspectFolders,
@@ -19,6 +21,10 @@ import { CommitProof } from './sweep-checkout.ts';
 import type { Runner } from './runner.ts';
 import type { ReviewRequest } from './review-request.ts';
 import type { AgentRuntime } from './runtime/runtime.ts';
+
+// A newly unreadable store during pruning or removal can conceal a conflict.
+// Abort this batch without advancing the cursor on stale evidence.
+export class ReviewStoreChanged extends Error {}
 
 interface Cleanup {
   home: string;
@@ -53,7 +59,8 @@ function release(
         !existsSync(join(deps.home, 'scratch-sweep.off'))
       )
         prune(path);
-    } catch {
+    } catch (error) {
+      if (error instanceof ReviewStoreChanged) throw error;
       deps.out('kept downloads for ' + basename(path) + ': unavailable');
     }
   };
@@ -96,8 +103,15 @@ function release(
       if (!ready(name)) continue;
       remove(item);
       deps.out('removed finished ' + name);
-    } catch {
-      deps.out('kept ' + name + ': changed or in use');
+    } catch (error) {
+      if (error instanceof ReviewStoreChanged) throw error;
+      const cause = inspectionError(error);
+      deps.out(
+        'kept ' +
+          name +
+          ': changed or in use' +
+          (cause === 'unknown error' ? '' : ' (' + cause + ')'),
+      );
     }
   }
 }
@@ -132,6 +146,12 @@ function cleanLocalReviews(
     inspectFolders(home, active, run, paths, root, deps.cwd, listing).scratch;
   const started = Date.now();
   const reached = inspect(paths, hourly ? 'shortlist' : undefined);
+  if (hourly) {
+    const missing = reached.filter(
+      (item) => item.keep === MISSING_INDEX,
+    ).length;
+    deps.out(`review folders kept for ${MISSING_INDEX}: ${missing}`);
+  }
   if (reached.length < paths.length)
     deps.out(
       `scratch listing time exhausted: ${paths.length - reached.length} review folders not reached`,
@@ -143,11 +163,11 @@ function cleanLocalReviews(
     (item) => {
       if (!safe()) throw Error('scratch root changed');
       const again = inspect([item.path], hourly ? { started } : undefined)[0];
-      if (
-        !again ||
-        again.keep ||
-        JSON.stringify(again) !== JSON.stringify(item)
-      )
+      if (again?.keep) {
+        deps.out('recheck kept ' + basename(item.path) + ': ' + again.keep);
+        throw Error('scratch changed');
+      }
+      if (!again || JSON.stringify(again) !== JSON.stringify(item))
         throw Error('scratch changed');
       if (!safe() || dirname(realpathSync(item.path)) !== realpathSync(root))
         throw Error('changed scratch path');
@@ -173,9 +193,11 @@ function cleanLocalReviews(
 export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
   const name = 'review-' + row.id;
   if (!REVIEW_FOLDER.test(name) || !finishedReview(row, row.host)) return;
+  let check = 'local authorization';
   try {
     const ready = (folder: string) => folder === name;
     if (row.host) {
+      check = 'runner lookup';
       const host = deps.reviewHost?.(row.host);
       if (!host?.scratch) throw Error('runner unavailable');
       const path = join(host.scratch, name);
@@ -183,6 +205,7 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
         !existsSync(join(deps.home, 'scratch-sweep.off')) &&
         deps.authorize(name, row.host);
       if (!idle()) throw Error('runner workspace in use');
+      check = 'runner listing';
       const entries = host
         .scratchEntries(deps.out, name)
         .scratch.filter((one) => one.path === path);
@@ -201,11 +224,20 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
       );
     } else {
       const path = join(deps.root, name);
-      if (existsSync(path) && deps.authorize(name))
+      if (existsSync(path) && deps.authorize(name)) {
+        check = 'local inspection';
         cleanLocalReviews(deps, [path], ready);
+      }
     }
-  } catch {
-    deps.out('kept ' + name + ': review inspection unavailable');
+  } catch (error) {
+    deps.out(
+      'kept ' +
+        name +
+        ': review inspection unavailable: ' +
+        check +
+        ': ' +
+        inspectionError(error),
+    );
   }
 }
 
@@ -217,7 +249,10 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     .map((entry) => entry.name)
     .filter((name) => REVIEW_FOLDER.test(name) && ready(name))
     .sort();
-  if (!paths.length) return;
+  if (!paths.length) {
+    deps.out(`review folders kept for ${MISSING_INDEX}: 0`);
+    return;
+  }
   const perHour = 64;
   const file = join(deps.home, 'scratch-review-cursor');
   let cursor = '';
@@ -234,12 +269,21 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     .slice(start)
     .concat(paths.slice(0, start))
     .slice(0, perHour);
-  const last = cleanLocalReviews(
-    deps,
-    batch.map((name) => join(deps.root, name)),
-    ready,
-    true,
-  );
+  let last: string | undefined;
+  try {
+    last = cleanLocalReviews(
+      deps,
+      batch.map((name) => join(deps.root, name)),
+      ready,
+      true,
+    );
+  } catch (error) {
+    if (!(error instanceof ReviewStoreChanged)) throw error;
+    deps.out(
+      'review store unavailable: stopping before the next removal, cursor retained',
+    );
+    return;
+  }
   // The next tick can resume even after this folder has been removed.
   if (last) writePrivate(file, basename(last));
 }

@@ -370,21 +370,35 @@ export function inspectFolders(
     if (names(ps.stdout, basename(path)))
       return hold('a running command names it');
     const review = REVIEW_FOLDER.test(basename(path));
-    const reading: ReviewReading = { clones: [] };
-    const { clones } = reading;
     if (Date.now() >= until) return hold('scratch listing time exhausted');
-    const tree = walk(
-      { lstat: lstatSync },
-      scratch,
-      path,
-      Infinity,
-      review ? (dir) => inspectReview(home, dir, reading, until) : undefined,
-      review,
-      until,
-      review,
-      review,
-      review ? listing : undefined,
-    );
+    const scan = () => {
+      const reading: ReviewReading = { clones: [] };
+      const tree = walk(
+        { lstat: lstatSync },
+        scratch,
+        path,
+        Infinity,
+        review ? (dir) => inspectReview(home, dir, reading, until) : undefined,
+        review,
+        until,
+        review,
+        review,
+        review ? listing : undefined,
+      );
+      return { tree, reading };
+    };
+    let result = scan();
+    // Retry one vanished entry from the root. Discard partial clone evidence.
+    // Never skip the missing path in place or retry past the batch deadline.
+    if (
+      review &&
+      'keep' in result.tree &&
+      result.tree.vanished &&
+      Date.now() < until
+    )
+      result = scan();
+    const { tree, reading } = result;
+    const { clones } = reading;
     if ('keep' in tree) {
       const stopped = hold(tree.keep);
       return review && tree.disposableDownloads

@@ -1,4 +1,4 @@
-import { HANDOVER_DIR } from '../seat-state.ts';
+import { HANDOVER_DIR, SEAT_STATE } from '../seat-state.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -7998,10 +7998,13 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
   test('standalone retirement keeps a private commit and reports why', () =>
     standaloneVerdict(true));
 
-  async function standaloneVerdict(unpublished: boolean) {
+  test('factory verdict releases its folder with a former role in seat history', () =>
+    standaloneVerdict(false, FACTORY.repo));
+
+  async function standaloneVerdict(unpublished: boolean, repo = PRODUCT_REPO) {
     const f = fixture();
     const s = standalone(f);
-    expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
+    expect(f.ask(repo, 4700, 'g5')).toBe(0);
     f.tick();
 
     // Started in a standalone workspace and session: Paseo was never asked.
@@ -8041,9 +8044,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     expect(call!.prompt).toContain(
       'git clone --filter=blob:none --depth=1 --single-branch --no-tags',
     );
-    expect(call!.prompt).toContain(
-      `crewmill verdict '${PRODUCT_REPO}#4700' --as g5`,
-    );
+    expect(call!.prompt).toContain(`crewmill verdict '${repo}#4700' --as g5`);
     expect(call!.args).toEqual(
       expect.arrayContaining([
         '--model',
@@ -8069,7 +8070,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
       CREWMILL_SESSION_ID: actor,
       FACTORY_INSTALLATION_HOME: f.paths.root,
     });
-    expect(f.verdict(agent, PRODUCT_REPO, 4700, 'g5')).toBe(1);
+    expect(f.verdict(agent, repo, 4700, 'g5')).toBe(1);
     expect(f.comments).toHaveLength(1);
     expect(f.comments[0]!.body).toContain('Verified the exact head.');
     expect(f.warnings).toContain(
@@ -8106,6 +8107,23 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     }
     // The next pass retires it: the session and its workspace are archived
     // and the turn's own cost is recorded before scratch cleanup.
+    if (repo === FACTORY.repo) {
+      // Private handovers remain mandatory after a role leaves the roster.
+      writeFileSync(
+        join(f.paths.root, SEAT_STATE),
+        JSON.stringify({
+          version: 1,
+          decisions: [
+            {
+              role: 'formerRole',
+              action: 'stop',
+              at: new Date().toISOString(),
+              reason: 'retired',
+            },
+          ],
+        }),
+      );
+    }
     f.tick();
     expect(readReviews(f.paths)).toMatchObject([
       {
