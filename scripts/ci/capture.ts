@@ -96,6 +96,7 @@ function capture() {
     PR,
     SIDE,
     HEAD_SHA,
+    BASE_SHA,
     GITHUB_SHA,
     GITHUB_RUN_ATTEMPT,
     RUNNER_TEMP,
@@ -106,6 +107,8 @@ function capture() {
     !GITHUB_REPOSITORY ||
     !PR ||
     !/^[1-9]\d*$/.test(PR) ||
+    !BASE_SHA ||
+    !/^[a-f0-9]{40}$/.test(BASE_SHA) ||
     !HEAD_SHA ||
     !/^[a-f0-9]{40}$/.test(HEAD_SHA) ||
     !GITHUB_SHA ||
@@ -113,13 +116,14 @@ function capture() {
     revisionAt('HEAD') !== GITHUB_SHA
   )
     throw new Error('Invalid capture inputs');
-  const revision = SIDE === 'base' ? GITHUB_SHA : HEAD_SHA;
+  const revision = SIDE === 'base' ? BASE_SHA : HEAD_SHA;
   const source = mkdtempSync(join(RUNNER_TEMP, 'source-'));
   const output = join(RUNNER_TEMP, 'capture');
   mkdirSync(output);
   const receipt = {
     pr: PR,
-    base: GITHUB_SHA,
+    base: BASE_SHA,
+    harness: GITHUB_SHA,
     head: HEAD_SHA,
     revision,
     side: SIDE,
@@ -131,7 +135,7 @@ function capture() {
   let status = 'revision unavailable';
   let exit = 2;
   try {
-    if (SIDE === 'head') {
+    if (SIDE === 'head' || BASE_SHA !== GITHUB_SHA) {
       execFileSync(
         'git',
         [
@@ -139,11 +143,12 @@ function capture() {
           '--no-tags',
           '--depth=1',
           'https://github.com/' + GITHUB_REPOSITORY + '.git',
-          'refs/pull/' + PR + '/head',
+          SIDE === 'base' ? BASE_SHA : 'refs/pull/' + PR + '/head',
         ],
         { stdio: 'ignore' },
       );
-      if (revisionAt('FETCH_HEAD') !== HEAD_SHA) throw new Error('Head moved');
+      if (revisionAt('FETCH_HEAD') !== revision)
+        throw new Error('Revision moved');
     }
     status = 'UI extraction failed';
     extractUi('.', revision, source);

@@ -11,6 +11,7 @@ import { test, expect, vi } from 'vitest';
 import { parse } from 'yaml';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { checkBase, mainHistory } from '../capture-links.ts';
 import { captureArgs, extractUi, readCapture } from '../capture.ts';
 
 test('a hostile head can change the UI alone and cannot link outside it', () => {
@@ -86,15 +87,32 @@ test('both jobs use hosted runners with only read permissions and an immutable h
   expect(workflow.permissions).toEqual({});
   const resolve = workflow.jobs.resolve;
   expect(resolve.permissions).toEqual({
+    contents: 'read',
     'pull-requests': 'read',
   });
   expect(workflow.jobs.resolve.if).toContain('github.ref_protected');
   expect(resolve.if).toContain("github.ref == 'refs/heads/main'");
   expect(resolve['runs-on']).toBe('ubuntu-24.04');
-  const pin = resolve.steps[0].run;
+  const [checkout, setup, resolver] = resolve.steps;
+  expect(resolve.steps).toHaveLength(3);
+  expect(checkout.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
+  expect(checkout.with).toEqual({
+    ref: '${{ github.sha }}',
+    'persist-credentials': false,
+    'sparse-checkout': 'scripts/ci',
+    'sparse-checkout-cone-mode': false,
+  });
+  expect(setup.uses).toMatch(/^actions\/setup-node@[a-f0-9]{40}$/);
+  expect(JSON.stringify([checkout, setup])).not.toMatch(
+    /pull_request|inputs\.pr/,
+  );
+  const pin = resolver.run;
   expect(pin).toContain('.state == "open"');
   expect(pin).toContain('.base.ref == "main"');
-  expect(pin).toContain('.base.sha == env.GITHUB_SHA');
+  expect(pin).toContain('.base.repo.id | tostring');
+  expect(pin).toContain('== env.GITHUB_REPOSITORY_ID');
+  expect(pin).toContain('node scripts/ci/capture-links.ts pin "$base"');
+  expect(resolve.outputs.base).toBe('${{ steps.pin.outputs.base }}');
   const job = workflow.jobs.capture;
   expect(job.needs).toBe('resolve');
   expect(job.permissions).toEqual({ contents: 'read' });
@@ -107,6 +125,28 @@ test('both jobs use hosted runners with only read permissions and an immutable h
     ref: '${{ github.sha }}',
     'persist-credentials': false,
   });
+  expect(job.name).toContain('${{ needs.resolve.outputs.base }}');
+  const runner = job.steps.find(
+    (step: { run?: string }) => step.run === 'node scripts/ci/capture.ts',
+  );
+  expect(runner.env.BASE_SHA).toBe('${{ needs.resolve.outputs.base }}');
+  expect(job.steps[2].run).toContain('git archive HEAD');
+  const sanitize = job.steps.find(
+    (step: { id?: string }) => step.id === 'sanitize',
+  );
+  expect(sanitize.run).toContain(
+    '/usr/bin/python3 scripts/ci/capture-clean.py',
+  );
+  expect(
+    JSON.stringify(
+      job.steps.filter((step: { uses?: string }) =>
+        step.uses?.startsWith('actions/checkout'),
+      ),
+    ),
+  ).toBe(JSON.stringify([job.steps[0]]));
+  expect(JSON.stringify(sanitize)).not.toMatch(
+    /needs.resolve|BASE_SHA|HEAD_SHA|git checkout/,
+  );
   expect(JSON.stringify(job)).not.toMatch(
     /secrets|github.token|actions\/cache/i,
   );
@@ -228,6 +268,7 @@ exit 1
         GITHUB_REPOSITORY: 'example/repo',
         GITHUB_SHA: sha,
         HEAD_SHA: sha,
+        BASE_SHA: sha,
         SIDE: 'head',
         GITHUB_RUN_ATTEMPT: '3',
         ...overrides,
@@ -242,6 +283,7 @@ test.each([
   { GITHUB_SHA: 'c'.repeat(40) },
   { PR: '12/other' },
   { HEAD_SHA: 'main' },
+  { BASE_SHA: 'origin/main' },
   { SIDE: 'merge' },
 ])('rejects invalid or unverified inputs %o', (inputs) => {
   const { root, run } = trial(inputs);
@@ -292,4 +334,136 @@ test('a candidate shared helper is bundled as browser code without replacing a N
   writeFileSync(join(candidate, 'style.css'), 'main { display: block }');
   expect((await bundleUi(candidate)).js.toString()).toContain('candidate-only');
   expect((await bundleUi()).js.toString()).not.toContain('candidate-only');
+});
+
+test('only base materializes the verified earlier tree and the harness keeps its main revision', () => {
+  const older = 'b'.repeat(40);
+  const { run } = trial({ SIDE: 'base', BASE_SHA: older });
+  expect(JSON.parse(run.stdout)).toMatchObject({
+    base: older,
+    revision: older,
+    harness: 'a'.repeat(40),
+    status: 'browser capture failed',
+  });
+  const moved = trial({ SIDE: 'base', BASE_SHA: 'c'.repeat(40) });
+  expect(JSON.parse(moved.run.stdout).status).toBe('revision unavailable');
+  expect(existsSync(join(moved.root, 'calls'))).toBe(false);
+});
+
+test('accepts only full first-parent commits up to 50 hops from dispatch', () => {
+  const chain = Array.from({ length: 52 }, (_, i) =>
+    i.toString(16).padStart(40, '0'),
+  );
+  const tip = chain[0]!;
+  for (const offset of [0, 1, 50])
+    expect(() => checkBase(chain, tip, chain[offset]!)).not.toThrow();
+  expect(() => checkBase(chain, tip, chain[51]!)).toThrow();
+  expect(() => checkBase(chain.slice(0, 7), tip, chain[7]!)).toThrow();
+  expect(() => checkBase(chain, chain[2]!, tip)).toThrow();
+  expect(() => checkBase([], tip, tip)).toThrow();
+  expect(() => checkBase(chain, tip, tip.slice(1))).toThrow();
+  expect(() => checkBase(chain, 'main', tip)).toThrow();
+});
+
+test('reads main once without credentials, excluding the merged side, fork and too-old commit', () => {
+  const root = testTempDir('first-parent-');
+  const repo = join(root, 'upstream');
+  mkdirSync(repo);
+  const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const git = (...args: string[]) =>
+    execFileSync(
+      real,
+      [
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        ...args,
+      ],
+      { cwd: repo, encoding: 'utf8' },
+    ).trim();
+  git('init', '-q', '-b', 'main');
+  git('config', 'uploadpack.allowFilter', 'true');
+  const tree = git('mktree');
+  const commit = (name: string, ...parents: string[]) =>
+    git(
+      'commit-tree',
+      tree,
+      '-m',
+      name,
+      ...parents.flatMap((parent) => ['-p', parent]),
+    );
+  const old = commit('old');
+  const boundary = commit('boundary', old);
+  const merged = commit('merged', boundary);
+  const fork = commit('fork', boundary);
+  let main = commit('merge', boundary, merged);
+  for (let i = 1; i < 50; i++) main = commit(String(i), main);
+  git('branch', 'fork', fork);
+  git('branch', 'main', main);
+  standIn(
+    join(root, 'git'),
+    `#!/bin/sh
+set -eu
+test -z "\${GH_TOKEN-}\${GITHUB_TOKEN-}"
+test "$GIT_TERMINAL_PROMPT" = 0
+case "$*" in
+  *" fetch "*)
+    echo "$*" >> "${root}/fetches"
+    export GIT_ALLOW_PROTOCOL=file
+    exec "${real}" -c "url.file://${repo}.insteadOf=https://github.com/example/fixture.git" "$@"
+    ;;
+  *) exec "${real}" "$@" ;;
+esac
+`,
+  );
+  try {
+    vi.stubEnv('PATH', root + ':' + process.env.PATH);
+    vi.stubEnv('GH_TOKEN', 'fixture');
+    vi.stubEnv('RUNNER_TEMP', root);
+    const history = mainHistory('example/fixture');
+    expect(history).toHaveLength(51);
+    expect(() => checkBase(history, main, main)).not.toThrow();
+    expect(() => checkBase(history, main, boundary)).not.toThrow();
+    for (const other of [merged, fork, old])
+      expect(() => checkBase(history, main, other)).toThrow();
+    expect(
+      readFileSync(join(root, 'fetches'), 'utf8').trim().split('\n'),
+    ).toEqual([
+      expect.stringContaining(
+        '--filter=tree:0 --depth=51 https://github.com/example/fixture.git refs/heads/main',
+      ),
+    ]);
+    const pin = (revision: string) =>
+      spawnSync(
+        process.execPath,
+        [join(import.meta.dirname, '../capture-links.ts'), 'pin', revision],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GITHUB_REPOSITORY: 'example/fixture',
+            GITHUB_SHA: main,
+          },
+        },
+      );
+    expect(pin(boundary).status).toBe(0);
+    expect(pin(merged).status).toBe(1);
+    expect(pin(fork).status).toBe(1);
+    expect(pin(old).status).toBe(1);
+    expect(pin('main').status).toBe(1);
+    git('commit', '--allow-empty', '-qm', 'landing');
+    const recent = mainHistory('example/fixture', 513);
+    expect(() => checkBase(recent, main, boundary)).not.toThrow();
+    expect(() => checkBase(recent, merged, merged)).toThrow();
+    expect(() => checkBase(recent, main, old)).toThrow();
+    expect(
+      readFileSync(join(root, 'fetches'), 'utf8').trim().split('\n').at(-1),
+    ).toContain('--depth=513');
+    standIn(join(root, 'git'), '#!/bin/sh\nexit 1\n');
+    expect(() => mainHistory('example/fixture')).toThrow(/cannot read main/);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

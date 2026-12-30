@@ -1,5 +1,7 @@
-import { spawnSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 type Api = (path: string, method?: string, body?: string) => unknown;
 type Job = { name: string; conclusion: string };
@@ -53,6 +55,75 @@ function sha(value: string) {
   return value;
 }
 
+// Never run git in a checkout here. Only public main's commit graph is
+// needed, and neither the resolver token nor the writer token goes to git.
+// Count dispatch itself as entry zero and allow 50 earlier first parents.
+const resolveDepth = 51;
+// Main can advance during the seven-day lifetime of a download. Leave room
+// for reconciliation without extending the comparison window itself.
+const publishDepth = 513;
+
+export function mainHistory(repo: string, depth: number = resolveDepth) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('Invalid repository');
+  const dir = mkdtempSync(
+    join(process.env.RUNNER_TEMP ?? tmpdir(), 'main-history-'),
+  );
+  const git = (...args: string[]) =>
+    execFileSync(
+      'git',
+      ['-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', ...args],
+      {
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 30000,
+        killSignal: 'SIGKILL',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_ALLOW_PROTOCOL: 'https',
+        },
+      },
+    );
+  try {
+    git('init', '--bare', '--template=');
+    git(
+      'fetch',
+      '--no-tags',
+      '--no-recurse-submodules',
+      '--filter=tree:0',
+      '--depth=' + depth,
+      'https://github.com/' + repo + '.git',
+      'refs/heads/main',
+    );
+    return git(
+      'rev-list',
+      '--first-parent',
+      '--max-count=' + depth,
+      'FETCH_HEAD',
+    )
+      .trim()
+      .split('\n')
+      .map(sha);
+  } catch {
+    throw new Error('Comparison not available: cannot read main history');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function checkBase(history: string[], dispatch: string, base: string) {
+  const start = history.indexOf(sha(dispatch));
+  const end = history.indexOf(sha(base));
+  if (start < 0 || end < start || end - start >= resolveDepth)
+    throw new Error(
+      'Comparison not available: base outside main history limit',
+    );
+}
+
 // The token must be able to comment on a pull request. Keep every mutation
 // behind the recorded ID and reject all other endpoints at the API boundary.
 export function commentPath(
@@ -83,6 +154,7 @@ export function publish(
   input: string,
   writer: number,
   reviewer: string,
+  readHistory: typeof mainHistory = mainHistory,
 ) {
   if (
     !reviewer ||
@@ -107,7 +179,7 @@ export function publish(
   )
     throw new Error('Unexpected capture');
   const sequence = id(run.run_number);
-  const base = sha(run.head_sha);
+  const dispatch = sha(run.head_sha);
   const attempt = id(run.run_attempt);
   const jobs = api(
     'actions/runs/' + runId + '/attempts/' + attempt + '/jobs',
@@ -121,16 +193,18 @@ export function publish(
   )
     throw new Error('Ambiguous jobs');
   const pair = jobs.jobs.filter((job) => job.name.startsWith('Inbox '));
-  const match = /^Inbox ([1-9]\d*) ([a-f0-9]{40}) base$/.exec(
-    pair.find((job) => job.name.endsWith(' base'))?.name ?? '',
-  );
+  const match =
+    /^Inbox ([1-9]\d*) ([a-f0-9]{40})(?: ([a-f0-9]{40}))? base$/.exec(
+      pair.find((job) => job.name.endsWith(' base'))?.name ?? '',
+    );
   if (!match) throw new Error('Invalid comparison');
   const pr = id(match[1]);
   const head = sha(match[2]!);
+  // Pre-upgrade jobs always compared against the dispatch revision.
+  const base = match[3] ? sha(match[3]) : dispatch;
+  const prefix = match[0].slice(0, -'base'.length);
   const results = ['base', 'head'].map((side) => {
-    const job = pair.find(
-      (item) => item.name === 'Inbox ' + pr + ' ' + head + ' ' + side,
-    );
+    const job = pair.find((item) => item.name === prefix + side);
     if (!job || !['success', 'failure'].includes(job.conclusion))
       throw new Error('Incomplete pair');
     return job.conclusion;
@@ -201,6 +275,30 @@ export function publish(
     commentPath(pr, recorded, path, method);
     return request(path, method, body) as Comment;
   }
+  const footer =
+    '\n\nInbox receipt ' + id(writer) + '. Capture ' + sequence + '.';
+  const identity = 'Base `' + base + '` · Head `' + head + '`';
+  try {
+    checkBase(readHistory(repo, publishDepth), dispatch, base);
+  } catch {
+    // History can disappear before evidence expires. Only revoke this
+    // comparison's own links, never publish an unverified pair.
+    if (
+      previous?.number === sequence &&
+      previous.comment.body.split('\n').includes(identity)
+    ) {
+      const p = pull();
+      if (p.number === pr && p.base.repo.id === repositoryId) {
+        write(
+          'issues/comments/' + id(previous.comment.id),
+          'PATCH',
+          'Comparison not available.' + footer,
+        );
+        return 'Inbox record ' + pr + ' ' + id(previous.comment.id);
+      }
+    }
+    throw new Error('Comparison not available: unverified main history');
+  }
   const inventory = api('actions/runs/' + runId + '/artifacts') as {
     total_count: number;
     artifacts: Artifact[];
@@ -217,7 +315,7 @@ export function publish(
       !(Date.parse(item.expires_at) > Date.now()) ||
       item.workflow_run.id !== runId ||
       item.workflow_run.repository_id !== repositoryId ||
-      item.workflow_run.head_sha !== base ||
+      item.workflow_run.head_sha !== dispatch ||
       item.size_in_bytes <= 0 ||
       item.size_in_bytes > 9 * 1024 * 1024
     )
@@ -237,13 +335,15 @@ export function publish(
     artifacts.length === 2 &&
     links.every(Boolean) &&
     artifacts[0].id !== artifacts[1].id;
-  const footer =
-    '\n\nInbox receipt ' + id(writer) + '. Capture ' + sequence + '.';
   const stale = 'Inbox comparison is stale. Capture again.' + footer;
+  const unavailable = base !== dispatch && results[0] !== 'success';
   const summary =
     [
       '### Inbox comparison',
-      'Base `' + base + '` · Head `' + head + '`',
+      identity,
+      ...(base !== dispatch
+        ? ['Base is behind main. Harness main `' + dispatch + '`.']
+        : []),
       '[Capture attempt ' +
         attempt +
         '](' +
@@ -252,7 +352,11 @@ export function publish(
         attempt +
         ')',
       'Base ' + results[0] + ' · Head ' + results[1],
-      complete ? links.join(' · ') : 'Evidence missing, expired or invalid.',
+      unavailable
+        ? 'Comparison not available.'
+        : complete
+          ? links.join(' · ')
+          : 'Evidence missing, expired or invalid.',
       'Synthetic browser results. A page can imitate the expected screen.',
     ].join('\n\n') + footer;
   const p = pull();
@@ -281,7 +385,10 @@ export function publish(
   return 'Inbox record ' + pr + ' ' + commentId;
 }
 
-if (import.meta.main) {
+if (import.meta.main && process.argv[2] === 'pin') {
+  const { GITHUB_REPOSITORY, GITHUB_SHA } = process.env;
+  checkBase(mainHistory(GITHUB_REPOSITORY!), GITHUB_SHA!, process.argv[3]!);
+} else if (import.meta.main) {
   const env = process.env;
   const repo = env.GITHUB_REPOSITORY!;
   const api: Api = (path, method = 'GET', body) => {
