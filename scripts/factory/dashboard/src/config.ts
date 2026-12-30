@@ -23,8 +23,8 @@ import {
   settingsOrigin,
   port,
   configuredDashboardUrl,
-} from './owner-address.ts';
-export { DEFAULT_TAILNET_HTTPS_PORT } from './owner-address.ts';
+} from '../../dashboard-address.ts';
+export { DEFAULT_TAILNET_HTTPS_PORT } from '../../dashboard-address.ts';
 
 export interface DashboardConfig {
   dataDir: string;

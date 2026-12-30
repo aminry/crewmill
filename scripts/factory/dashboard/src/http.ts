@@ -523,6 +523,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     JSON.stringify(
       projects.map(({ store }) => [
         store.views?.needs,
+        store.views?.asks,
         store.views?.analytics,
         store.views?.tasks,
         store.views?.agents,
@@ -533,13 +534,12 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   let shared = switcherData();
   /**
    * Tells the streams what changed: those of the projects whose views changed,
-   * and every stream when a project's count or sessions change, since
-   * the switcher and Agents cover the installation.
+   * and every stream when a project's count, cards or sessions change, since
+   * the switcher, Inbox and Agents cover the installation.
    */
   function pushChanges(changed: readonly DashboardProject[]) {
     const next = switcherData();
-    // The inbox also changes when a question is replaced at the same count.
-    if (several && (changed.length || next !== shared)) push();
+    if (several && next !== shared) push();
     else if (changed.length) push(changed);
     shared = next;
   }

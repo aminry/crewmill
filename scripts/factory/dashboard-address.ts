@@ -1,12 +1,8 @@
 // This is also used by installations list, which must start before the
 // first product checkout exists. Never import project.ts in this graph.
-import {
-  enabledProjects,
-  installationRoot,
-  readRegistry,
-} from '../../projects.ts';
-import { readSettings } from '../../dashboard-probe.ts';
-import { parseHttpsOrigin } from '../../passkey.ts';
+import { enabledProjects, installationRoot, readRegistry } from './projects.ts';
+import { readSettings } from './dashboard-probe.ts';
+import { parseHttpsOrigin } from './passkey.ts';
 
 export const DEFAULT_TAILNET_HTTPS_PORT = 8445;
 

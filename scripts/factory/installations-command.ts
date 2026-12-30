@@ -22,7 +22,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { installationDashboardUrl } from './dashboard/src/owner-address.ts';
+import { installationDashboardUrl } from './dashboard-address.ts';
 import { FACTORY_CONFIG } from './project-bootstrap.ts';
 import { commandNames, InstallationError, withName } from './installation.ts';
 import {

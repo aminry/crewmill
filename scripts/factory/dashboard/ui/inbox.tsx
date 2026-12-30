@@ -830,7 +830,7 @@ export function InboxView({
         title="Waiting on you"
         aside={needs ? `${needs} open` : ''}
       >
-        {needs || views.interactive ? (
+        {needs || review?.drafts.length ? (
           <div class="asks">
             {views.requests?.map((item) => (
               <article class="card ask" id={`ask-${item.slug}`} key={item.id}>
@@ -890,9 +890,6 @@ export function InboxView({
                     !/^goal-\d+-[a-f0-9]{12}$/.test(card.slug),
                 )}
               />
-            )}
-            {!needs && !review?.drafts.length && (
-              <p>Nothing needs you right now.</p>
             )}
           </div>
         ) : (
