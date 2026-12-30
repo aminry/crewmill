@@ -6060,6 +6060,156 @@ describe('the capacity router (issue 3403)', () => {
           daemonStatus,
           ...options,
         });
+      test('a quiet restart resumes two interrupted builders and a review once across capped ticks', async () => {
+        const { REVIEW_LABEL } = await import('../review-request.ts');
+        const { REVIEW_ROLES, TASK_PROJECT } = await import('../project.ts');
+        const second = 'bbbbbbbb-1111-4222-8333-444444444444';
+        const waiting = 'cccccccc-1111-4222-8333-444444444444';
+        const t = claimant({
+          events: [
+            ...openIssueClaim,
+            {
+              subject: 'issue:2657',
+              state: 'open',
+              by: 'collector:backlog',
+            },
+            {
+              subject: 'issue:2657',
+              by: 'backend-b:bbbbbbbb',
+              fields: {
+                claimed_by: 'backend-b:bbbbbbbb',
+                claim_until: '2026-12-01T23:00:00Z',
+              },
+            },
+            { subject: 'issue:2658', state: 'open', by: 'collector:backlog' },
+            {
+              subject: 'issue:2658',
+              by: 'platform:cccccccc',
+              fields: {
+                claimed_by: 'platform:cccccccc',
+                claim_until: '2026-12-01T23:00:00Z',
+              },
+            },
+          ],
+        });
+        writeFileSync(
+          join(t.program, 'handover', 'platform.md'),
+          'Depends on: #14\n',
+        );
+        const file = join(t.paths.root, 'roster.md');
+        writeFileSync(
+          file,
+          readFileSync(file, 'utf8').replace(
+            END,
+            `| ${ROW['backend-b']} | ${second} | Claude |\n| ${ROW.platform} | ${waiting} | Claude |\n${END}`,
+          ),
+        );
+        const id = '5e0e0e0e-1111-4222-8333-000000000056';
+        const updatedAt = '2026-12-01T19:00:00Z';
+        const head = 'a'.repeat(40);
+        writeFileSync(
+          join(t.paths.root, 'review-sessions.json'),
+          JSON.stringify([
+            {
+              id,
+              repo: FACTORY.repo,
+              number: 12,
+              reviewer: 'g5',
+              proofPlan: false,
+              head,
+              requestedAt: updatedAt,
+              startedAt: updatedAt,
+              status: 'active',
+              attempts: 1,
+              agent: NEW,
+              workspace: OLD_WORKSPACE,
+              round: 1,
+            },
+          ]),
+        );
+        const reviewCwd = join(t.deps.scratch, 'review-' + id);
+        mkdirSync(reviewCwd, { recursive: true });
+        const session = (id: string, role: string) => ({
+          id,
+          status: 'closed',
+          updatedAt,
+          provider: `${SONNET.provider}/${SONNET.model}`,
+          labels: { team: TASK_PROJECT.team, role },
+        });
+        const agents = [
+          session(LEAD, 'lead'),
+          session(OLD, 'backend-a'),
+          session(second, 'backend-b'),
+          session(waiting, 'platform'),
+          {
+            ...session(NEW, REVIEW_ROLES.g5.label),
+            workspaceId: OLD_WORKSPACE,
+            labels: {
+              ...session(NEW, REVIEW_ROLES.g5.label).labels,
+              [REVIEW_LABEL]: id,
+            },
+          },
+        ];
+        const runtime = runtimeFor(t.deps.run, { root: t.paths.root });
+        const sent: string[] = [];
+        t.deps.startsPerTick = 2;
+        let pending = false;
+        t.deps.runtime = {
+          ...runtime,
+          list: () => agents,
+          logs: (agent) => ({
+            sessionId: agent,
+            raw: '',
+            messages:
+              agent === LEAD
+                ? [
+                    {
+                      id: 'last',
+                      text: 'last turn',
+                      type: pending ? 'user_message' : 'assistant_message',
+                    },
+                  ]
+                : [],
+          }),
+          startedAt: () => new Date(STARTED),
+          inspect: (agent) => ({
+            ...runtime.inspect(OLD),
+            id: agent,
+            updatedAt,
+            status: 'closed',
+            archived: false,
+            mode: SONNET.mode,
+            cwd:
+              agent === NEW
+                ? reviewCwd
+                : agent === LEAD
+                  ? t.deps.checkout
+                  : join(t.program, 'shop-backend'),
+          }),
+          resume: (agent, message) => {
+            expect(message).toContain('runtime restart');
+            sent.push(agent);
+            return { delivered: true };
+          },
+        };
+        const run = t.deps.run;
+        t.deps.run = (cmd, args, opts) =>
+          cmd === 'gh'
+            ? status({ state: 'open', head: { sha: head } })
+            : run(cmd, args, opts);
+        recycle(t.deps, t.state);
+        expect(sent, t.out.join('\n')).toEqual([OLD, second]);
+        agents[1]!.status = 'running';
+        recycle(t.deps, current(t.paths));
+        agents[1]!.status = 'closed';
+        recycle(t.deps, current(t.paths));
+        expect(sent, t.out.join('\n')).toEqual([OLD, second, NEW]);
+        pending = true;
+        recycle(t.deps, current(t.paths));
+        expect(sent, t.out.join('\n')).toEqual([OLD, second, NEW, LEAD]);
+        expect(t.calls.filter((call) => call.includes('archive'))).toEqual([]);
+      });
+
       test('doctor resumes each open builder and reviewer once on a scratch installation after a restart', async () => {
         const settings: { Mode?: string; Cwd?: string; Archived?: boolean } =
           {};
@@ -8784,6 +8934,28 @@ describe('the capacity router (issue 3403)', () => {
             line.includes('asleep: holding claim,pr, nothing new'),
           ),
         ).toHaveLength(2);
+      });
+
+      test('new PR activity wakes its owner while the lead stays asleep', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        const runtime = runtimeFor(t.deps.run, { root: t.paths.root });
+        t.deps.runtime = {
+          ...runtime,
+          list: (scope) =>
+            runtime.list(scope).map((one) => ({ ...one, status: 'closed' })),
+        };
+        recycle(t.deps, t.state);
+        expect(
+          t.calls.filter((call) => call[1] === 'send').map((call) => call[2]),
+          t.out.join('\n'),
+        ).toEqual([OLD]);
+        expect(mutating(t.calls)).toEqual([]);
       });
 
       test('wakes a collected session holding an open PR with one message on new activity and does not replace it once awake', () => {

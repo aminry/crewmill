@@ -1115,6 +1115,48 @@ describe('starts follow project account capacity', () => {
     });
   });
 
+  test('a closed lead allows a ready issue to start without archiving', () => {
+    const t = setup({
+      events: [ready(4100)],
+      sessions: [{ id: OLD, role: 'platform', status: 'closed' }],
+    });
+    t.listed[0]!.status = 'closed';
+    appendLines(t.deps.paths, t.lines);
+    recycle(t.deps, t.state);
+    expect(runs(t.calls), text(t.out)).toHaveLength(1);
+    expect(archives(t.calls)).toEqual([]);
+  });
+
+  test.each([
+    'empty',
+    'missing lead',
+    'missing lead with live builder',
+    'archived lead',
+    'failed',
+  ])('refuses a %s listing', (kind) => {
+    const t = setup({ events: [ready(4100)] });
+    if (kind === 'archived lead')
+      Object.assign(t.listed[0]!, { status: 'closed', archivedAt: NOW });
+    else t.listed.length = 0;
+    if (kind.startsWith('missing lead'))
+      t.listed.push({
+        id: OLD,
+        name: 'builder',
+        status: kind.endsWith('live builder') ? 'running' : 'closed',
+        labels: { team: PROJECT.team, role: 'backend-a' },
+      });
+    const run = t.deps.run;
+    if (kind === 'failed')
+      t.deps.run = (cmd, args, opts) =>
+        cmd === 'paseo' && args[0] === 'ls'
+          ? { code: 1, stdout: '', stderr: 'down' }
+          : run(cmd, args, opts);
+    expect(recycle(t.deps, t.state)).toBe('refused');
+    expect(text(t.out)).toContain('DOUBT:');
+    expect(runs(t.calls)).toEqual([]);
+    expect(archives(t.calls)).toEqual([]);
+  });
+
   test('active routing launches and charges the selected account, and can defer a start', () => {
     const restore = activeOutcomes({
       claude: { ceilingPct: 0 },
