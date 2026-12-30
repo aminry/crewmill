@@ -1,8 +1,13 @@
+import { writeFileSync } from 'node:fs';
+import { rosterPath } from '../seat-state.ts';
+import { run as task } from '../task-main.ts';
+import { deriveState } from '../pr-mover.ts';
+import { pullProblem } from '../factory-merge.ts';
 import { describe, expect, test, vi } from 'vitest';
 import { escalationLines } from '../escalate.ts';
 import { appendLines, factoryPaths } from '../log.ts';
 import { ORPHANED_QUIET_MS, orphanedPulls } from '../orphaned-pulls.ts';
-import { PRODUCT } from '../project.ts';
+import { PRODUCT, FACTORY } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { current } from '../state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -140,7 +145,7 @@ function setup(options: Options = {}) {
   /** The causes raised for the lead, as the watch reads them now. */
   const raised = () =>
     escalationLines(paths, new Date(T0 + minutesNow * 60_000)).texts;
-  return { pass, calls, lines, writes, push, raised };
+  return { paths, pass, calls, lines, writes, push, raised, event };
 }
 
 test('a Part-of issue closed by a landing that declared it only as partial is reopened once per head, with a comment naming the pull request', () => {
@@ -379,4 +384,170 @@ describe("on GitHub's merge queue, which shows in no label (issue 166)", () => {
       expect([...open.raised().keys()]).toEqual(['esc:orphaned-red:9798']);
     }
   });
+});
+
+function holdFixture() {
+  const t = setup({ issueState: 'open' });
+  writeFileSync(
+    rosterPath(t.paths.root),
+    `## Roster\n\n| Role | Agent ID |\n| --- | --- |\n| Lead | ${OWNER} |\n`,
+  );
+  const labels = new Set<string>();
+  const messages: string[] = [];
+
+  let offline = false;
+  const runner: Runner = (command, args) => {
+    expect(command).toBe('gh');
+    const ok = (body: unknown) => ({
+      code: 0,
+      stdout: JSON.stringify(body),
+      stderr: '',
+    });
+    const number = args.some((arg) => arg.includes('/9799')) ? '9799' : '9798';
+    const endpoint = `repos/${PRODUCT.repo}/issues/${number}/labels`;
+    if (args.includes(`repos/${PRODUCT.repo}/pulls/${number}`))
+      return ok({ draft: true, labels: [...labels].map((name) => ({ name })) });
+    if (offline) return { code: 1, stdout: '', stderr: 'offline' };
+    if (
+      args.includes('POST') &&
+      args.includes(endpoint) &&
+      args.includes('labels[]=hold')
+    )
+      labels.add('hold');
+    else if (args.includes('DELETE') && args.includes(endpoint + '/hold'))
+      labels.delete('hold');
+    else throw new Error('unexpected label request');
+    return ok([]);
+  };
+  const command = (
+    verb: string,
+    role = 'lead',
+    id = OWNER,
+    number = '9798',
+  ) => {
+    messages.length = 0;
+    return task(
+      [verb, number, ...(verb === 'blocked' ? ['Waiting for a decision'] : [])],
+      {
+        paths: t.paths,
+        runner,
+        now: () => new Date(T0),
+        env: { FACTORY_AGENT_ROLE: role, CREWMILL_SESSION_ID: id },
+        out: (line) => messages.push(line),
+        err: (line) => messages.push(line),
+      },
+    );
+  };
+  const pull = () => current(t.paths).subjects['pr:9798']!;
+  return {
+    ...t,
+    labels,
+    command,
+    pull,
+    messages,
+    offline: (value: boolean) => {
+      offline = value;
+    },
+  };
+}
+
+test('a command hold pauses the mover, merge and orphan escalation until release', () => {
+  const t = holdFixture();
+  const observe = (held: boolean) => {
+    const labels = [...t.labels];
+    appendLines(t.paths, [t.event('pr:9798', { fields: { labels } })]);
+    expect(
+      deriveState(t.pull(), {
+        pending: new Set(),
+        checks: undefined,
+        told: false,
+      }).state === 'held',
+    ).toBe(held);
+    const problem = pullProblem(
+      { ...FACTORY, repo: PRODUCT.repo },
+      {
+        number: 9798,
+        base: { ref: FACTORY.base },
+        head: { sha: HEAD, repo: { full_name: PRODUCT.repo } },
+        draft: false,
+        labels: labels.map((name) => ({ name })),
+      },
+    );
+    expect(problem).toBe(held ? 'it has the hold label' : null);
+  };
+  expect(t.command('blocked')).toBe(0);
+  observe(true);
+  t.pass(0);
+  t.pass(65);
+  expect([...t.raised().keys()]).toEqual([]);
+  expect(t.command('unblock')).toBe(0);
+  observe(false);
+  t.pass(66);
+  t.pass(132);
+  expect([...t.raised().keys()]).toEqual(['esc:orphaned-red:9798']);
+});
+
+test('builder and stale lead blocks keep deadlines running, and a current lead can adopt the block', () => {
+  const t = holdFixture();
+  for (const role of ['platform', 'lead']) {
+    expect(
+      t.command('blocked', role, '3c7d9fd3-1111-42c7-9efb-a6b10827ca31'),
+    ).toBe(0);
+    expect(t.pull().state).toBe('blocked');
+    expect(t.labels.size).toBe(0);
+    expect(t.messages).toContainEqual(
+      expect.stringContaining('deadlines continue'),
+    );
+  }
+  expect(t.command('blocked')).toBe(0);
+  expect(t.labels.has('hold')).toBe(true);
+  expect(t.command('blocked')).toBe(0);
+  expect(t.command('unblock')).toBe(0);
+  expect(t.labels.size).toBe(0);
+  expect(t.pull().state).toBe('draft');
+});
+
+test('a stale lead can restore workflow state but only the live lead can release the label', () => {
+  const t = holdFixture();
+  expect(t.command('blocked')).toBe(0);
+  expect(
+    t.command('unblock', 'lead', '3c7d9fd3-1111-42c7-9efb-a6b10827ca31'),
+  ).toBe(0);
+  expect(t.labels.has('hold')).toBe(true);
+  expect(t.command('unblock')).toBe(0);
+  expect(t.labels.size).toBe(0);
+  expect(t.pull().state).toBe('draft');
+});
+
+test('a manual hold survives unblock', () => {
+  const t = holdFixture();
+  t.labels.add('hold');
+  expect(t.command('blocked')).toBe(0);
+  expect(t.command('unblock')).toBe(0);
+  expect(t.labels.has('hold')).toBe(true);
+});
+
+test('failed label writes leave the previous state for retry in both directions', () => {
+  const t = holdFixture();
+  t.offline(true);
+  expect(t.command('blocked')).toBe(1);
+  expect(t.messages.at(-1)).toContain('hold');
+  expect(t.pull().state).toBe('draft');
+  t.offline(false);
+  expect(t.command('blocked')).toBe(0);
+  t.offline(true);
+  expect(t.command('unblock')).toBe(1);
+  expect(t.pull().state).toBe('blocked');
+  t.offline(false);
+  expect(t.command('unblock')).toBe(0);
+  expect(t.labels.size).toBe(0);
+});
+
+test('a lead can release a pull request held before its first collection', () => {
+  const t = holdFixture();
+  expect(t.command('blocked', 'lead', OWNER, '9799')).toBe(0);
+  expect(t.labels.has('hold')).toBe(true);
+  expect(t.command('unblock', 'lead', OWNER, '9799')).toBe(0);
+  expect(t.labels.size).toBe(0);
+  expect(current(t.paths).subjects['pr:9799']?.state).toBe('draft');
 });

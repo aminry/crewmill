@@ -213,6 +213,21 @@ describe('desk issue holds', () => {
     },
   );
 
+  test('a command handoff pauses dispatch until the desk removes its label', () => {
+    const t = setup();
+    t.issue('3625');
+    expect(t.available()).toEqual(['3625']);
+    expect(t.lead('blocked', 'issue:3625', 'Review the rollout')).toBe(0);
+    expect(t.labels.size).toBe(0);
+    t.tick();
+    expect(t.labels.has(PRODUCT.labels.blocked)).toBe(true);
+    expect(t.available()).toEqual([]);
+    expect(t.lead('unblock', 'issue:3625')).toBe(0);
+    t.tick();
+    expect(t.labels.size).toBe(0);
+    expect(t.available()).toEqual(['3625']);
+  });
+
   test('separate open asks and lead handoffs keep an issue held', () => {
     const t = setup();
     t.issue('3625');

@@ -186,6 +186,12 @@ node scripts/factory/task.ts incident <slug> --severity prod --summary "..."
 node scripts/factory/task.ts list --kind pr --state ready
 ```
 
+To pause a pull request, the current lead or desk runs `crewmill-task blocked <number> "<reason>"` once.
+The command adds the repository's hold label, which the jobs read when they next check the pull request.
+Repeat the command to label a pull request blocked under the old rules or to retry a failed label write.
+`crewmill-task unblock <number>` removes only a label the command added.
+A builder's block records the reason while deadlines continue.
+
 The full verb list is at the top of `task.ts`.
 
 ### Submit a Mergify command
@@ -2679,7 +2685,7 @@ The runner checks the latest issue comment before opening a workspace and record
 After the hold is recorded, the builder releases the claim and ends the session.
 For a handoff to another role, the builder posts the reason and adds the existing `blocked` label.
 
-The factory mirrors its desk holds to the GitHub `blocked` label and lists their reasons in `crewmill status`.
+The next desk pass mirrors its issue holds to the GitHub `blocked` label and lists their reasons in `crewmill status`.
 An owner answer is posted to its linked issue, and the next builder gets the answer and optional note in its prompt.
 The collector releases the ask's hold after posting the answer, while another open ask, a lead handoff, or a previously present GitHub block still holds the issue.
 The desk releases its handoff with `crewmill-task unblock issue:<N>`.

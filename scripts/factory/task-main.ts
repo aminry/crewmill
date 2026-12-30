@@ -149,7 +149,7 @@ import { openPullsRest, type ListedPull } from './github-reads.ts';
 import { ownerRoleOf } from './send.ts';
 import { hasParent } from './session-caps.ts';
 import { grantRound, GRANT_ROUND_USAGE } from './grant-round.ts';
-import { leadOrOwner } from './lead-check.ts';
+import { isCurrentLeadSession, leadOrOwner } from './lead-check.ts';
 
 export interface Io {
   ownerShell?: boolean;
@@ -275,6 +275,15 @@ function writerOf(env: NodeJS.ProcessEnv): string {
   return by;
 }
 
+function currentSeat(paths: Paths, env: NodeJS.ProcessEnv, by: string) {
+  const writer = parseWriter(by);
+  if (typeof writer === 'string' || writer.type !== 'agent') return false;
+  const roster = readRoster(rosterPath(paths.root));
+  if (writer.role === 'lead') return isCurrentLeadSession(env, roster?.lead);
+  const caller = callerSessionId(env);
+  return Boolean(caller && caller === roster?.[ROLE_NAMES[writer.role]]);
+}
+
 function queueOutageWriteProblem(
   paths: Paths,
   env: NodeJS.ProcessEnv,
@@ -290,12 +299,7 @@ function queueOutageWriteProblem(
     !mayWriteQueueOutageIncident(writer, parsed.id)
   )
     return `${by.split(':')[0]} may not change queue-gate outage incident ${subject}; only ${TASK_PROJECT.desk} may record or resolve it`;
-  const roleKey = writer.type === 'agent' ? ROLE_NAMES[writer.role] : undefined;
-  const expected = roleKey
-    ? readRoster(rosterPath(paths.root))?.[roleKey]
-    : undefined;
-  const caller = callerSessionId(env);
-  if (!caller || caller !== expected)
+  if (!currentSeat(paths, env, by))
     return `only the current ${TASK_PROJECT.desk} session on the roster may change queue-gate outage incident ${subject}`;
   return undefined;
 }
@@ -671,6 +675,87 @@ function renewClaim(paths: Paths, by: string, now: () => Date) {
     },
     { now },
   );
+}
+
+function canHoldPull(paths: Paths, env: NodeJS.ProcessEnv, by: string) {
+  const role = env.FACTORY_AGENT_ROLE;
+  if (role !== 'lead' && role !== TASK_PROJECT.desk) return false;
+  return currentSeat(paths, env, by);
+}
+
+// Read GitHub under the same writer lock as the ownership decision. The
+// collector's last labels can predate a manual hold or a previous command.
+function pullHold(
+  run: Runner,
+  draft: Draft,
+  previous: SubjectState | undefined,
+) {
+  const number = draft.subject.slice(3);
+  const adding = draft.state === 'blocked';
+  const owned = previous?.fields.task_hold_label;
+  const label =
+    typeof owned === 'string'
+      ? owned
+      : PRODUCT.repo === FACTORY.repo
+        ? FACTORY.holdLabel
+        : 'hold';
+  if (!adding && typeof owned !== 'string') return { drafts: [draft] };
+  const read = run('gh', ['api', `repos/${PRODUCT.repo}/pulls/${number}`], {
+    timeoutMs: 4000,
+  });
+  const refuse = `could not read the ${label} label on ${draft.subject}; retry the command`;
+  if (read.code !== 0) return { refuse };
+  let pull: { labels?: { name: string }[]; draft?: boolean };
+  try {
+    pull = JSON.parse(read.stdout);
+  } catch {
+    return { refuse };
+  }
+  if (
+    !Array.isArray(pull?.labels) ||
+    !pull.labels.every((item) => typeof item?.name === 'string')
+  )
+    return { refuse };
+  const present = pull.labels.some(
+    ({ name }) => name.toLowerCase() === label.toLowerCase(),
+  );
+  const drafts: Draft[] = [];
+  // A first block can precede the GitHub collector. Give unblock the same
+  // initial state the collector would have reported.
+  if (adding && !previous?.state) {
+    if (typeof pull.draft !== 'boolean') return { refuse };
+    drafts.push({
+      by: 'collector:github',
+      op: 'set',
+      subject: draft.subject,
+      state: pull.draft ? 'draft' : 'review',
+    });
+  }
+  if (owned || !present)
+    draft.fields = { ...draft.fields, task_hold_label: adding ? label : null };
+  drafts.push(draft);
+  if (present === adding) return { drafts };
+  const path = `repos/${PRODUCT.repo}/issues/${number}/labels`;
+  return {
+    drafts,
+    beforeWrite: () => {
+      const result = run(
+        'gh',
+        adding
+          ? ['api', '--method', 'POST', path, '-f', `labels[]=${label}`]
+          : [
+              'api',
+              '--method',
+              'DELETE',
+              `${path}/${encodeURIComponent(label)}`,
+            ],
+        { timeoutMs: 4000 },
+      );
+      if (result.code !== 0)
+        return `could not ${adding ? 'add' : 'remove'} the ${label} label on ${draft.subject}; retry the command`;
+      return undefined;
+    },
+  };
 }
 
 function format(state: FactoryState, subject: string) {
@@ -1051,6 +1136,9 @@ export function run(argv: string[], io: Io): number {
     }
     let decide: Parameters<typeof record>[1];
     let resolved: SubjectState | undefined;
+    const holdCommand = verb === 'blocked' || verb === 'unblock';
+    const pullCommand = holdCommand && target(first).startsWith('pr:');
+    const syncHold = pullCommand && canHoldPull(paths, io.env, by);
     // The pull requests GitHub showed with no owner for the issue a claim took.
     let liveOrphans: string[] = [];
     // Of those, the ones whose marker names an archived session.
@@ -1117,6 +1205,17 @@ export function run(argv: string[], io: Io): number {
         }
         decide = (state) => {
           const found = state.subjects[subject];
+          if (
+            syncHold &&
+            found?.fields.task_hold_label &&
+            found.state !== 'blocked'
+          )
+            return {
+              by,
+              op: 'set',
+              subject,
+              fields: { task_hold_label: null },
+            };
           if (found?.state !== 'blocked')
             return { refuse: `${subject} is not blocked` };
           const before = found.fields.blocked_from;
@@ -1615,7 +1714,7 @@ export function run(argv: string[], io: Io): number {
         throw new Usage(`unknown verb "${verb ?? ''}"`);
     }
     const claiming = verb === 'next' || verb === 'claim';
-    const outcome = record(
+    const outcome = recordBatch(
       paths,
       (state) => {
         const draft = decide(state);
@@ -1626,7 +1725,14 @@ export function run(argv: string[], io: Io): number {
           by,
           draft.subject,
         );
-        return problem ? { refuse: problem } : draft;
+        if (problem) return { refuse: problem };
+        return syncHold
+          ? pullHold(
+              io.runner ?? realRunner,
+              draft,
+              state.subjects[draft.subject],
+            )
+          : { drafts: [draft] };
       },
       { now },
     );
@@ -1641,7 +1747,15 @@ export function run(argv: string[], io: Io): number {
       io.out(outcome.reason);
       return 0;
     }
-    const event = outcome.event;
+    const event = outcome.events.at(-1)!;
+    if (holdCommand && event.subject.startsWith('issue:'))
+      io.out('The next desk pass syncs the blocked label.');
+    if (pullCommand && !syncHold)
+      io.out(
+        verb === 'blocked'
+          ? 'No hold label added; deadlines continue.'
+          : 'No pull request labels changed.',
+      );
     if (verb === 'wait') {
       io.out(
         `${event.subject}: ${first === 'clear' ? 'wait cleared' : `waiting on ${first}`}`,
