@@ -434,7 +434,148 @@ test('only a complete latest check from this App on the same PR and head carries
     expect(read([{ ...good, output: { summary }, ...invalid }]).size).toBe(0);
 });
 
+test('only the pinned carry decision following the failure can spare a review', () => {
+  const from = 'b'.repeat(40);
+  const gate = {
+    id: 5,
+    name: PRODUCT.reviewGates.name,
+    app: { id: PRODUCT.reviewGates.appId },
+    head_sha: HEAD,
+    external_id: '401',
+    status: 'completed',
+    conclusion: 'failure',
+    completed_at: '2026-12-30T02:00:00Z',
+    output: { summary: `- G6 carried from ${from}` },
+  };
+  const decision = {
+    ...gate,
+    id: 6,
+    name: PRODUCT.reviewGates.carryName!,
+    conclusion: 'neutral',
+    output: {
+      summary: `Whether approvals carry.\n- G5 carried from ${from}\n- G6 not carried from ${from} [patch]: changed`,
+    },
+  };
+  const read = (checks: MockCheckRun[], count = checks.length) => {
+    const run: Runner = (_, args) => {
+      const main = args[1]?.includes(
+        'check_name=' + encodeURIComponent(gate.name),
+      );
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify(
+          main
+            ? { total_count: 1, check_runs: [gate] }
+            : { total_count: count, check_runs: checks },
+        ),
+      };
+    };
+    return [...carriedGates(run, PRODUCT.repo, 401, HEAD)];
+  };
+  expect(read([decision])).toEqual([['g5', from]]);
+  expect(read([decision, decision])).toEqual([]);
+  expect(read([])).toEqual([]);
+  expect(read([decision], 2)).toEqual([]);
+  for (const invalid of [
+    { id: 4 },
+    { completed_at: undefined },
+    { completed_at: 'invalid' },
+    {
+      output: {
+        summary: `- G5 carried from ${from}\n- G6 carried from ${from}`,
+      },
+    },
+    {
+      output: {
+        summary: `- G5 carried from ${from}\n- G6 carried from ${HEAD}`,
+      },
+    },
+    {
+      output: {
+        summary: `- G5 carried from ${from}\n- G6 carried from invalid`,
+      },
+    },
+    { external_id: '402' },
+    { head_sha: from },
+    { name: 'other' },
+    { app: { id: 1 } },
+    { status: 'in_progress' },
+    { conclusion: 'failure' },
+    { completed_at: '2026-12-30T01:59:00Z' },
+    {
+      output: {
+        summary:
+          decision.output.summary +
+          '\n- G5 not carried from ' +
+          from +
+          ' [patch]: changed',
+      },
+    },
+    {
+      output: {
+        summary: decision.output.summary + '\n- G6 carried from ' + from,
+      },
+    },
+  ])
+    expect(read([{ ...decision, ...invalid }])).toEqual([]);
+  expect(
+    read([decision, { ...decision, id: 7, status: 'in_progress' }]),
+  ).toEqual([]);
+});
+
+test('the factory reads exactly one partial carry from the failure text', () => {
+  const from = 'b'.repeat(40);
+  const gateCheck = {
+    name: 'Factory gates',
+    app: { id: 456, slug: 'factory-check' },
+    workflow: 'gate.yml',
+    environment: 'checks',
+  };
+  const record = `review-carry-v1 401 ${HEAD} ${from} -`;
+  const read = (text: string) => {
+    const run: Runner = () => ({
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        total_count: 1,
+        check_runs: [
+          {
+            id: 5,
+            name: gateCheck.name,
+            app: gateCheck.app,
+            head_sha: HEAD,
+            external_id: '401',
+            status: 'completed',
+            conclusion: 'failure',
+            output: { text },
+          },
+        ],
+      }),
+    });
+    return [...carriedGates(run, FACTORY.repo, 401, HEAD)];
+  };
+  const previous = FACTORY.gateCheck;
+  try {
+    Object.assign(FACTORY, { gateCheck });
+    expect(read(record)).toEqual([['g5', from]]);
+    for (const invalid of [
+      record + '\nmore',
+      `- G5 carried from ${from}`,
+      record.replace('401', '402'),
+      record.replace(HEAD, from),
+      record.replace(from, HEAD),
+      record.replace(/-$/, from),
+    ])
+      expect(read(invalid)).toEqual([]);
+  } finally {
+    if (previous) Object.assign(FACTORY, { gateCheck: previous });
+    else Reflect.deleteProperty(FACTORY, 'gateCheck');
+  }
+});
+
 interface MockCheckRun {
+  completed_at?: string;
   id?: number;
   name?: string;
   head_sha?: string;
@@ -442,7 +583,7 @@ interface MockCheckRun {
   status?: string;
   conclusion?: string | null;
   app?: { id?: number } | null;
-  output?: { summary?: string | null };
+  output?: { summary?: string | null; text?: string | null };
 }
 
 interface MockComment {

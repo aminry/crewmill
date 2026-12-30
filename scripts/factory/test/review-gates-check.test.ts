@@ -264,6 +264,14 @@ describe('reviewGatesCheck', () => {
       }),
     );
     expect(result.conclusion).toBe('success');
+    const frozen = judged(
+      reviewGatesCheck(project, NUMBER, {
+        ...deps({ ...input, frozen: true }).deps,
+        cleanMerge: () => null,
+      }),
+    );
+    expect(frozen.title).toBe('Merge queue frozen');
+    expect(frozen.carry).toBeUndefined();
     expect(result.summary.split('\n')[0]).toBe(
       ['review-carry-v1', NUMBER, HEAD, OLD, OLD].join(' '),
     );
@@ -290,6 +298,11 @@ describe('reviewGatesCheck', () => {
       ),
     );
     expect(partial.conclusion).toBe('failure');
+    expect(partial.carry).toBe(`review-carry-v1 ${NUMBER} ${HEAD} ${OLD} -`);
+    const tip = 'd'.repeat(40);
+    expect(
+      parseJudged(answerLine(partial, { app: tip, judged: tip, attempt: '1' })),
+    ).toMatchObject({ carry: partial.carry });
     expect(partial.summary).toContain('G6 has not approved');
     expect(partial.summary).not.toContain('carried from');
     expect(partial.summary).not.toContain('review-carry-v1');
@@ -337,6 +350,7 @@ describe('reviewGatesCheck', () => {
         );
       const failed = run(by(g5(NUMBER, HEAD)));
       expect(failed.conclusion).toBe('failure');
+      expect(failed.carry).toBeUndefined();
       expect(failed.summary).toContain('unsafe');
       expect(failed.summary).not.toContain(separator + fake);
       expect(carrySummary(NUMBER, HEAD, failed.summary, false)).toBeUndefined();
