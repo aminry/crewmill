@@ -28,6 +28,7 @@ jobs:
           [[ "$head" =~ ^[0-9a-f]{40}$ ]]
           echo "head=$head" >> "$GITHUB_OUTPUT"
   capture:
+    name: Inbox ${{ inputs.pr }} ${{ needs.resolve.outputs.head }} ${{ matrix.side }}
     needs: resolve
     permissions:
       contents: read
@@ -54,3 +55,17 @@ jobs:
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
           SIDE: ${{ matrix.side }}
         run: node scripts/ci/capture.ts
+      - name: Prepare fixed downloads on the hosted runner
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-pil tesseract-ocr
+          /usr/bin/python3 scripts/ci/test_capture_clean.py
+          /usr/bin/python3 scripts/ci/capture-clean.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() && hashFiles('downloads/result.txt') != '' }}
+        with:
+          name: inbox-${{ matrix.side }}-${{ github.run_attempt }}
+          path: downloads/
+          if-no-files-found: error
+          retention-days: 7

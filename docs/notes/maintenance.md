@@ -329,3 +329,24 @@ macOS `top` reports the footprint including compressed pages.
 Linux uses `VmRSS` plus `VmSwap` from each readable process status file as an estimate that can count shared resident pages more than once.
 System accounts here mean root and underscore-prefixed users on macOS and UIDs below 1000 on Linux.
 The largest process during high swap is a starting point for investigation since the system swap total alone cannot identify the process that filled it.
+
+## Inbox comparison downloads
+
+Dispatch Dashboard capture from protected main with the number of an open pull request against that revision.
+The comparison runs the offline Tonight fixture against two UI trees under the same harness.
+The protected Inbox downloads workflow checks the capture jobs, current pull request and artifact inventory before posting.
+Its comment links to a capture attempt and two seven-day Actions downloads.
+Each archive contains a fixed text result and, when available, a 1440 by 900 PNG.
+A failed assertion can still have a useful image.
+A failed capture can produce text alone.
+The runner rebuilds pixels and withholds suspected sensitive text using OCR.
+OCR can miss text and a hostile page can imitate the expected screen, so use synthetic inputs only.
+Any signed-in user can read public repository artifacts.
+Private downloads require repository read access.
+
+Dispatch Inbox downloads on protected main with the capture run ID to reconcile deleted or expired artifacts.
+Run a new capture after a push or a base change.
+The bot checks the ID recorded in its earlier workflow jobs before editing a comment.
+A missing receipt, unavailable storage or a failed publisher can leave old evidence on the thread.
+Check the printed revisions and run before using the comparison.
+Capture and publication are optional and have no queue gate.

@@ -1,0 +1,71 @@
+name: Inbox downloads
+on:
+  workflow_run:
+    workflows: [Dashboard capture]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Dashboard capture run ID to reconcile
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: inbox-comments
+  cancel-in-progress: false
+jobs:
+  source:
+    if: github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      program: ${{ steps.read.outputs.program }}
+      reviewer: ${{ steps.read.outputs.reviewer }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci
+            .factory
+      - id: read
+        run: |
+          echo "program=$(base64 -w0 scripts/ci/capture-links.ts)" >> "$GITHUB_OUTPUT"
+          reviewer=$(yq -er '.factory.reviewerLogin' .factory/project.yml)
+          [[ "$reviewer" =~ ^[A-Za-z0-9-]+$ ]]
+          echo "reviewer=$reviewer" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: write
+    outputs:
+      record: ${{ steps.comment.outputs.record }}
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - id: comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROGRAM: ${{ needs.source.outputs.program }}
+          REVIEWER: ${{ needs.source.outputs.reviewer }}
+          CAPTURE_ID: ${{ github.event.workflow_run.id || inputs.run }}
+        run: |
+          echo "$PROGRAM" | base64 -d > capture-links.ts
+          node capture-links.ts
+  # A permanent API receipt binds the comment ID to this protected writer.
+  record:
+    needs: publish
+    if: needs.publish.outputs.record != ''
+    name: ${{ needs.publish.outputs.record }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - run: echo 'Recorded Inbox comment'
