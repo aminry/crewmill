@@ -3478,7 +3478,7 @@ test.each(['notes.md', 'node_modules/pkg.js'])(
   (file) => {
     const t = setup();
     const folder = t.folder('review-' + randomUUID(), {});
-    mkdirSync(join(folder, 'node_modules'));
+    if (file.includes('/')) mkdirSync(join(folder, 'node_modules'));
     writeFileSync(join(folder, file), 'done');
     mkdirSync(join(folder, 'code', '.git'), { recursive: true });
     for (const listing of [
