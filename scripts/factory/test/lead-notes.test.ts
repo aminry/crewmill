@@ -410,3 +410,27 @@ describe('issuePull', () => {
     ).toBeUndefined();
   });
 });
+
+test('provider notices are capped without evicting issue notes and retries keep failed deliveries', () => {
+  const t = setup([]);
+  const events: string[] = [];
+  const paths = t.paths;
+  queueLeadNote(paths, { issue: '4112', slot: 'backend-a' });
+  for (let i = 0; i < 65; i++) {
+    const id = '10000000-0000-4000-8000-' + String(i).padStart(12, '0');
+    queueLeadNote(
+      paths,
+      { kind: 'provider-exit', at: i, agents: [id] },
+      (line) => events.push(line),
+    );
+  }
+  const saved = readBook(paths).pending;
+  expect(Object.keys(saved)).toHaveLength(65);
+  expect(saved['4112']).toBeDefined();
+  expect(saved['exit:10000000-0000-4000-8000-000000000000']).toBeUndefined();
+  expect(events.join(' ')).toContain('at capacity');
+  retryLeadNotes({ paths, provider: () => false });
+  expect(readBook(paths).pending).toEqual(saved);
+  retryLeadNotes({ paths, provider: () => true });
+  expect(Object.keys(readBook(paths).pending)).toEqual(['4112']);
+});
