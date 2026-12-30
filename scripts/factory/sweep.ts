@@ -62,7 +62,7 @@ const legacyName = (name: string) =>
   LEGACY_ROLES.some((pattern) => pattern.test(name));
 
 import { drainReviews, ReviewStoreChanged } from './review-cleanup.ts';
-import { reviewGeneration, sweepReviews } from './sweep-reviews.ts';
+import { ReviewChanges, sweepReviews } from './sweep-reviews.ts';
 import { FACTORY, PRODUCT_REPO } from './project.ts';
 import {
   CHECKOUTS_PER_TICK,
@@ -317,15 +317,10 @@ function gather(deps: SweepDeps): Evidence | string {
   };
 }
 
-function judge(
-  deps: SweepDeps,
+function inUseBySession(
   evidence: Evidence,
-  { root, path, name, minAgeHours }: Folder,
-  inspect?: (directory: string) => string | undefined,
-  notes = false,
-  until = Date.now() + 60_000,
-  strictReview = false,
-): Tree {
+  { name, path }: Pick<Folder, 'name' | 'path'>,
+) {
   if (evidence.ids.some((id) => name.toLowerCase().includes(id)))
     return { keep: 'a live session’s ID is in its name' };
   if (evidence.workdirs.some((folder) => under(folder, path)))
@@ -338,6 +333,19 @@ function judge(
     return { keep: 'holds a registered git worktree' };
   if (names(evidence.handovers, name))
     return { keep: 'a current handover names it' };
+}
+
+function judge(
+  deps: SweepDeps,
+  evidence: Evidence,
+  { root, path, name, minAgeHours }: Folder,
+  inspect?: (directory: string) => string | undefined,
+  notes = false,
+  until = Date.now() + 60_000,
+  strictReview = false,
+): Tree {
+  const held = inUseBySession(evidence, { name, path });
+  if (held) return held;
   // Only the direct child can authorize disposable files outside a checkout.
   // Repeat this decision on remote retries and immediately before deletion.
   const cutoff = deps.now().getTime() - UNCHANGED_MS;
@@ -530,16 +538,14 @@ export function sweep(deps: SweepDeps): SweepResult {
     ...(deps.projects ?? []).map((p) => p.home),
   ]);
   let history: ReturnType<typeof sweepReviews> | undefined;
-  let generation: string | null = null;
+  let changes: ReviewChanges | undefined;
   const readReviews = () => {
     if (!history) {
-      generation = reviewGeneration(homes);
-      history = sweepReviews(homes, projects, deps.out);
+      changes = new ReviewChanges(homes);
+      history = sweepReviews(homes, projects, deps.out, changes);
     }
     return history;
   };
-  const unchanged = () =>
-    generation !== null && generation === reviewGeneration(homes);
 
   if (reviewPass) {
     let unavailable = 0;
@@ -603,7 +609,9 @@ export function sweep(deps: SweepDeps): SweepResult {
               return refuse('workspace in use');
             if (history?.(name, undefined, {}) !== 'verified')
               return refuse('review no longer verified');
-            if (!unchanged()) throw new ReviewStoreChanged();
+            const valid = changes?.current(name);
+            if (valid === undefined) throw new ReviewStoreChanged();
+            if (!valid) return refuse('review records changed or unreadable');
             return !off() || refuse('cleanup disabled');
           },
           cwd: deps.cwd,
@@ -968,10 +976,8 @@ export function sweep(deps: SweepDeps): SweepResult {
   const root = deps.root;
   const before = free(deps, root);
   // Looked at again right before deleting: sizing takes a while.
-  // All candidates share one installation snapshot. Only a pass that
-  // might remove a listed folder must refresh it after the initial checks.
-  // Resolve pull evidence together, then check the store generation before
-  // acting on any result. A concurrent update defers review removal.
+  // Resolve pull evidence together. A due review also needs fresh
+  // activity evidence and its own row checked after the final walk.
   const retirement = new CommitProof(deps.run);
   for (const one of due) reviews(one.name, retirement);
   retirement.resolve();
@@ -989,6 +995,7 @@ export function sweep(deps: SweepDeps): SweepResult {
   for (const one of due) {
     const review = reviews(one.name, retirement);
     if (review === 'pending' || review === 'live' || review === 'unavailable') {
+      next.push(one);
       kept.set(one.path, 'review unconfirmed');
       continue;
     }
@@ -1027,8 +1034,21 @@ export function sweep(deps: SweepDeps): SweepResult {
         continue;
       }
     }
-    // Right before each delete: the root is still the marked root, and this
-    // folder is a real folder directly in it, not a link or a moved thing.
+    if (review) {
+      const final = gather(deps);
+      const busy =
+        typeof final === 'string' ? final : inUseBySession(final, one)?.keep;
+      if (
+        busy ||
+        !changes?.current(one.name) ||
+        reviews(one.name, retirement) !== review
+      ) {
+        next.push(one);
+        kept.set(one.path, busy ?? 'review records changed');
+        continue;
+      }
+    }
+    // Only a real, unchanged child of the marked root can be removed.
     if (existsSync(join(deps.paths.root, 'scratch-sweep.off'))) {
       deps.out(
         'off: scratch-sweep.off appeared during the pass, stopping deletions',
@@ -1043,10 +1063,6 @@ export function sweep(deps: SweepDeps): SweepResult {
     if (unsafe) {
       deps.out(`REFUSED: ${unsafe}; nothing more was deleted`);
       return 'refused';
-    }
-    if (review && !unchanged()) {
-      kept.set(one.path, 'review records changed');
-      continue;
     }
     if (tree.newest !== one.newest) {
       kept.set(one.path, 'changed since listing');

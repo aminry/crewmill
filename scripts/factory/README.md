@@ -2994,8 +2994,10 @@ The sweep removes links without following them.
 If checkout proof fails, the job can still prune idle downloads directly under the review and ignored node_modules inside a checkout when neither HEAD nor the index tracks them.
 The armed hourly scratch sweep retries up to 64 finished reviews separately from its daily listing, without the quiet day or listing delay.
 The pass reads the review records once and checks file identities, sizes and change times again before removal.
-A queue replacement, archive update or unreadable store stops the hourly batch without advancing the cursor, so the next tick retries the remaining folders with fresh evidence.
-The daily pass still processes unrelated scratch.
+The sweep rereads only changed files, at most 128 times per file per pass.
+A change to a folder's own records or a conflicting owner defers that folder alone.
+The daily sweep carries its unchanged listing to the next pass.
+A newly unreadable source or the read limit stops the hourly batch, while unrelated daily scratch can still proceed.
 A missing entry during inspection permits one fresh traversal within the deadline.
 Unreadable content and incomplete checkouts stay in place, with the failing operation and error code logged when available.
 The hourly listing reports how many folders it kept for a missing Git index, separately from an index of the wrong type.

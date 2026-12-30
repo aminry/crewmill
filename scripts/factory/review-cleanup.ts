@@ -22,7 +22,7 @@ import type { Runner } from './runner.ts';
 import type { ReviewRequest } from './review-request.ts';
 import type { AgentRuntime } from './runtime/runtime.ts';
 
-// A review store can change during either pruning or the final check.
+// A newly unreadable store during pruning or removal can conceal a conflict.
 // Abort this batch without advancing the cursor on stale evidence.
 export class ReviewStoreChanged extends Error {}
 
@@ -280,7 +280,7 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
   } catch (error) {
     if (!(error instanceof ReviewStoreChanged)) throw error;
     deps.out(
-      'review records changed or unreadable: stopping before the next removal, cursor retained',
+      'review store unavailable: stopping before the next removal, cursor retained',
     );
     return;
   }

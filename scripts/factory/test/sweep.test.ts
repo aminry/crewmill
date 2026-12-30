@@ -18,6 +18,7 @@ import { sweepReviews, finishedReview } from '../sweep-reviews.ts';
 import { walk } from '../scratch-tree.ts';
 import { inspectFolders } from '../runner-folders.ts';
 import * as reviewInspection from '../runner-review.ts';
+import * as reviewArchives from '../review-archive.ts';
 import { reviewPressure } from '../sweep-size.ts';
 import { randomUUID } from 'node:crypto';
 import { RuntimeError } from '../runtime/runtime.ts';
@@ -3766,51 +3767,199 @@ test('a linked review store cannot stop unrelated daily cleanup', () => {
   expect(existsSync(review)).toBe(true);
 });
 
-test.each(['unrelated write', 'unreadable queue'])(
-  'a mid-batch %s stops work and resumes before the first deferred review',
-  (kind) => {
-    const { t, rows, add } = reviewBacklog();
-    const folders = Array.from({ length: 80 }, add);
-    const file = join(t.home, 'review-sessions.json');
-    writeFileSync(file, JSON.stringify(rows));
+test('an unreadable mid-batch queue stops work and resumes before the first deferred review', () => {
+  const { t, rows, add } = reviewBacklog();
+  const folders = Array.from({ length: 80 }, add);
+  const file = join(t.home, 'review-sessions.json');
+  writeFileSync(file, JSON.stringify(rows));
+  let reads = 0;
+  const run: Runner = (cmd, args, opts) => {
+    // Initial evidence and shortlist, then two completed removals and
+    // a write during the third folder's full inspection.
+    if (cmd === 'ps' && ++reads === 7) {
+      renameSync(file, file + '.saved');
+      symlinkSync(file + '.saved', file);
+    }
+    return t.run(cmd, args, opts);
+  };
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+  expect(folders.filter((path) => !existsSync(path))).toEqual(
+    folders.slice(0, 2),
+  );
+  expect(reads).toBe(8);
+  expect(t.out.join(' ')).toContain('cursor retained');
+  unlinkSync(file);
+  renameSync(file + '.saved', file);
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass());
+  expect(t.out.find((line) => line.startsWith('removed finished'))).toContain(
+    basename(folders[2]!),
+  );
+  expect(folders.slice(2, 66).every((path) => !existsSync(path))).toBe(true);
+});
+
+test('busy review queues still drain past refused downloads even when a write happens on every pass', () => {
+  const { t, rows, add } = reviewBacklog();
+  const refused = Array.from({ length: 10 }, add);
+  const completed = Array.from({ length: 70 }, add);
+  for (const path of refused) {
+    mkdirSync(join(path, 'code'));
+    writeFileSync(join(path, 'code', '.git'), 'invalid');
+    mkdirSync(join(path, 'tools'));
+    writeFileSync(join(path, 'tools', 'tool'), 'download');
+  }
+  const file = join(t.home, 'review-sessions.json');
+  writeFileSync(file, JSON.stringify(rows));
+  for (let pass = 0; pass < 2; pass++) {
     let reads = 0;
     const run: Runner = (cmd, args, opts) => {
-      // Initial evidence and shortlist, then two completed removals and
-      // a write during the third folder's full inspection.
-      if (cmd === 'ps' && ++reads === 7) {
-        if (kind === 'unreadable queue') {
-          renameSync(file, file + '.saved');
-          symlinkSync(file + '.saved', file);
-        } else
-          writeFileSync(
-            file,
-            JSON.stringify([
-              ...rows,
-              { repo: 'other/registry', id: randomUUID() },
-            ]),
-          );
+      if (cmd === 'ps' && ++reads === 3) {
+        writeFileSync(
+          file,
+          JSON.stringify([
+            ...rows,
+            { id: randomUUID(), repo: 'other/registry' },
+          ]),
+        );
       }
       return t.run(cmd, args, opts);
     };
     t.world.now += HOUR;
     afterReviewSetup(t.world.now, () => t.pass('on', { run }));
-    expect(folders.filter((path) => !existsSync(path))).toEqual(
-      folders.slice(0, 2),
+    expect(completed.filter((path) => existsSync(path))).toHaveLength(
+      pass === 0 ? 16 : 0,
     );
-    expect(reads).toBe(8);
-    expect(t.out.join(' ')).toContain('cursor retained');
-    if (kind === 'unreadable queue') {
-      unlinkSync(file);
-      renameSync(file + '.saved', file);
+    expect(refused.every((path) => existsSync(path))).toBe(true);
+    expect(reads).toBeGreaterThan(3);
+  }
+  expect(existsSync(join(refused[0]!, 'tools'))).toBe(false);
+});
+
+test('a conflict during download pruning protects only the newly claimed folder', () => {
+  const { t, rows, add } = reviewBacklog();
+  const kept = add();
+  const free = add();
+  mkdirSync(join(kept, 'code'));
+  writeFileSync(join(kept, 'code', '.git'), 'invalid');
+  mkdirSync(join(kept, 'tools'));
+  const note = join(kept, 'tools', 'tool');
+  writeFileSync(note, 'download');
+  const file = join(t.home, 'review-sessions.json');
+  writeFileSync(file, JSON.stringify(rows));
+  const other = join(t.base, 'other');
+  mkdirSync(other);
+  let reads = 0;
+  const run: Runner = (cmd, args, opts) => {
+    if (cmd === 'ps' && ++reads === 3)
+      writeFileSync(
+        join(other, 'review-sessions.json'),
+        JSON.stringify([rows[0]]),
+      );
+    return t.run(cmd, args, opts);
+  };
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () =>
+    t.pass('on', { run, projects: [{ repo: PRODUCT_REPO, home: other }] }),
+  );
+  expect(t.out.join(' ')).toContain('review records changed or unreadable');
+  expect(readFileSync(note, 'utf8')).toBe('download');
+  expect(existsSync(free)).toBe(false);
+});
+
+test('queue writes before every folder preserve changed rows and drain the rest within the hourly budget', () => {
+  const { t, rows, add } = reviewBacklog();
+  const folders = Array.from({ length: 64 }, add);
+  const file = join(t.home, 'review-sessions.json');
+  const archive = join(t.home, 'review-sessions-archive.jsonl');
+  writeFileSync(archive, JSON.stringify({ repo: 'other/registry' }) + '\n');
+  writeFileSync(file, JSON.stringify(rows));
+  using archiveReads = vi.spyOn(reviewArchives, 'readArchiveSlice');
+  let writes = 0;
+  let processReads = 0;
+  const run: Runner = (cmd, args, opts) => {
+    // The first two reads are the snapshot and shortlist. Every removal
+    // then performs one full inspection and one fresh process check.
+    if (
+      cmd === 'ps' &&
+      ++processReads > 2 &&
+      processReads % 2 === 0 &&
+      writes < folders.length
+    ) {
+      writes++;
+      const changed = rows.map((row, i) =>
+        i === 7 && writes >= 7
+          ? { ...(row as object), status: 'active', archivedAt: undefined }
+          : row,
+      );
+      writeFileSync(
+        file,
+        JSON.stringify([
+          ...changed,
+          { repo: 'other/registry', id: randomUUID() },
+        ]),
+      );
     }
-    t.world.now += HOUR;
-    afterReviewSetup(t.world.now, () => t.pass());
-    expect(t.out.find((line) => line.startsWith('removed finished'))).toContain(
-      basename(folders[2]!),
+    return t.run(cmd, args, opts);
+  };
+  t.world.now += HOUR;
+  const start = performance.now();
+  afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+  expect(performance.now() - start).toBeLessThan(8000);
+  expect(writes).toBe(64);
+  expect(folders.filter((path) => existsSync(path))).toEqual([folders[7]]);
+  expect(
+    t.out.filter((line) => line.startsWith('outside registry:')),
+  ).toHaveLength(1);
+  expect(
+    archiveReads.mock.calls.filter(([path]) => path === archive),
+  ).toHaveLength(1);
+  // The owner finishes again before the next pass.
+  writeFileSync(file, JSON.stringify(rows));
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass());
+  expect(existsSync(folders[7]!)).toBe(false);
+});
+
+test('daily retirement refreshes changed records and retains a deferred listing for tomorrow', () => {
+  const t = setup();
+  const rows = Array.from({ length: 3 }, (_, number) => ({
+    id: randomUUID(),
+    repo: PRODUCT_REPO,
+    number: number + 1,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: 'a'.repeat(40),
+    status: 'failed',
+    requestedAt: '2026-11-02T00:00:00Z',
+    attempts: 1,
+    archivedAt: '2026-11-03T00:00:00Z',
+    verdict: { word: 'APPROVE', id: number + 1 },
+  }));
+  const folders = rows.map((row) =>
+    t.folder('review-' + row.id, { 'notes.md': 'done' }),
+  );
+  const file = join(t.home, 'review-sessions.json');
+  writeFileSync(file, JSON.stringify(rows));
+  expect(t.pass()).toBe('dry');
+  t.world.now += 24 * HOUR;
+  t.world.onDf = () =>
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { ...rows[0], status: 'active', archivedAt: undefined },
+        ...rows.slice(1),
+        { repo: 'other/registry', id: randomUUID() },
+      ]),
     );
-    expect(folders.slice(2, 66).every((path) => !existsSync(path))).toBe(true);
-  },
-);
+  expect(t.pass()).toBe('swept');
+  expect(folders.map((path) => existsSync(path))).toEqual([true, false, false]);
+  t.world.onDf = () => {};
+  writeFileSync(file, JSON.stringify(rows));
+  t.world.now += 24 * HOUR;
+  expect(t.pass()).toBe('swept');
+  expect(existsSync(folders[0]!)).toBe(false);
+});
 
 test('one history read serves a batch of completed reviews', () => {
   const { t, rows, add } = reviewBacklog();
