@@ -86,6 +86,7 @@ crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
 crewmill dependency-notices
+crewmill doctor --first-app <org/repo> <passing-sha> <failing-sha>  register the first Review gates App in an owner terminal
 crewmill doctor --publisher <owner/repo> <passing-sha> <failing-sha>  verify the existing Review gates App before setup
 crewmill doctor --auto             the watch job's repair pass: every 10 minutes, with watch.repairs (watchRepairs in config apply) dry it logs the lead-safe repairs it would make to repairs.log in the project home, and on it applies them, logs each one and tells the lead; off does nothing
 crewmill doctor [--fix] [--dry-run]  preview repairs with --dry-run, confirm each with --fix (owner-only repairs require an owner shell), or run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
@@ -1322,6 +1323,49 @@ Both observations must come from the last day and follow the latest key and ID u
 If verification fails, inspect the App installation, environment and pins manually and repeat with fresh heads after repair.
 Check for a partially registered App before considering first installation.
 Only the owner should repair or replace an existing App.
+
+### First Review gates App (owner terminal)
+
+Use a trusted checkout on the owner's machine with a current GitHub CLI signed in to github.com as the organization owner.
+Use the machine's own browser and disable session recording, shell tracing and debug logging.
+Stop for manual inspection if registration, installation, a key, a variable or any pin already exists.
+A working publisher passes `crewmill doctor --publisher` on two fresh disposable heads and needs no new registration.
+
+Prepare the organization repository on protected main with landing disabled.
+Require a pull request and the first configured status check pinned to its integration in an active main ruleset with an empty bypass list.
+Use one owner for rehearsal.
+Keep any existing code owner requirement.
+Create an empty review-gates environment with administrator bypass disabled and exactly one deployment branch named main.
+Review all workflows that can use this environment and the code they execute at the displayed commit.
+Require G6 and G6 risk in main's explicit review policy on the project, queue, publisher, workflows, CODEOWNERS and proof harnesses.
+Repair any listed paths manually before retrying.
+Pin the intended unused lowercase App slug in the queue and project, with ID 1 as the unconfigured placeholder, and the publish job as in the Review gates workflow.
+
+1. In the owner terminal run `crewmill doctor --first-app <org/repo> <passing-sha> <failing-sha>` with distinct 40-character disposable heads.
+   Check the organization and repository IDs, slug, commit, grants and environment writes, then type `register <org/repo>`.
+2. Open the one-use loopback link in a private browser window within ten minutes and submit the form once.
+   Check the organization and unchanged App name before accepting.
+   Close the returned tab and use the terminal's organization settings link.
+3. Delete the generated client secret, refresh and verify an empty client secret list.
+   Check that the App is private, webhook inactive, callback list empty and user authorization on installation and device flow unchecked.
+   GitHub omits these fields from its App read, so the owner must inspect each in Settings and type `verified <app-id>` only when all are visible and correct.
+4. Install with Only select repositories and exactly the approved repository.
+   Stop on any OAuth prompt, extra permission or mismatch.
+   Type `upload <org/repo>` after the installation completes.
+   The command checks the actual selected repository ID and protections again, passes the in-memory key through stdin to GitHub CLI for local encryption and environment upload, and creates the App ID variable.
+5. Submit the printed numeric App ID as the sole pin change by protected pull request.
+   Run both probes after that lands, then type `verify`.
+   Require both conclusions from the pinned source, project, workflow and queue pins and main and environment protections before enabling landing separately.
+
+Close the private window and terminal after a stop.
+Keep all links, codes, key material and generated secrets out of logs, shell arguments, tickets and chat.
+Only nonsecret attempt and upload markers live under `~/.local/state/crewmill/publisher/` keyed by repository ID.
+After interruption inspect the App settings, installations and environment key metadata before doing anything else.
+Remove any generated client secret.
+If no environment key exists, remove the unused App and installation or generate and upload a replacement manually.
+Only after confirmed removal of an unused registration may the owner remove its local registration marker and explicitly start over.
+If the key exists, preserve it, finish any missing ID variable and pins manually and run `crewmill doctor --publisher <org/repo> <passing-sha> <failing-sha>` with fresh runs.
+For trial cleanup disable Actions, remove the environment and installation, delete the disposable App and repository and confirm their absence in organization settings.
 
 ### Setup steps
 

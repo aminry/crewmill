@@ -1,0 +1,287 @@
+import { createSign } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import type { Runner } from '../runner.ts';
+import { publisherProblem } from './publisher.ts';
+import { register, convert, verifySettings } from './manifest.ts';
+import { ensure, preflight, readApi } from './publisher-preflight.ts';
+
+type Plan = ReturnType<typeof preflight>;
+type App = Awaited<ReturnType<typeof convert>>;
+type Github = (
+  path: string,
+  authorization: string,
+  method?: string,
+) => Promise<unknown>;
+
+export async function github(
+  path: string,
+  authorization: string,
+  method = 'GET',
+) {
+  const response = await fetch('https://api.github.com/' + path, {
+    method,
+    redirect: 'error',
+    signal: AbortSignal.timeout(15000),
+    headers: {
+      Authorization: 'Bearer ' + authorization,
+      Accept: 'application/vnd.github+json',
+    },
+  });
+  ensure(response.ok);
+  if (method === 'DELETE') return null;
+  return response.json();
+}
+
+function minimal(permissions: Record<string, string>, events: unknown) {
+  return (
+    isDeepStrictEqual(permissions, { checks: 'write', metadata: 'read' }) &&
+    isDeepStrictEqual(events, [])
+  );
+}
+
+function jwt(app: App) {
+  const now = Math.floor(Date.now() / 1000);
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString('base64url');
+  const data =
+    encode({ alg: 'RS256', typ: 'JWT' }) +
+    '.' +
+    encode({ iat: now - 60, exp: now + 300, iss: String(app.id) });
+  return (
+    data +
+    '.' +
+    createSign('RSA-SHA256').update(data).sign(app.pem, 'base64url')
+  );
+}
+
+export function identity(app: App, plan: Plan) {
+  verifySettings(app);
+  ensure(
+    Number.isSafeInteger(app.id) &&
+      app.id > 0 &&
+      app.slug === plan.slug &&
+      app.owner.id === plan.owner &&
+      app.owner.login === plan.org &&
+      minimal(app.permissions, app.events),
+  );
+}
+
+export async function installation(
+  api: Github,
+  auth: string,
+  app: App,
+  plan: Plan,
+) {
+  const current = await api('app', auth);
+  ensure(current && typeof current === 'object' && 'id' in current);
+  identity(current as App, plan);
+  ensure(current.id === app.id);
+  const installs = await api('app/installations?per_page=100', auth);
+  ensure(Array.isArray(installs) && installs.length === 1);
+  const install = installs[0];
+  ensure(
+    install.app_id === app.id &&
+      install.account.id === plan.owner &&
+      install.repository_selection === 'selected' &&
+      install.suspended_at === null &&
+      Number.isSafeInteger(install.id) &&
+      minimal(install.permissions, install.events),
+  );
+  const result = await api(
+    'app/installations/' + install.id + '/access_tokens',
+    auth,
+    'POST',
+  );
+  ensure(
+    result &&
+      typeof result === 'object' &&
+      'token' in result &&
+      typeof result.token === 'string' &&
+      result.token.length > 0,
+  );
+  try {
+    const selected = await api(
+      'installation/repositories?per_page=100',
+      result.token,
+    );
+    ensure(
+      selected &&
+        typeof selected === 'object' &&
+        'total_count' in selected &&
+        'repositories' in selected &&
+        Array.isArray(selected.repositories) &&
+        selected.total_count === 1 &&
+        selected.repositories.length === 1 &&
+        selected.repositories[0].id === plan.id &&
+        selected.repositories[0].full_name === plan.repo,
+    );
+  } finally {
+    await api('installation/token', result.token, 'DELETE');
+  }
+}
+
+export function recovery(stage: string) {
+  if (stage === 'uploaded')
+    return 'Check the environment key metadata and App ID. Finish missing pins manually and resume with doctor --publisher on fresh heads. Never replace the uploaded key.';
+  if (stage === 'registered')
+    return 'Inspect the App and remove its generated client secret. Check environment key metadata. If missing, manually generate and upload a replacement or remove the unused App. If present, keep it and finish the ID and probes manually.';
+  return 'Stop. Run doctor --publisher and inspect existing registrations before any new attempt.';
+}
+
+export async function firstApp(
+  run: Runner,
+  [repo, passing, failing]: string[],
+  ask: (message: string) => Promise<string>,
+  out: (line: string) => void,
+  flow = { register, convert, github, jwt },
+  checkpoint: (id: number, stage: string) => void,
+) {
+  let stage = 'initial';
+  let app: App | undefined;
+  try {
+    ensure(
+      repo &&
+        passing &&
+        failing &&
+        /^[a-f0-9]{40}$/.test(passing) &&
+        /^[a-f0-9]{40}$/.test(failing) &&
+        passing !== failing,
+    );
+    if (!publisherProblem(run, repo, passing, failing)) {
+      out('Reuse the verified publisher.');
+      return 0;
+    }
+    const plan = preflight(run, repo);
+    ensure(plan.placeholder === 1, 'Existing App pin. Repair manually.');
+    const env = 'repos/' + repo + '/environments/review-gates';
+    const settings =
+      'https://github.com/organizations/' +
+      plan.org +
+      '/settings/apps/' +
+      plan.slug;
+    out(
+      `Review main ${plan.sha}. Private ${plan.slug} for ${plan.org} (${plan.owner}), Checks write and Metadata read only. Install only on ${repo} (${plan.id}). Create review-gates secret REVIEW_GATES_APP_KEY and variable REVIEW_GATES_APP_ID.`,
+    );
+    ensure(
+      (await ask(
+        'Confirm no prior registration or installation and approve by typing register followed by the repository: ',
+      )) ===
+        'register ' + repo,
+    );
+    ensure(isDeepStrictEqual(plan, preflight(run, repo)));
+    try {
+      checkpoint(plan.id, 'registration');
+    } catch {
+      out(recovery('registered'));
+      return 1;
+    }
+    stage = 'registered';
+    app = await flow.convert(
+      await flow.register(plan.org, plan.slug, (url) =>
+        out('Open this private link once in a private window: ' + url),
+      ),
+    );
+    identity(app, plan);
+    out(
+      `App ${app.id}. Open ${settings}. Delete the generated client secret. Verify zero secrets, private visibility, inactive webhook, no callback URLs, OAuth on install and device flow disabled. Stop if unreadable.`,
+    );
+    ensure(
+      (await ask('Type verified followed by the App ID: ')) ===
+        'verified ' + app.id,
+    );
+    out(
+      `Install via https://github.com/apps/${plan.slug}/installations/new on only ${repo}. Refuse any user authorization.`,
+    );
+    ensure(
+      (await ask('Type upload followed by the repository: ')) ===
+        'upload ' + repo,
+    );
+    const auth = flow.jwt(app);
+    ensure(
+      isDeepStrictEqual(plan, preflight(run, repo, app.id)),
+      'Protection or repository drift.',
+    );
+    // GitHub omits some settings from GET /app. Check the machine-readable
+    // grants immediately after the owner has verified the remaining fields.
+    await installation(flow.github, auth, app, plan);
+    ensure(readApi(run, 'repos/' + repo + '/commits/main').sha === plan.sha);
+    const key = Buffer.from(app.pem);
+    app.pem = '';
+    try {
+      ensure(
+        run(
+          'gh',
+          [
+            'secret',
+            'set',
+            'REVIEW_GATES_APP_KEY',
+            '--repo',
+            'github.com/' + repo,
+            '--env',
+            'review-gates',
+          ],
+          { input: key.toString() },
+        ).code === 0,
+      );
+    } finally {
+      key.fill(0);
+    }
+    stage = 'uploaded';
+    checkpoint(plan.id, stage);
+    ensure(
+      readApi(run, env + '/secrets/REVIEW_GATES_APP_KEY').name ===
+        'REVIEW_GATES_APP_KEY',
+    );
+    ensure(
+      run('gh', [
+        'api',
+        '--hostname',
+        'github.com',
+        '--method',
+        'POST',
+        env + '/variables',
+        '-f',
+        'name=REVIEW_GATES_APP_ID',
+        '-f',
+        'value=' + app.id,
+      ]).code === 0,
+    );
+    const variable = readApi(run, env + '/variables/REVIEW_GATES_APP_ID');
+    ensure(variable.value === String(app.id));
+    out(
+      `Set factory.gateCheck.app.id to ${app.id} on protected main by reviewed PR. Keep slug ${plan.slug}. Run fresh passing and failing checks. Keep landing off.`,
+    );
+    ensure((await ask('Type verify when both finish: ')) === 'verify');
+    const final = preflight(run, repo, app.id, true);
+    ensure(
+      final.placeholder === app.id &&
+        final.slug === plan.slug &&
+        final.id === plan.id &&
+        final.owner === plan.owner,
+    );
+    ensure(
+      !publisherProblem(run, repo, passing, failing),
+      'Check the pins and both check sources.',
+    );
+    ensure(isDeepStrictEqual(final, preflight(run, repo, app.id, true)));
+    out('Publisher verified on both heads.');
+    return 0;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.startsWith('Repair full G6 coverage manually') ||
+        [
+          'Repair queue and workflow pins manually.',
+          'Repair main and environment protections manually.',
+          'Existing App pin. Repair manually.',
+          'Protection or repository drift.',
+          'Environment already configured. Run the publisher doctor or repair manually.',
+        ].includes(error.message))
+    )
+      out(error.message);
+    out(recovery(stage));
+    return 1;
+  } finally {
+    if (app) app.pem = '';
+  }
+}

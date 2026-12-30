@@ -450,3 +450,363 @@ test('unreadable rulesets stop reuse without exposing error text', () => {
   expect(f.lines[0]).toContain('cannot verify');
   expect(f.lines[0]).not.toContain('private error');
 });
+
+import { firstApp } from '../setup/first-app.ts';
+import {
+  manifestForm,
+  callbackCode,
+  register,
+  convert,
+} from '../setup/manifest.ts';
+import { missingProtection, preflight } from '../setup/publisher-preflight.ts';
+
+function fresh() {
+  const f = fixture();
+  const org = f.repo.split('/')[0]!;
+  const owner = { id: 91, login: org, type: 'Organization' };
+  const repository = {
+    ...f.repository,
+    owner,
+    id: 97,
+    permissions: { admin: true },
+    full_name: f.repo,
+  };
+  f.project.review.policy = {
+    maxRounds: 2,
+    default: ['g6'],
+    defaultRisk: ['g6'],
+    classes: [],
+  };
+  f.project.factory.gateCheck.app.id = 1;
+  let registered = false;
+  let installed = false;
+  const answers = [
+    'register ' + f.repo,
+    'verified 42',
+    'upload ' + f.repo,
+    'verify',
+  ];
+  const appData = { ...app, owner: { ...owner }, pem: 'sensitive-material' };
+  const install = {
+    app_id: 42,
+    account: owner,
+    id: 31,
+    repository_selection: 'selected',
+    suspended_at: null,
+    permissions: app.permissions,
+    events: [],
+  };
+  const selected = {
+    total_count: 1,
+    repositories: [{ id: 97, full_name: f.repo }],
+  };
+  const writes: string[][] = [];
+  const lines: string[] = [];
+  let uploaded = false;
+  let id = false;
+  const run: Runner = (cmd, args, options) => {
+    if (args[0] === 'secret') {
+      writes.push(args);
+      uploaded = options?.input === 'sensitive-material';
+      return { code: uploaded ? 0 : 1, stdout: '', stderr: '' };
+    }
+    if (args.includes('POST')) {
+      writes.push(args);
+      id = true;
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    const path = args.at(-1)!;
+    function read() {
+      if (path === 'repos/' + f.repo) return repository;
+      if (path.includes('/git/trees/'))
+        return {
+          truncated: false,
+          tree: [{ path: '.github/workflows/review-gates.yml' }],
+        };
+      if (path.endsWith('/secrets'))
+        return { total_count: +uploaded, secrets: uploaded ? [f.secret] : [] };
+      if (path.endsWith('/variables'))
+        return {
+          total_count: +id,
+          variables: id ? [{ ...f.variable, name: 'REVIEW_GATES_APP_ID' }] : [],
+        };
+      if (path.includes('/installations?'))
+        return {
+          total_count: +installed,
+          installations: installed ? [{ app_slug: app.slug, app_id: 42 }] : [],
+        };
+      if (path.includes('/deployment-branch-policies?'))
+        return { total_count: 1, branch_policies: [f.branch] };
+      if (path.endsWith('/variables/REVIEW_GATES_APP_ID') && !id) return {};
+      return JSON.parse(f.run(cmd, ['api', path]).stdout);
+    }
+    return { code: 0, stdout: JSON.stringify(read()), stderr: '' };
+  };
+  const flow = {
+    register: async () => 'temporary-code',
+    convert: async () => appData,
+    jwt: () => 'ephemeral',
+    github: async (path: string) => {
+      if (path === 'app') return appData;
+      if (path.startsWith('app/installations?')) return [install];
+      if (path.endsWith('/access_tokens')) return { token: 'temporary-token' };
+      if (path === 'installation/token') return null;
+      if (path.startsWith('installation/repositories?')) return selected;
+      throw new Error(path);
+    },
+  };
+  const start = () =>
+    firstApp(
+      run,
+      [f.repo, passing, failing],
+      async (prompt) => {
+        const answer = answers.shift()!;
+        if (prompt.startsWith('Type upload') && answer === 'upload ' + f.repo)
+          installed = true;
+        if (prompt.startsWith('Type verify') && answer === 'verify')
+          f.project.factory.gateCheck.app.id = 42;
+        return answer;
+      },
+      (line) => lines.push(line),
+      flow,
+      (_, stage) => {
+        if (stage === 'registration') {
+          if (registered) throw new Error('duplicate');
+          registered = true;
+        }
+      },
+    );
+  return {
+    f,
+    run,
+    flow,
+    appData,
+    answers,
+    install,
+    selected,
+    lines,
+    writes,
+    start,
+  };
+}
+
+test('register once, verify after upload and resume read only', async () => {
+  const t = fresh();
+  expect(preflight(t.run, t.f.repo).placeholder).toBe(1);
+  expect(await t.start()).toBe(0);
+  expect(t.writes).toHaveLength(2);
+  expect(t.appData.pem).toBe('');
+  expect(await t.start()).toBe(0);
+  expect(t.writes).toHaveLength(2);
+  expect(t.lines.join(' ') + JSON.stringify(t.writes)).not.toMatch(
+    /sensitive-material|temporary-code|temporary-token/,
+  );
+});
+
+test.each([
+  'owner',
+  'public',
+  'client_secrets',
+  'request_oauth_on_install',
+  'device_flow_enabled',
+  'callback_urls',
+  'webhook_active',
+  'all',
+  'second',
+  'wrong',
+  'permission',
+  'drift',
+  'refusal',
+  'expired',
+  'interrupted',
+  'unreadable',
+])('stop before upload for %s', async (reason) => {
+  const t = fresh();
+  if (reason === 'owner') t.appData.owner.id++;
+  if (
+    [
+      'public',
+      'client_secrets',
+      'request_oauth_on_install',
+      'device_flow_enabled',
+      'callback_urls',
+      'webhook_active',
+    ].includes(reason)
+  )
+    Object.assign(t.appData, { [reason]: true });
+  if (reason === 'all') t.install.repository_selection = 'all';
+  if (reason === 'second') t.selected.total_count++;
+  if (reason === 'wrong') t.selected.repositories[0]!.id++;
+  if (reason === 'permission')
+    t.appData.permissions = { ...app.permissions, checks: 'admin' };
+  if (reason === 'drift')
+    t.flow.jwt = () => {
+      t.f.environment.can_admins_bypass = true;
+      return 'auth';
+    };
+  if (reason === 'refusal') t.answers[0] = 'no';
+  if (reason === 'expired')
+    t.flow.convert = async () => {
+      throw new Error('temporary-code');
+    };
+  if (reason === 'interrupted') t.answers[2] = 'stop';
+  if (reason === 'unreadable') t.answers[1] = '';
+  expect(await t.start()).toBe(1);
+  expect(t.writes).toEqual([]);
+  expect(t.lines.join(' ')).not.toMatch(/temporary-code|sensitive-material/);
+  expect(t.lines.at(-1)).toContain(
+    reason === 'refusal' ? 'existing' : 'missing',
+  );
+});
+
+test('report every unprotected control and leave settings alone', () => {
+  const t = fresh();
+  const review = t.f.project.review;
+  review.policy.defaultRisk = [];
+  const before = JSON.stringify(review);
+  expect(
+    missingProtection(review, ['.github/workflows/probe.yml', 'proof/run.ts']),
+  ).toEqual(
+    expect.arrayContaining([
+      '.factory/project.yml',
+      '.mergify.yml',
+      'scripts/ci/review-gates-publish.ts',
+      'CODEOWNERS',
+      '.github/CODEOWNERS',
+      'docs/CODEOWNERS',
+      '.github/workflows/probe.yml',
+      'proof/run.ts',
+    ]),
+  );
+  expect(JSON.stringify(review)).toBe(before);
+});
+
+test('manifest disables user authorization and validates the exact callback', () => {
+  const callback = 'http://127.0.0.1:4000/finish';
+  const form = manifestForm('example', 'example-review', callback, 'nonce');
+  expect(form).toContain('request_oauth_on_install&quot;:false');
+  expect(form).toContain('callback_urls&quot;:[]');
+  expect(
+    callbackCode(callback + '?state=nonce&code=value', callback, 'nonce'),
+  ).toBe('value');
+  for (const query of [
+    '?state=bad&code=value',
+    '?state=nonce&code=one&code=two',
+    '?state=nonce&code=%2F',
+    '?state=nonce&code=' + 'x'.repeat(257),
+    '/other?state=nonce&code=value',
+  ])
+    expect(callbackCode(callback + query, callback, 'nonce')).toBeNull();
+});
+
+test('loopback consumes one callback and closes before exchange', async () => {
+  let replay = '';
+  const code = await register('example', 'example-review', (url) => {
+    void (async () => {
+      const html = await (await fetch(url)).text();
+      const state = html.match(/state=([a-f0-9]+)/)![1];
+      const callback = html.match(/redirect_url&quot;:&quot;([^&]+)/)![1];
+      replay = callback + '?code=one&state=' + state;
+      await fetch(replay);
+    })();
+  });
+  expect(code).toBe('one');
+  await expect(fetch(replay)).rejects.toThrow();
+  await expect(convert('bad/path')).rejects.toThrow();
+});
+
+test('an expired conversion cannot start a second registration', async () => {
+  const t = fresh();
+  let attempts = 0;
+  t.flow.register = async () => {
+    attempts++;
+    throw new Error('registration refused');
+  };
+  const approval = t.answers[0]!;
+  expect(await t.start()).toBe(1);
+  t.answers.unshift(approval);
+  expect(await t.start()).toBe(1);
+  expect(attempts).toBe(1);
+  expect(t.writes).toEqual([]);
+});
+
+test('after key upload a missing pin leaves the key alone on retry', async () => {
+  const t = fresh();
+  t.answers[3] = 'stop';
+  expect(await t.start()).toBe(1);
+  expect(t.lines.at(-1)).toContain('resume');
+  expect(t.writes).toHaveLength(2);
+  expect(await t.start()).toBe(1);
+  expect(t.writes).toHaveLength(2);
+});
+
+test('a settings exemption on the project wins even when a later class asks for G6', () => {
+  const { f } = fresh();
+  const policy = f.project.review.policy;
+  policy.classes = [
+    {
+      name: 'settings',
+      paths: [{ source: '^\\.factory/', flags: '' }],
+      gates: [],
+      risk: ['g6'],
+    },
+    {
+      name: 'controls',
+      paths: [{ source: 'project', flags: '' }],
+      gates: ['g6'],
+      risk: ['g6'],
+    },
+  ];
+  expect(missingProtection(f.project.review, [])).toContain(
+    '.factory/project.yml',
+  );
+});
+
+test('the owner registration form names only the intended grants', () => {
+  const html = manifestForm(
+    'example',
+    'example-review',
+    'http://127.0.0.1:3000/return',
+    'once',
+  );
+  const raw = html.match(/name="manifest" value="([^"]+)"/)![1]!;
+  const fields = JSON.parse(raw.replaceAll('&quot;', '"'));
+  expect(fields.default_permissions).toEqual({
+    checks: 'write',
+    metadata: 'read',
+  });
+  expect(fields.default_events).toEqual([]);
+  expect(fields.hook_attributes.active).toBe(false);
+  expect(fields.public).toBe(false);
+});
+
+test('no user or webhook secret survives exchange and the code never follows a redirect', async () => {
+  const requests: Request[] = [];
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input, init) => {
+      requests.push(new Request(input, init));
+      return Response.json(
+        {
+          client_secret: 'discarded',
+          webhook_secret: 'discarded',
+          id: 42,
+          pem: 'key',
+        },
+        { status: 201 },
+      );
+    };
+    const result = await convert('single-use');
+    expect(result).not.toHaveProperty('client_secret');
+    expect(result).not.toHaveProperty('webhook_secret');
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.headers.has('authorization')).toBe(false);
+    expect(requests[0]?.redirect).toBe('error');
+    expect(requests[0]?.method).toBe('POST');
+    expect(requests[0]?.url).toBe(
+      'https://api.github.com/app-manifests/single-use/conversions',
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
