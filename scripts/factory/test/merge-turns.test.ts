@@ -71,6 +71,21 @@ test('a pass after the deadline and cooldown records a fresh first conflict', ()
   expect(pass(165).wait(2)?.holder).toBe(1);
 });
 
+test('a failed read lets others through without granting a competing turn', () => {
+  const { pass, conflict, state } = scenario();
+  conflict(2, 'c', 5);
+  const deadline = state.candidates[1]?.until;
+  const job = pass(10);
+  job.unavailable();
+  expect(job.wait(2)).toBeUndefined();
+  job.approve(2, 'd', 10);
+  job.conflict(2, 'd');
+  expect(state.candidates[2]?.until).toBeUndefined();
+  expect(state.candidates[2]?.conflict).toBe('c');
+  expect(state.candidates[1]?.until).toBe(deadline);
+  expect(pass(15).wait(2)?.holder).toBe(1);
+});
+
 test('earliest approval wins even in reverse order and holders never wait', () => {
   const { pass, state, pulls } = scenario();
   state.candidates = {

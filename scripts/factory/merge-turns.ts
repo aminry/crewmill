@@ -239,6 +239,7 @@ export function mergeTurns(
       )
         return;
       if (
+        readable &&
         entry.conflict &&
         ![...members.get(number)!].some((p) => candidates[p.number]?.until) &&
         !blocker(number, false)
