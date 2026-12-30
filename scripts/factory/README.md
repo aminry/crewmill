@@ -1313,7 +1313,9 @@ Before considering registration, run `crewmill doctor --publisher <owner/repo> <
 Supply full commit IDs from two disposable pull request heads, one approved and one refused by Review gates.
 Use fresh probes after any change to the installation or workflow.
 The doctor reads GitHub without opening pull requests or changing settings.
-It checks main's project, workflow and Mergify pins, the environment variable and key metadata, and the publishing App's ID, slug and permissions on both heads.
+It checks the default branch's project, workflow and Mergify pins, the environment variable and key metadata, and the publishing App's ID, slug and permissions on both heads.
+It applies the merge job's protection checks to that branch and the key's environment, checks that only the publish job names the environment and rejects symlinks in all three configuration files.
+The App must have no event subscriptions.
 It looks through all verdicts on each head because an approval often supersedes a refusal.
 Both observations must come from the last day and follow the latest key and ID updates.
 If verification fails, inspect the App installation, environment and pins manually and repeat with fresh heads after repair.

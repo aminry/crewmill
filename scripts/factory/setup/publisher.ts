@@ -1,5 +1,7 @@
 import { parse } from 'yaml';
 import type { GateCheckSettings } from '../project-types.ts';
+import { guardProblem, type GuardApi } from '../review-gates-guard.ts';
+import { readOnlyRunner } from './changes.ts';
 import type { Runner } from '../runner.ts';
 import {
   checkProjectText,
@@ -16,6 +18,7 @@ function pinsMatch(
   queue: string,
   workflow: string,
   gate: GateCheckSettings,
+  base: string,
 ): boolean {
   const rules: unknown = parse(queue, { schema: 'core' })?.queue_rules;
   const required = 'check-success = @' + gate.app.slug + '/' + gate.name;
@@ -30,7 +33,18 @@ function pinsMatch(
   )
     return false;
 
-  const publish = parse(workflow, { schema: 'core' })?.jobs?.publish;
+  const jobs = parse(workflow, { schema: 'core' })?.jobs;
+  if (!isPlainObject(jobs)) return false;
+  for (const [name, job] of Object.entries(jobs)) {
+    if (!isPlainObject(job)) return false;
+    if (name === 'publish') continue;
+    const environment = isPlainObject(job.environment)
+      ? job.environment.name
+      : job.environment;
+    if (environment === gate.environment) return false;
+  }
+  const publish = jobs.publish;
+  if (!isPlainObject(publish)) return false;
   return (
     publish?.environment === gate.environment &&
     Array.isArray(publish.steps) &&
@@ -38,6 +52,7 @@ function pinsMatch(
       if (!isPlainObject(step) || !isPlainObject(step.env)) return false;
       return (
         step.run === 'node scripts/ci/review-gates-publish.ts' &&
+        step.env.BASE === base &&
         step.env.CHECK_NAME === gate.name &&
         step.env.APP_ID === '${{ vars.REVIEW_GATES_APP_ID }}' &&
         step.env.APP_KEY === '${{ secrets.REVIEW_GATES_APP_KEY }}'
@@ -63,11 +78,14 @@ function observed(
     return false;
   const checks = data.check_runs.filter((run) => run?.name === gate.name);
   return (
+    checks.length === data.check_runs.length &&
     checks.every(
       (run) =>
         run.head_sha === head &&
         run.app?.id === gate.app.id &&
         run.app.slug === gate.app.slug &&
+        Array.isArray(run.app.events) &&
+        run.app.events.length === 0 &&
         run.app.permissions?.checks === 'write' &&
         Object.keys(run.app.permissions).every(
           (key) =>
@@ -88,7 +106,7 @@ function observed(
 
 /** Read only. A missing pin can also mean an interrupted installation. */
 export function publisherProblem(
-  run: Runner,
+  runner: Runner,
   repo: string,
   passing: string,
   failing: string,
@@ -100,19 +118,53 @@ export function publisherProblem(
     passing === failing
   )
     return 'supply a repository and two distinct full head SHAs';
+  const run = readOnlyRunner(runner, 'publisher doctor');
   const root = 'repos/' + repo;
   function get(path: string) {
     const result = readJson(run, ['api', path]);
     return result.ok && isPlainObject(result.data) ? result.data : null;
   }
-  const main = get(root + '/commits/main')?.sha;
-  if (typeof main !== 'string' || !SHA.test(main)) return 'cannot verify main';
-  const project = readRepoFile(run, repo, main, PROJECT_FILE_PATH);
-  if (project.state !== 'file') return 'cannot read the project on main';
-  const config = checkProjectText(project.text, repo, 'main', 'ignore').config;
+  const base = get(root)?.default_branch;
+  if (
+    typeof base !== 'string' ||
+    !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(base) ||
+    base.includes('..') ||
+    base.includes('//')
+  )
+    return 'cannot verify the default branch';
+  const tip = root + '/commits/' + encodeURIComponent(base);
+  const sha = get(tip)?.sha;
+  if (typeof sha !== 'string' || !SHA.test(sha))
+    return 'cannot verify the default branch tip';
+  const file = (path: string) =>
+    readRepoFile(run, repo, sha, path, { regular: true });
+  const project = file(PROJECT_FILE_PATH);
+  if (project.state !== 'file')
+    return 'cannot read the project on the default branch';
+  const config = checkProjectText(project.text, repo, base, 'ignore').config;
   const gate = config?.factory.gateCheck;
-  if (!gate || config.factory.repo !== repo)
-    return 'verify the project App pin and any prior registration manually';
+  if (
+    !gate ||
+    config.factory.repo.toLowerCase() !== repo.toLowerCase() ||
+    config.factory.base !== base
+  )
+    return 'verify the project repository, base and App pin manually';
+  if (
+    !/^[^/\\]+\.ya?ml$/.test(gate.workflow) ||
+    ['.', '..'].includes(gate.environment)
+  )
+    return 'check the workflow filename and environment';
+  const api: GuardApi = <T>(path: string) => {
+    const result = readJson(run, ['api', root + '/' + path]);
+    if (!result.ok) throw new Error('unreadable protection');
+    return result.data as T;
+  };
+  try {
+    if (guardProblem(api, base, gate, config.factory.requiredChecks[0]!))
+      return 'repair the environment and default branch protections';
+  } catch {
+    return 'cannot verify the environment and default branch protections';
+  }
   const environment =
     root + '/environments/' + encodeURIComponent(gate.environment);
   const variable = get(environment + '/variables/REVIEW_GATES_APP_ID');
@@ -130,17 +182,12 @@ export function publisherProblem(
     Date.parse(variable.updated_at),
     Date.parse(key.updated_at),
   );
-  const queue = readRepoFile(run, repo, main, '.mergify.yml');
-  const workflow = readRepoFile(
-    run,
-    repo,
-    main,
-    '.github/workflows/' + gate.workflow,
-  );
+  const queue = file('.mergify.yml');
+  const workflow = file('.github/workflows/' + gate.workflow);
   if (queue.state !== 'file' || workflow.state !== 'file')
     return 'cannot read the queue or workflow';
   try {
-    if (!pinsMatch(queue.text, workflow.text, gate))
+    if (!pinsMatch(queue.text, workflow.text, gate, base))
       return 'queue or workflow pin mismatch';
   } catch {
     return 'cannot parse the queue or workflow';
@@ -159,9 +206,9 @@ export function publisherProblem(
     if (!observed(checks, gate, head, conclusion, since))
       return 'cannot verify the ' + conclusion + ' check source';
   }
-  return get(root + '/commits/main')?.sha === main
+  return get(root)?.default_branch === base && get(tip)?.sha === sha
     ? null
-    : 'main moved during verification';
+    : 'default branch moved during verification';
 }
 
 export function publisherDoctor(
