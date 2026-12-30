@@ -5443,6 +5443,25 @@ describe('the task runner starts nothing', () => {
       return { t, runs, record, lateSession, next };
     };
 
+    test('a closed team keeps the workspace of a refused builder launch past grace', () => {
+      const { t, record, next, runs } = refusedOnce();
+      recycle(t.deps, t.state);
+      const pending = record();
+      expect(pending).toHaveLength(1);
+      t.listed[0]!.status = 'closed';
+      const before = t.calls.length;
+      next(11, []);
+      expect(
+        t.calls.slice(before).filter((call) => call.includes('archive')),
+      ).toEqual([]);
+      expect(runs).toHaveLength(0);
+      expect(record()).toEqual(pending);
+      t.listed[0]!.status = 'idle';
+      next(12, []);
+      expect(runs).toHaveLength(1);
+      expect(record()).toEqual([]);
+    });
+
     test('a late session that appears once the slot is routed, while the issue is handed off, is put off: logged, pending, and nothing launched or taken', () => {
       const { t, runs, record, lateSession, next } = refusedOnce();
       recycle(t.deps, t.state);

@@ -2815,6 +2815,12 @@ function launchSession(
   if (late) {
     deps.lateLooked?.add(role);
     const listed = listSessions(deps);
+    if (listed && !canEndLateStart(deps, listed)) {
+      const reason = `${role}: waiting for a live team listing to check its late start`;
+      deps.out(`waiting: ${reason}`);
+      deps.pending?.push(reason);
+      return 'deferred';
+    }
     const found = listed ? lateSession(late, listed) : undefined;
     if (found) {
       const spec = specFor(found.workspaceId!, scratchRoot);
@@ -3165,6 +3171,15 @@ function forgetLateStart(
   }
 }
 
+// Both the retry and the end-of-pass sweep can retire a workspace.
+// A partial answer can hide a late session using it.
+function canEndLateStart(deps: Deps, listed: PaseoAgent[]) {
+  if (!hasLiveTeamSession(listed)) return false;
+  if (onStandalone(deps)) return true;
+  const roster = readRoster(rosterPath(deps.paths.root));
+  return !!roster && listedLead(listed, roster.lead);
+}
+
 /**
  * End, at the end of a pass, each record past its lifetime, and each one with
  * positive evidence that its wait is over: it is stopped, or (a builder slot)
@@ -3179,6 +3194,8 @@ function endLateStarts(deps: Deps, stopped: ReadonlySet<string>) {
   const records = readLateStarts(deps);
   if (!records.length) return;
   const listed = listSessions(deps);
+  // An outright read failure defers the actual archive via the pending list.
+  if (listed && !canEndLateStart(deps, listed)) return;
   const now = deps.now().getTime();
   for (const one of records) {
     const expired = now - Date.parse(one.at) >= LATE_START_RECORD_MS;
@@ -9741,7 +9758,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   if (ran) results.push(ran);
   // Every seat had its turn: a record with evidence that its wait is over
   // ends.
-  if (deps.mode === 'on') endLateStarts(deps, stopped);
+  if (!quiet && deps.mode === 'on') endLateStarts(deps, stopped);
   if (results.length)
     return settle(transferRetryFailed ? [...results, 'failed'] : results);
   if (unmeasured.length)

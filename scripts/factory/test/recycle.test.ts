@@ -3798,6 +3798,39 @@ describe('a launch Paseo refused that may still start late', () => {
     );
   });
 
+  test.each(['closed', 'missing lead', 'closed on recheck'])(
+    'an expired late launch keeps its workspace and record when the listing is %s',
+    (kind) => {
+      const { t, later } = refused();
+      writeFileSync(join(t.paths.root, 'handover', 'g5.md'), 'Working.\n');
+      const runtime = runtimeFor(t.deps.run, { root: t.paths.root });
+      let reads = 0;
+      t.deps.runtime = {
+        ...runtime,
+        list: (scope) => {
+          const listed = runtime.list(scope);
+          if (++reads === 1 && kind !== 'closed') return listed;
+          return kind === 'missing lead'
+            ? listed.filter((agent) => agent.id !== LEAD)
+            : listed.map((agent) => ({ ...agent, status: 'closed' }));
+        },
+      };
+      const pending = readLateStarts(t.deps);
+      const { calls } = later(minutes(31));
+      if (kind !== 'closed') expect(reads).toBeGreaterThan(1);
+      expect(calls.filter((call) => call.includes('archive'))).toEqual([]);
+      expect(readLateStarts(t.deps)).toEqual(pending);
+      t.deps.runtime = runtime;
+      expect(later(minutes(32)).calls).toContainEqual([
+        'paseo',
+        'workspace',
+        'archive',
+        NEW_WORKSPACE,
+      ]);
+      expect(readLateStarts(t.deps)).toEqual([]);
+    },
+  );
+
   test('a record ends past its lifetime, and a late session is no longer taken then', () => {
     const { t, later } = refused();
     const { calls } = later(minutes(31), [late(t)]);
