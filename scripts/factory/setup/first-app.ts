@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { setImmediate as yieldToTerminal } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { createSign } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Runner } from '../runner.ts';
@@ -156,7 +156,11 @@ export function recovery(stage: string) {
 // Keep the terminal responsive to SIGINT while gh is encrypting or
 // uploading. Await process exit even when interrupted. A server-side write
 // can outlive the client and its exit status cannot settle that question.
-async function uploadKey(args: string[], key: Buffer, signal?: AbortSignal) {
+export async function uploadKey(
+  args: string[],
+  key: Buffer,
+  signal?: AbortSignal,
+) {
   signal?.throwIfAborted();
   return new Promise<boolean>((resolve) => {
     const child = spawn('gh', args, {
@@ -199,6 +203,15 @@ function uploadRecovery(run: Runner, repo: string) {
     // A read failure proves neither presence nor absence.
   }
   return 'Upload result unknown. Check the installed App and environment key metadata manually before any further write.';
+}
+
+// A synchronous gh read can leave SIGINT waiting for the poll phase.
+// The first immediate may run in this turn's check phase. A second forces
+// a poll before control returns to either environment write.
+async function beforeWrite(signal?: AbortSignal) {
+  await setImmediate();
+  await setImmediate();
+  signal?.throwIfAborted();
 }
 
 export async function firstApp(
@@ -306,8 +319,7 @@ export async function firstApp(
     );
     // The final main read uses a synchronous runner. Deliver queued
     // terminal interrupts before letting gh see any input.
-    await yieldToTerminal();
-    signal?.throwIfAborted();
+    await beforeWrite(signal);
     const key = app.pem;
     ensure(Buffer.isBuffer(key));
     try {
@@ -341,8 +353,7 @@ export async function firstApp(
         'REVIEW_GATES_APP_KEY',
       'Environment key metadata missing after upload.',
     );
-    await yieldToTerminal();
-    signal?.throwIfAborted();
+    await beforeWrite(signal);
     ensure(
       run('gh', [
         'api',

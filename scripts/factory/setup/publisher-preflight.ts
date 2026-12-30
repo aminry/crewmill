@@ -134,10 +134,10 @@ export function preflight(
 
   ensure(
     !missing.length,
-    'Repair full G6 coverage manually on main: ' +
+    'Repair full G6 coverage manually on main:\n' +
       missing
         .map((path) => JSON.stringify(path).replaceAll('@', '\\u0040'))
-        .join(', '),
+        .join('\n'),
   );
   ensure(
     pinsMatch(

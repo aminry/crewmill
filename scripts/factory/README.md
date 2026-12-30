@@ -1337,8 +1337,8 @@ Use one owner for rehearsal.
 Keep any existing code owner requirement.
 Create an empty review-gates environment with administrator bypass disabled and exactly one deployment branch named main.
 Review all workflows that can use this environment and the code they execute at the displayed commit.
-Include the publish entry point, judge and non-test factory sources, package manifest, lockfile and Node version.
 Require G6 and G6 risk in main's explicit review policy on the project, queue, publisher, workflows, CODEOWNERS and proof harnesses.
+Include non-test sources under `scripts/factory/` and `scripts/train/`, all of `scripts/ci/`, `package.json`, `pnpm-lock.yaml` and `.nvmrc` in that protection.
 Repair any listed paths manually before retrying.
 Pin the intended unused lowercase App slug in the queue and project, with ID 1 as the unconfigured placeholder, and the publish job as in the Review gates workflow.
 

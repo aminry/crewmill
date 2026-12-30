@@ -460,7 +460,7 @@ import {
 } from '../setup/manifest.ts';
 import { missingProtection, preflight } from '../setup/publisher-preflight.ts';
 
-function fresh() {
+function fresh(onRead?: (path: string) => void) {
   const f = fixture();
   const org = f.repo.split('/')[0]!;
   const owner = { id: 91, login: org, type: 'Organization' };
@@ -535,6 +535,7 @@ function fresh() {
       return { code: 0, stdout: '', stderr: '' };
     }
     const path = args.at(-1)!;
+    onRead?.(path);
     function read() {
       if (path === 'repos/' + f.repo) return repository;
       if (path.endsWith('/commits/main') && state.moveTip)
@@ -880,6 +881,8 @@ import { ownerTerminal, publisherCheckpoint } from '../commands/doctor.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { request } from 'node:http';
 import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { standIn } from '../../testing/stand-in.ts';
 import { join } from 'node:path';
 
 type Trial = ReturnType<typeof fresh>;
@@ -973,8 +976,10 @@ test.each(beforeRegistration)(
         'scripts/factory/review-gates-check.ts',
         'scripts/factory/queue.ts',
         'scripts/train/fixed-issues.ts',
-      ])
+      ]) {
         expect(t.lines.join(' ')).toContain(path);
+        expect(t.lines.join('\n').split('\n')).toContain(JSON.stringify(path));
+      }
     }
   },
 );
@@ -1171,3 +1176,91 @@ test.each(['before', 'after', 'during', 'during-missing'])(
     expect(t.lines.join(' ')).not.toContain('sensitive-material');
   },
 );
+
+test.each(['main tip', 'key metadata'])(
+  'deliver a real SIGINT inside the synchronous %s read before the next write',
+  async (point) => {
+    let sent = false;
+    const t = fresh((path) => {
+      if (sent) return;
+      const finalTip = t.revoked.length === 1 && path.endsWith('/commits/main');
+      const readback =
+        t.writes.length === 1 && path.endsWith('/secrets/REVIEW_GATES_APP_KEY');
+      if (point === 'main tip' ? finalTip : readback) {
+        sent = true;
+        process.kill(process.pid, 'SIGINT');
+      }
+    });
+    const abort = () => t.cancel.abort();
+    process.once('SIGINT', abort);
+    try {
+      expect(await t.start()).toBe(1);
+      expect(sent).toBe(true);
+      expect(t.cancel.signal.aborted).toBe(true);
+      expect(t.material.every((byte) => byte === 0)).toBe(true);
+      expect(t.writes.map((args) => args[0])).toEqual(
+        point === 'main tip' ? [] : ['secret'],
+      );
+      expect(t.lines.at(-1)).toContain(
+        point === 'main tip' ? 'key was not written' : 'Never replace',
+      );
+    } finally {
+      process.off('SIGINT', abort);
+    }
+  },
+);
+
+// Capture the uploader's stdout and stderr in a separate process. Its gh
+// stand-in sees only synthetic bytes, including a NUL and invalid UTF-8.
+test.each(['success', 'failure', 'interrupt'])('gh transport: %s', (mode) => {
+  const bin = testTempDir('publisher-gh-');
+  standIn(
+    join(bin, 'gh'),
+    `#!/bin/sh
+exec "$TRIAL_NODE" --input-type=commonjs -e '
+ const assert=require("node:assert/strict");
+ assert.deepEqual(process.argv.slice(1),["secret","set","REVIEW_GATES_APP_KEY"]);
+ const bytes=require("node:fs").readFileSync(0);
+ assert.deepEqual(bytes,Buffer.from([0,10,13,255,128,65,10]));
+ process.stdout.write("discard stdout");
+ process.stderr.write("discard stderr");
+ require("node:fs").writeFileSync(process.env.TRIAL_READY,"consumed");
+ if(process.env.TRIAL_MODE==="interrupt"){
+   process.kill(process.ppid,"SIGUSR2");
+   setTimeout(()=>process.exit(0),4000);
+ }else process.exitCode=process.env.TRIAL_MODE==="success"?0:7;
+' "$@"
+`,
+  );
+  const source = new URL('../setup/first-app.ts', import.meta.url).href;
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--input-type=module',
+      '-e',
+      `
+   import {uploadKey} from ${JSON.stringify(source)};
+   const cancel=new AbortController();
+   process.once('SIGUSR2',()=>cancel.abort());
+   const ok=await uploadKey(['secret','set','REVIEW_GATES_APP_KEY'],Buffer.from([0,10,13,255,128,65,10]),cancel.signal);
+   if(cancel.signal.aborted!==(process.env.TRIAL_MODE==='interrupt'))process.exitCode=3;
+   else process.exitCode=ok?0:1;
+ `,
+    ],
+    {
+      env: {
+        TRIAL_NODE: process.execPath,
+        TRIAL_MODE: mode,
+        TRIAL_READY: join(bin, 'ready'),
+        PATH: bin,
+      },
+      encoding: 'utf8',
+      timeout: 10000,
+    },
+  );
+  expect(result.stdout).toBe('');
+  expect(result.stderr).toBe('');
+  expect(result.status).toBe(mode === 'success' ? 0 : 1);
+  expect(readFileSync(join(bin, 'ready'), 'utf8')).toBe('consumed');
+});
