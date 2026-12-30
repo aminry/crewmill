@@ -47,6 +47,7 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
+import { sessionDiagnosis } from './doctor-sessions.ts';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { defaultContextDirs, type ContextDirs } from './context.ts';
@@ -513,6 +514,8 @@ export interface PaseoAgent {
   id: string;
   name: string;
   status: string;
+  archivedAt?: string | null;
+  updatedAt?: string | null;
   createdAt?: string;
   cwd?: string;
   labels?: Record<string, string>;
@@ -1050,7 +1053,7 @@ export function spawnRefusal(
   expand: (path: string) => string = fullPath,
   /** The role works in a checkout others work in too: only the role must be free. */
   shared = false,
-  /** The list is the runtime's own records (the standalone runtime's): an empty one is the truth. */
+  /** The runtime owns its listing or this read already passed the roster check. */
   complete = false,
   host = LOCAL_HOST,
 ): string | null {
@@ -1064,11 +1067,7 @@ export function spawnRefusal(
     if (old.status === 'running')
       return 'the session being replaced is running again';
   }
-  if (
-    oldId === null &&
-    !complete &&
-    !listed.some((one) => one.labels?.team === TEAM && one.status !== 'closed')
-  )
+  if (oldId === null && !complete && !hasLiveTeamSession(listed))
     return `the session list shows no live ${TEAM} session`;
   for (const other of listed) {
     if (
@@ -2483,6 +2482,13 @@ function finishReplacement(
   return { complete: transferComplete };
 }
 
+function missingRosterAfterArchive(
+  what: string,
+  owed: NonNullable<PendingArchive['owed']>,
+) {
+  return `${what} is archived, but the roster could not be read to finish its replacement: finish by hand: ${owedSteps(owed).join(', ')}`;
+}
+
 /**
  * Early in a pass, each archive an earlier pass left pending. Archived by
  * now, it is logged as archived late and what it owed is finished; otherwise
@@ -2496,12 +2502,12 @@ function settlePendingArchives(
   deps: Deps,
   stopped: ReadonlySet<string>,
   list: PendingArchive[],
+  listed: PaseoAgent[],
 ): Set<string> {
   const archived = new Set<string>();
   if (!list.length) return archived;
   const now = deps.now();
   const left: PendingArchive[] = [];
-  let listed: PaseoAgent[] | null | undefined;
   const failed = (one: PendingArchive, why: string) => {
     fail(
       deps,
@@ -2524,10 +2530,7 @@ function settlePendingArchives(
     if (!one.owed) return;
     const roster = readRoster(rosterPath(deps.paths.root));
     if (!roster) {
-      fail(
-        deps,
-        `${one.what} is archived, but the roster could not be read to finish its replacement: finish by hand: ${owedSteps(one.owed).join(', ')}`,
-      );
+      fail(deps, missingRosterAfterArchive(one.what, one.owed));
       deps.archiveFailed = true;
       return;
     }
@@ -2572,11 +2575,6 @@ function settlePendingArchives(
       continue;
     }
     if (one.kind === 'workspace') {
-      listed ??= listSessions(deps);
-      if (!listed) {
-        wait(one, 'the session list could not be read');
-        continue;
-      }
       const user = listed.find((agent) => agent.workspaceId === one.id);
       if (user) {
         deps.out(
@@ -2817,6 +2815,12 @@ function launchSession(
   if (late) {
     deps.lateLooked?.add(role);
     const listed = listSessions(deps);
+    if (listed && !canEndLateStart(deps, listed)) {
+      const reason = `${role}: waiting for a live team listing to check its late start`;
+      deps.out(`waiting: ${reason}`);
+      deps.pending?.push(reason);
+      return 'deferred';
+    }
     const found = listed ? lateSession(late, listed) : undefined;
     if (found) {
       const spec = specFor(found.workspaceId!, scratchRoot);
@@ -3167,6 +3171,15 @@ function forgetLateStart(
   }
 }
 
+// Both the retry and the end-of-pass sweep can retire a workspace.
+// A partial answer can hide a late session using it.
+function canEndLateStart(deps: Deps, listed: PaseoAgent[]) {
+  if (!hasLiveTeamSession(listed)) return false;
+  if (onStandalone(deps)) return true;
+  const roster = readRoster(rosterPath(deps.paths.root));
+  return !!roster && listedLead(listed, roster.lead);
+}
+
 /**
  * End, at the end of a pass, each record past its lifetime, and each one with
  * positive evidence that its wait is over: it is stopped, or (a builder slot)
@@ -3181,6 +3194,8 @@ function endLateStarts(deps: Deps, stopped: ReadonlySet<string>) {
   const records = readLateStarts(deps);
   if (!records.length) return;
   const listed = listSessions(deps);
+  // An outright read failure defers the actual archive via the pending list.
+  if (listed && !canEndLateStart(deps, listed)) return;
   const now = deps.now().getTime();
   for (const one of records) {
     const expired = now - Date.parse(one.at) >= LATE_START_RECORD_MS;
@@ -6613,6 +6628,12 @@ function runTasks(
       deps.out(`REFUSED: ${slot}: the session list could not be read`);
       return { ok: false, kind: 'refused' };
     }
+    if (!onStandalone(deps) && !listedLead(fresh, roster.lead)) {
+      deps.out(
+        `DOUBT: ${slot}: the fresh session listing omits the roster lead`,
+      );
+      return { ok: false, kind: 'refused' };
+    }
     const other = slotSessions(fresh, slot)[0];
     // Paseo may list the session this pass archived a moment longer: the
     // next tick starts the slot instead.
@@ -6631,7 +6652,7 @@ function runTasks(
           null,
           fullPath,
           true,
-          onStandalone(deps),
+          true, // The fresh read was checked against the roster above.
         );
     if (duplicate) {
       deps.out(`REFUSED: ${slot}: ${duplicate}`);
@@ -7481,26 +7502,50 @@ function remindRows(
   }
 }
 
+function hasLiveTeamSession(listed: PaseoAgent[]) {
+  return listed.some(
+    (one) =>
+      one.labels?.team === TEAM && one.status !== 'closed' && !one.archivedAt,
+  );
+}
+
+function listedLead(listed: PaseoAgent[], lead: string) {
+  // Sibling projects can name one desk in both rosters. With no live
+  // teammate to identify this project, the desk must carry its team.
+  const desk = listed.find((one) => one.id === lead);
+  return Boolean(
+    desk?.status &&
+    !desk.archivedAt &&
+    !hasParent(desk.labels) &&
+    (desk.labels?.role === undefined ||
+      desk.labels.role === TASK_PROJECT.desk) &&
+    (desk.labels?.team === TEAM || hasLiveTeamSession(listed)),
+  );
+}
+
 /**
  * What the tick can believe about the team's sessions: the live listing and the
  * roster, or why it must do nothing. A list that leaves out a roster session
  * which `inspect` shows unarchived is partial. `unread` holds the roles whose
  * unlisted roster session cannot be inspected: nothing is decided for them.
  */
-function discover(
-  deps: Deps,
-): { listed: PaseoAgent[]; roster: Roster; unread: Set<string> } | string {
+function discover(deps: Deps):
+  | {
+      listed: PaseoAgent[];
+      roster: Roster;
+      unread: Set<string>;
+      quiet: boolean;
+    }
+  | string {
   const listed = listSessions(deps);
   if (!listed) return 'the session list could not be read';
-  // Paseo can answer an empty list it did not mean; the standalone runtime's
-  // list is its own records, so an installation with no session reads as one.
-  if (
-    !onStandalone(deps) &&
-    !listed.some((one) => one.labels?.team === TEAM && one.status !== 'closed')
-  )
-    return `the session list shows no live ${TEAM} session`;
   const roster = readRoster(rosterPath(deps.paths.root));
   if (!roster) return 'the private factory roster could not be read';
+  // Standalone owns its records and can bootstrap an empty installation.
+  const standalone = onStandalone(deps);
+  const quiet = !standalone && !hasLiveTeamSession(listed);
+  if (!standalone && !listedLead(listed, roster.lead))
+    return `the session list leaves out the roster's unarchived ${TEAM} lead`;
   const unread = new Set<string>();
   for (const [name, key] of Object.entries(ROLE_NAMES)) {
     const id = roster[key];
@@ -7515,7 +7560,7 @@ function discover(
       unread.add(name);
     }
   }
-  return { listed, roster, unread };
+  return { listed, roster, unread, quiet };
 }
 
 /**
@@ -8097,6 +8142,115 @@ function listedProviders(
   return { liveProviders, lateBySlot };
 }
 
+/** Resume in place under recycle.lock, sharing the doctor's ownership checks and per-boot record. */
+function resumeInterrupted(
+  deps: Deps,
+  listed: PaseoAgent[],
+  roster: Roster,
+  inactiveRoles: ReadonlySet<string>,
+  reviewRunnerEnabled: boolean,
+  now: Date,
+  quiet: boolean,
+) {
+  const runtime = runtimeOf(deps);
+  const cap = deps.startsPerTick ?? STARTS_PER_TICK;
+  const checks = {
+    run: deps.run,
+    paths: deps.paths,
+    program: deps.program,
+    now: deps.now,
+    runtime,
+    env: process.env,
+    userHome: homedir(),
+    installation: {
+      roots: deps.roots,
+      checkout: deps.checkout,
+      scratch: deps.scratch,
+    },
+  };
+  let resumed = 0;
+  const candidates = listed.filter((agent) => {
+    const role = agent.labels?.role;
+    if (
+      !role ||
+      inactiveRoles.has(role) ||
+      agent.labels?.team !== TEAM ||
+      agent.status !== 'closed' ||
+      agent.archivedAt ||
+      deps.waiting?.has(agent.id) ||
+      !SESSION.test(agent.id)
+    )
+      return false;
+    if (role === TASK_PROJECT.desk) return agent.id === roster.lead;
+    // A stopped standing gate can have an active per-pull session.
+    if (agent.labels[REVIEW_LABEL]) return reviewRunnerEnabled;
+    return isBuilderRole(role) && rosterId(roster, role) === agent.id;
+  });
+  if (!candidates.length || deps.mode !== 'on' || onStandalone(deps)) return 0;
+  try {
+    const start = runtime.startedAt?.();
+    if (!start || !(start.getTime() <= now.getTime())) return 0;
+    const at = start.toISOString();
+    const revived = readRestartRevivals(deps, at);
+    // Once the first capped batch is awake, the next listing can be mixed.
+    if (!revived) throw new Error('unreadable revival record');
+    const continuing = revived.size > 0;
+    for (const agent of candidates) {
+      if (resumed >= cap) break;
+      if (revived.has(agent.id)) continue;
+      if (!quiet && !continuing && !agent.labels?.[REVIEW_LABEL]) continue;
+      try {
+        const plan = sessionDiagnosis(checks, agent, start.getTime(), listed);
+        if (plan?.action !== 'resume') continue;
+        const deliver = () => {
+          const fresh = listSessions(deps);
+          const same = fresh?.find((one) => one.id === agent.id);
+          if (
+            !fresh ||
+            !same ||
+            same.status !== 'closed' ||
+            !listedLead(fresh, roster.lead) ||
+            same.labels?.role !== agent.labels?.role ||
+            same.labels?.[REVIEW_LABEL] !== agent.labels?.[REVIEW_LABEL]
+          )
+            return;
+          const again = sessionDiagnosis(checks, same, start.getTime(), fresh);
+          if (
+            !again ||
+            again.identity !== plan.identity ||
+            again.updated !== plan.updated ||
+            again.handover !== plan.handover
+          )
+            return;
+          if (!runtime.resume(agent.id, again.prompt).delivered) {
+            deps.out(`wake failed: ${plan.role} after a runtime restart`);
+            return;
+          }
+          resumed++;
+          writeRestartRevivals(deps, at, revived.add(agent.id));
+          deps.out(
+            `woke ${plan.role} (${agent.id.slice(0, 8)}) after a runtime restart`,
+          );
+        };
+        // recycle.lock is outermost. Block dispatch while checking the
+        // review head and delivering, leaving verdict writers free.
+        if (agent.labels?.[REVIEW_LABEL])
+          withLock(join(deps.paths.root, 'review-dispatch.lock'), deliver, {
+            timeoutMs: 0,
+          });
+        else deliver();
+      } catch {
+        deps.out(
+          `DOUBT: could not confirm restart recovery for ${agent.id.slice(0, 8)}`,
+        );
+      }
+    }
+  } catch {
+    deps.out('DOUBT: runtime restart or revival record unreadable');
+  }
+  return resumed;
+}
+
 function recyclePass(deps: Deps, state: FactoryState): Result {
   if (deps.mode === 'off') {
     deps.out(
@@ -8176,19 +8330,48 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     return 'refused';
   }
   const dialogs = new Set(requests.map((row) => row.agentId));
-  // Settle an earlier archive before judging the listing. Its owed steps
-  // can finish a half-done replacement that still names the old session.
   const pendingArchives = readPendingArchives(deps);
-  const settled =
-    deps.mode === 'on' && !deps.retryBuilders
-      ? settlePendingArchives(deps, stopped, pendingArchives)
-      : new Set();
+  // A pending replacement can finish by changing the roster. Check for
+  // a live session before that cleanup, then discover with the new roster.
+  let settled = new Set<string>();
+  if (pendingArchives.length && deps.mode === 'on' && !deps.retryBuilders) {
+    const beforeCleanup = listSessions(deps);
+    if (!beforeCleanup) {
+      deps.out(
+        'DOUBT: the session list could not be read: nothing is done this tick',
+      );
+      return 'refused';
+    }
+    if (hasLiveTeamSession(beforeCleanup)) {
+      const roster = readRoster(rosterPath(deps.paths.root));
+      if (
+        onStandalone(deps) ||
+        (roster && listedLead(beforeCleanup, roster.lead))
+      )
+        settled = settlePendingArchives(
+          deps,
+          stopped,
+          pendingArchives,
+          beforeCleanup,
+        );
+      else if (!roster) {
+        // A previous call can have landed already. Report its owed transfer
+        // without attempting an archive or changing the pending record.
+        for (const one of pendingArchives) {
+          if (one.owed && isArchived(deps, one.kind, one.id)) {
+            fail(deps, missingRosterAfterArchive(one.what, one.owed));
+            deps.archiveFailed = true;
+          }
+        }
+      }
+    }
+  }
   const found = discover(deps);
   if (typeof found === 'string') {
     deps.out(`DOUBT: ${found}: nothing is done this tick`);
     return 'refused';
   }
-  const { roster, unread } = found;
+  const { roster, unread, quiet } = found;
   found.listed = found.listed.filter((agent) => !settled.has(agent.id));
   try {
     const now = deps.now();
@@ -8226,10 +8409,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     deps.out(`REFUSED: ${role}: retired roles cannot be recycled`);
     return false;
   });
-  const swept = deps.retryBuilders
-    ? new Set<string>()
-    : sweepReplaced(deps, eligible, roster);
-  if (!deps.retryBuilders)
+  const swept =
+    quiet || deps.retryBuilders
+      ? new Set<string>()
+      : sweepReplaced(deps, eligible, roster);
+  if (!quiet && !deps.retryBuilders)
     noteDuplicates(deps, state, sweepDuplicates(deps, eligible, roster, swept));
   // A session a refused launch made late is not a seat of its own yet: the
   // seat it was launched for takes it as its replacement (startSession), so
@@ -8267,7 +8451,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       out: deps.out,
       tellLead,
     });
-  if (!deps.retryBuilders && deps.mode === 'on') {
+  if (!quiet && !deps.retryBuilders && deps.mode === 'on') {
     const recover = recoverPull(deps.paths, deps.run, deps.now, tellLead);
     if (recoverObservedPulls(deps.paths, state, found.listed, recover, now))
       state = current(deps.paths);
@@ -8317,9 +8501,20 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         keep: deps.mode === 'on',
       }),
   });
-  // The handoff owns only the offers that reached startSession. Rebuild
-  // the live view and route them through the ordinary fresh-start checks.
-  if (deps.retryBuilders) {
+  const resumed = deps.retryBuilders
+    ? 0
+    : resumeInterrupted(
+        deps,
+        found.listed,
+        roster,
+        inactiveRoles,
+        reviewRunnerEnabled,
+        now,
+        quiet,
+      );
+  // The handoff owns only the offers that reached startSession. A resume
+  // also makes this snapshot stale. In both cases only consider free seats.
+  if (deps.retryBuilders || resumed > 0) {
     const pulls = openTaskPulls(deps.run);
     const book = readTaskCosts(deps.paths.root, deps.out);
     const { liveProviders, lateBySlot } = listedProviders(
@@ -8356,36 +8551,39 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         new Map(),
         new Set(),
         true,
-      ) ?? 'idle'
+        resumed,
+      ) ?? (resumed ? 'done' : 'idle')
     );
   }
-  try {
-    tickReviews({
-      ...deps,
-      waiting: dialogs,
-      mode: deps.mode,
-      routes,
-      accounts,
-      usage,
-      inactiveRoles,
-      router,
-      state,
-      lost: (review) =>
-        lostReviewNotice(
-          {
-            run: deps.run,
-            runtime: runtimeOf(deps),
-            roster,
-            env: process.env,
-            out: deps.out,
-          },
-          review,
-        ),
-    });
-  } catch {
-    deps.out(
-      'REVIEW ACTION: review session state or Paseo listing could not be read',
-    );
+  if (!quiet) {
+    try {
+      tickReviews({
+        ...deps,
+        waiting: dialogs,
+        mode: deps.mode,
+        routes,
+        accounts,
+        usage,
+        inactiveRoles,
+        router,
+        state,
+        lost: (review) =>
+          lostReviewNotice(
+            {
+              run: deps.run,
+              runtime: runtimeOf(deps),
+              roster,
+              env: process.env,
+              out: deps.out,
+            },
+            review,
+          ),
+      });
+    } catch {
+      deps.out(
+        'REVIEW ACTION: review session state or Paseo listing could not be read',
+      );
+    }
   }
   const notices: { role: string; tokens: number; agent: string }[] = [];
   const unmeasured: string[] = [];
@@ -8460,34 +8658,38 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       { now: deps.now },
     );
   }
-  if (noteGates(deps, state, listed, roster, now, stopped)) doubted = true;
-  remindRows(deps, listed, roster, last, now, stopped);
-  tellFaults(
-    deps,
-    [...live, ...unloaded(listed, live, roster)],
-    live,
-    unread,
-    roster,
-    now,
-    state,
-    stopped,
-  );
+  if (!quiet) {
+    if (noteGates(deps, state, listed, roster, now, stopped)) doubted = true;
+    remindRows(deps, listed, roster, last, now, stopped);
+    tellFaults(
+      deps,
+      [...live, ...unloaded(listed, live, roster)],
+      live,
+      unread,
+      roster,
+      now,
+      state,
+      stopped,
+    );
+  }
   const place = (agent: PaseoAgent) =>
     standing(agent.labels?.role ?? '') ? 0 : 1;
   const results: Result[] = [];
-  const desk = recycleDesk(
-    { ...deps, waiting: dialogs },
-    state,
-    listed,
-    roster,
-    last,
-    now,
-    stopped,
-    accounts,
-    usage,
-    inactiveRoles,
-    router,
-  );
+  const desk = quiet
+    ? 'idle'
+    : recycleDesk(
+        { ...deps, waiting: dialogs },
+        state,
+        listed,
+        roster,
+        last,
+        now,
+        stopped,
+        accounts,
+        usage,
+        inactiveRoles,
+        router,
+      );
   // A desk swap changes which session the roster names. Resume standing and
   // builder work on the next tick with a fresh roster and session list.
   if (desk === 'dry') results.push(desk);
@@ -8599,16 +8801,18 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     }
   }
   const leftPullOpen = leftPullReader(readPulls);
-  const hardStops = stopOverdueTasks(
-    deps,
-    state,
-    listed,
-    roster,
-    unread,
-    book,
-    now,
-    leftPullOpen,
-  );
+  const hardStops = quiet
+    ? { handled: new Set<string>(), result: undefined }
+    : stopOverdueTasks(
+        deps,
+        state,
+        listed,
+        roster,
+        unread,
+        book,
+        now,
+        leftPullOpen,
+      );
   if (hardStops.result) return hardStops.result;
   const { liveProviders, lateBySlot } = listedProviders(
     deps,
@@ -8637,6 +8841,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     const seat = standing(role);
     const slot = isBuilderRole(role);
     if (!seat && !slot) continue;
+    // With nobody live, use only the in-place activity wake below.
+    if (quiet && (!slot || agent.status !== 'closed')) continue;
     const closed = agent.status === 'closed' && REPLACED.includes(role);
     const slotTask = slot ? taskOf(state, role, agent, now) : undefined;
     const issue = slotTask?.issue ?? null;
@@ -8879,6 +9085,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
               restartRevival = undefined;
           }
 
+          if (quiet && !wake.length) continue;
           if (!wake.length && !restartRevival) {
             const claim =
               issue === null ? undefined : state.subjects[`issue:${issue}`];
@@ -8989,9 +9196,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       !stuck &&
       !failedWake &&
       !quietRetry &&
-      !heldWork.includes('heartbeat') &&
+      (quiet || !heldWork.includes('heartbeat')) &&
       wake.length > 0 &&
-      holdsOpenPull;
+      (quiet || holdsOpenPull);
+    if (quiet && wokenSessions.size >= (deps.startsPerTick ?? STARTS_PER_TICK))
+      break;
     if (tryWake) {
       // The seat is woken rather than replaced: unless a check below holds
       // the wake back, its late-start record ends with the pass.
@@ -9011,8 +9220,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         continue;
       }
       const freshWake = listSessions(deps);
-      if (!freshWake) {
-        deps.out(`REFUSED: ${role}: the session list could not be read`);
+      if (
+        !freshWake ||
+        (!onStandalone(deps) && !listedLead(freshWake, roster.lead))
+      ) {
+        deps.out(
+          `REFUSED: ${role}: the session list could not be read or confirmed against the roster`,
+        );
         continue;
       }
       const again = freshWake.find((one) => one.id === agent.id);
@@ -9029,6 +9243,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         continue;
       }
       if (
+        again.archivedAt ||
+        hasParent(again.labels) ||
         again.labels?.team !== TEAM ||
         again.labels?.role !== role ||
         freshWake.some(
@@ -9131,6 +9347,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         );
       }
     }
+    // Everything below can replace an occupant or retire its workspace.
+    if (quiet) continue;
     const baseVerdict: Verdict | undefined =
       stuck || slot
         ? undefined
@@ -9532,15 +9750,15 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     leftPullOpen,
     replacedBuilders,
     replacedArchived,
-    results.length > 0,
-    replacedBuilders.size + dryReplaced.size,
+    quiet || results.length > 0,
+    replacedBuilders.size + dryReplaced.size + (quiet ? wokenSessions.size : 0),
     startHold,
     wokenSessions,
   );
   if (ran) results.push(ran);
   // Every seat had its turn: a record with evidence that its wait is over
   // ends.
-  if (deps.mode === 'on') endLateStarts(deps, stopped);
+  if (!quiet && deps.mode === 'on') endLateStarts(deps, stopped);
   if (results.length)
     return settle(transferRetryFailed ? [...results, 'failed'] : results);
   if (unmeasured.length)

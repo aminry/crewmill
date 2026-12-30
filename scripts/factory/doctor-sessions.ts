@@ -24,8 +24,14 @@ import {
   PRODUCT,
 } from './project.ts';
 import type { Runner } from './runner.ts';
+import { dependencyWait } from './dependency-ref.ts';
 import { claimedIssue } from './task-runner.ts';
-import { getReviewPull, readReviews, REVIEW_LABEL } from './review-request.ts';
+import {
+  getReviewPull,
+  readReviews,
+  REVIEW_LABEL,
+  withReviews,
+} from './review-request.ts';
 import { currentHandover, taskDependencies } from './task-idle.ts';
 import { current } from './state.ts';
 import { sharedRoot, type Paths } from './log.ts';
@@ -47,10 +53,11 @@ interface SessionDeps {
   now: () => Date;
   env: NodeJS.ProcessEnv;
   userHome: string;
-  approvedRuntime: () => AgentRuntime;
+  installation?: { roots: string[]; scratch: string; checkout: string };
 }
 
 function activeWork(deps: SessionDeps, session: RuntimeSession) {
+  const { installation } = deps;
   const role = session.labels?.role;
   if (
     !role ||
@@ -60,25 +67,41 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
   )
     return;
   const builder = isBuilderRole(role);
-  if (!builder && !session.labels?.[REVIEW_LABEL]) return;
+  const lead = installation && role === TASK_PROJECT.desk;
+  if (!lead && !builder && !session.labels?.[REVIEW_LABEL]) return;
   const info = deps.runtime.inspect(session.id);
   if (
     info.id !== session.id ||
+    (installation &&
+      (info.updatedAt !== session.updatedAt ||
+        (info.status && info.status !== 'closed'))) ||
     info.archived !== false ||
     !info.cwd ||
     !info.mode ||
     modeRefusal(ROUTES, session.provider, info.mode)
   )
     return;
+  if (lead) {
+    if (canonicalPath(info.cwd) !== canonicalPath(installation.checkout))
+      return;
+    const last = deps.runtime
+      .logs(session.id, 1, { filter: 'text' })
+      .messages.at(-1);
+    if (last?.type !== 'user_message') return;
+    return { role, cwd: info.cwd, handover: '', target: last.id };
+  }
   if (builder) {
     // Use this pass's installation, home and runtime. The normal listing
     // cache is process scoped and the owner may be diagnosing another home.
-    const worktrees =
-      deps.runtime.kind === 'standalone'
+    const worktrees = installation
+      ? undefined
+      : deps.runtime.kind === 'standalone'
         ? worktreeRoot(sharedRoot(deps.paths, deps.env))
         : (deps.env.FACTORY_PASEO_WORKTREES ??
           projectWorktrees(deps.run, deps.userHome, undefined, deps.runtime));
-    const roots = [join(deps.program, PRODUCT.checkoutFromProgram)];
+    const roots = installation?.roots.slice() ?? [
+      join(deps.program, PRODUCT.checkoutFromProgram),
+    ];
     if (worktrees) roots.push(worktrees);
     if (!underRoots(info.cwd, roots)) return;
     const state = current(deps.paths);
@@ -93,7 +116,20 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
       role,
       Date.parse(session.createdAt ?? '') || 0,
     );
-    if (taskDependencies(handover, []).length) return;
+    if (installation) {
+      if (dependencyWait(issue)) return;
+      const messages = deps.runtime.logs(session.id, 20, {
+        filter: 'text',
+      }).messages;
+      if (taskDependencies(handover, messages).length) return;
+      // An open pull can be waiting on checks or a verdict between turns.
+      const last = messages.at(-1);
+      if (
+        (work.includes('pr') || /^(?:waiting|awaiting)\b/im.test(handover)) &&
+        last?.type !== 'user_message'
+      )
+        return;
+    } else if (taskDependencies(handover, []).length) return;
     return {
       role,
       cwd: info.cwd,
@@ -101,7 +137,12 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
       target: [openIssue, ...work].join(','),
     };
   }
-  const review = readReviews(deps.paths).find(
+  // The dispatch lock protects a recycle resume. Keep the queue lock
+  // around just the row read so a slow head check cannot block verdicts.
+  const rows = installation
+    ? withReviews(deps.paths, (rows) => rows, { timeoutMs: 0 })
+    : readReviews(deps.paths);
+  const review = rows.find(
     (row) =>
       row.agent === session.id &&
       row.status === 'active' &&
@@ -112,10 +153,12 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
       REVIEW_ROLES[row.reviewer].label === role,
   );
   if (!review) return;
-  const scratch = sharedScratchRoot(
-    deps.env.FACTORY_SCRATCH,
-    defaultScratchRoot(deps.userHome),
-  );
+  const scratch =
+    installation?.scratch ??
+    sharedScratchRoot(
+      deps.env.FACTORY_SCRATCH,
+      defaultScratchRoot(deps.userHome),
+    );
   const folder = join(scratch, `review-${review.id}`);
   if (resolve(info.cwd) !== folder || !underRoots(info.cwd, [scratch])) return;
   const pull = getReviewPull(deps.run, review);
@@ -149,7 +192,7 @@ function readMarker(file: string) {
   };
 }
 
-function diagnosis(
+export function sessionDiagnosis(
   deps: SessionDeps,
   session: RuntimeSession,
   boot: number,
@@ -272,7 +315,9 @@ function diagnosis(
   };
 }
 
-export function sessionChecks(deps: SessionDeps): Check[] {
+export function sessionChecks(
+  deps: SessionDeps & { approvedRuntime: () => AgentRuntime },
+): Check[] {
   const { runtime } = deps;
   const boot = () => {
     if (runtime.supervisor && !runtime.supervisor().alive)
@@ -285,7 +330,7 @@ export function sessionChecks(deps: SessionDeps): Check[] {
   for (const session of sessions) {
     let plan;
     try {
-      plan = diagnosis(deps, session, start, sessions);
+      plan = sessionDiagnosis(deps, session, start, sessions);
     } catch (error) {
       checks.push({
         name: `session ${session.id}`,
@@ -323,7 +368,7 @@ export function sessionChecks(deps: SessionDeps): Check[] {
                   const live = listed.find((one) => one.id === session.id);
                   const freshBoot = boot();
                   const again =
-                    live && diagnosis(deps, live, freshBoot, listed);
+                    live && sessionDiagnosis(deps, live, freshBoot, listed);
                   if (
                     !again ||
                     again.identity !== plan.identity ||

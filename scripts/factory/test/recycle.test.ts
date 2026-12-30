@@ -1418,6 +1418,31 @@ describe('what it refuses', () => {
       expect(statSync(pendingFile(t)).mode & 0o777).toBe(0o600);
     });
 
+    test.each(['closed', 'missing lead'])(
+      'defers archive retries when the listing is %s',
+      (kind) => {
+        const { t } = slow();
+        recycle(t.deps, t.state);
+        const pending = readFileSync(pendingFile(t), 'utf8');
+        const runtime = runtimeFor(t.deps.run, { root: t.paths.root });
+        const before = t.calls.length;
+        t.deps.runtime = {
+          ...runtime,
+          list: (scope) => {
+            const rows = runtime.list(scope);
+            return kind === 'closed'
+              ? rows.map((row) => ({ ...row, status: 'closed' }))
+              : rows.filter((row) => row.id !== LEAD);
+          },
+        };
+        nextPass(t);
+        expect(
+          t.calls.slice(before).filter((call) => call.includes('archive')),
+        ).toEqual([]);
+        expect(readFileSync(pendingFile(t), 'utf8')).toBe(pending);
+      },
+    );
+
     test('a prompt on an old session cannot block its owed archive retry', () => {
       const { t } = slow();
       recycle(t.deps, t.state);
@@ -3780,6 +3805,39 @@ describe('a launch Paseo refused that may still start late', () => {
     );
   });
 
+  test.each(['closed', 'missing lead', 'closed on recheck'])(
+    'an expired late launch keeps its workspace and record when the listing is %s',
+    (kind) => {
+      const { t, later } = refused();
+      writeFileSync(join(t.paths.root, 'handover', 'g5.md'), 'Working.\n');
+      const runtime = runtimeFor(t.deps.run, { root: t.paths.root });
+      let reads = 0;
+      t.deps.runtime = {
+        ...runtime,
+        list: (scope) => {
+          const listed = runtime.list(scope);
+          if (++reads === 1 && kind !== 'closed') return listed;
+          return kind === 'missing lead'
+            ? listed.filter((agent) => agent.id !== LEAD)
+            : listed.map((agent) => ({ ...agent, status: 'closed' }));
+        },
+      };
+      const pending = readLateStarts(t.deps);
+      const { calls } = later(minutes(31));
+      if (kind !== 'closed') expect(reads).toBeGreaterThan(1);
+      expect(calls.filter((call) => call.includes('archive'))).toEqual([]);
+      expect(readLateStarts(t.deps)).toEqual(pending);
+      t.deps.runtime = runtime;
+      expect(later(minutes(32)).calls).toContainEqual([
+        'paseo',
+        'workspace',
+        'archive',
+        NEW_WORKSPACE,
+      ]);
+      expect(readLateStarts(t.deps)).toEqual([]);
+    },
+  );
+
   test('a record ends past its lifetime, and a late session is no longer taken then', () => {
     const { t, later } = refused();
     const { calls } = later(minutes(31), [late(t)]);
@@ -6067,6 +6125,215 @@ describe('the capacity router (issue 3403)', () => {
           daemonStatus,
           ...options,
         });
+      test('a quiet restart resumes two interrupted builders and a review once across capped ticks', async () => {
+        const { REVIEW_LABEL, REVIEW_ROLLOUT } =
+          await import('../review-request.ts');
+        const { REVIEW_ROLES, TASK_PROJECT } = await import('../project.ts');
+        const second = 'bbbbbbbb-1111-4222-8333-444444444444';
+        const waiting = 'cccccccc-1111-4222-8333-444444444444';
+        const t = claimant({
+          events: [
+            ...openIssueClaim,
+            {
+              subject: 'issue:2657',
+              state: 'open',
+              by: 'collector:backlog',
+            },
+            {
+              subject: 'issue:2657',
+              by: 'backend-b:bbbbbbbb',
+              fields: {
+                claimed_by: 'backend-b:bbbbbbbb',
+                claim_until: '2026-12-01T23:00:00Z',
+              },
+            },
+            { subject: 'issue:2658', state: 'open', by: 'collector:backlog' },
+            {
+              subject: 'issue:2658',
+              by: 'platform:cccccccc',
+              fields: {
+                claimed_by: 'platform:cccccccc',
+                claim_until: '2026-12-01T23:00:00Z',
+              },
+            },
+          ],
+        });
+        writeFileSync(
+          join(t.program, 'handover', 'platform.md'),
+          'Depends on: #14\n',
+        );
+        const file = join(t.paths.root, 'roster.md');
+        writeFileSync(
+          file,
+          readFileSync(file, 'utf8').replace(
+            END,
+            `| ${ROW['backend-b']} | ${second} | Claude |\n| ${ROW.platform} | ${waiting} | Claude |\n${END}`,
+          ),
+        );
+        const id = '5e0e0e0e-1111-4222-8333-000000000056';
+        const updatedAt = '2026-12-01T19:00:00Z';
+        const head = 'a'.repeat(40);
+        writeFileSync(
+          join(t.paths.root, 'review-sessions.json'),
+          JSON.stringify([
+            {
+              id,
+              repo: FACTORY.repo,
+              number: 12,
+              reviewer: 'g5',
+              proofPlan: false,
+              head,
+              requestedAt: updatedAt,
+              startedAt: updatedAt,
+              status: 'active',
+              attempts: 1,
+              agent: NEW,
+              workspace: OLD_WORKSPACE,
+              round: 1,
+            },
+          ]),
+        );
+        // Cutover retires the two standing seats while per-pull reviews run.
+        const retired: Parameters<typeof saveSeatState>[1] = [
+          {
+            role: 'qualityReviewer',
+            action: 'stop',
+            at: new Date(NOW).toISOString(),
+            reason: 'standing gate retired',
+          },
+          {
+            role: 'securityReviewer',
+            action: 'stop',
+            at: new Date(NOW).toISOString(),
+            reason: 'standing gate retired',
+          },
+        ];
+        saveSeatState(t.paths.root, retired);
+        const rollout = join(t.paths.root, REVIEW_ROLLOUT);
+        writeFileSync(rollout, 'on\n');
+        const reviewCwd = join(t.deps.scratch, 'review-' + id);
+        mkdirSync(reviewCwd, { recursive: true });
+        const session = (id: string, role: string) => ({
+          id,
+          status: 'closed',
+          updatedAt,
+          provider: `${SONNET.provider}/${SONNET.model}`,
+          labels: { team: TASK_PROJECT.team, role },
+        });
+        const agents = [
+          session(LEAD, 'lead'),
+          session(OLD, 'backend-a'),
+          session(second, 'backend-b'),
+          session(waiting, 'platform'),
+          {
+            ...session(NEW, REVIEW_ROLES.g5.label),
+            workspaceId: OLD_WORKSPACE,
+            labels: {
+              ...session(NEW, REVIEW_ROLES.g5.label).labels,
+              [REVIEW_LABEL]: id,
+            },
+          },
+        ];
+        const runtime = runtimeFor(t.deps.run, { root: t.paths.root });
+        const { withAsyncLock, takeLock } = await import('../lock.ts');
+        const queue = join(t.paths.root, 'review-sessions.lock');
+        const dispatch = join(t.paths.root, 'review-dispatch.lock');
+        const sent: string[] = [];
+        t.deps.startsPerTick = 2;
+        let pending = false;
+        t.deps.runtime = {
+          ...runtime,
+          list: () => agents,
+          logs: (agent) => ({
+            sessionId: agent,
+            raw: '',
+            messages:
+              agent === LEAD
+                ? [
+                    {
+                      id: 'last',
+                      text: 'last turn',
+                      type: pending ? 'user_message' : 'assistant_message',
+                    },
+                  ]
+                : [],
+          }),
+          startedAt: () => new Date(STARTED),
+          inspect: (agent) => ({
+            ...runtime.inspect(OLD),
+            id: agent,
+            updatedAt,
+            status: 'closed',
+            archived: false,
+            mode: SONNET.mode,
+            cwd:
+              agent === NEW
+                ? reviewCwd
+                : agent === LEAD
+                  ? t.deps.checkout
+                  : join(t.program, 'shop-backend'),
+          }),
+          resume: (agent, message) => {
+            expect(message).toContain('runtime restart');
+            if (agent === NEW) {
+              // A verdict writer can still take the queue during delivery.
+              const unlock = takeLock(queue, { timeoutMs: 0 });
+              unlock();
+              expect(existsSync(dispatch)).toBe(true);
+            }
+            sent.push(agent);
+            return { delivered: true };
+          },
+        };
+        const run = t.deps.run;
+        t.deps.run = (cmd, args, opts) =>
+          cmd === 'gh'
+            ? status({ state: 'open', head: { sha: head } })
+            : run(cmd, args, opts);
+        await withAsyncLock(queue, async () => {
+          recycle(t.deps, t.state);
+        });
+        expect(sent, t.out.join('\n')).toEqual([OLD, second]);
+        await withAsyncLock(dispatch, async () => {
+          recycle(t.deps, current(t.paths));
+          expect(sent).toEqual([OLD, second]);
+        });
+        await withAsyncLock(queue, async () => {
+          recycle(t.deps, current(t.paths));
+          expect(sent).toEqual([OLD, second]);
+        });
+        // A rollback reactivates the standing seats, not the closed review.
+        unlinkSync(rollout);
+        saveSeatState(t.paths.root, []);
+        recycle(t.deps, current(t.paths));
+        expect(sent, 'review runner disabled').toEqual([OLD, second]);
+        saveSeatState(t.paths.root, retired);
+        writeFileSync(rollout, 'on\n');
+        agents[1]!.status = 'running';
+        recycle(t.deps, current(t.paths));
+        agents[1]!.status = 'closed';
+        recycle(t.deps, current(t.paths));
+        expect(sent, t.out.join('\n')).toEqual([OLD, second, NEW]);
+        pending = true;
+        const inspect = t.deps.runtime.inspect;
+        for (const mismatch of [
+          { status: 'running' },
+          { updatedAt: STARTED },
+          { cwd: reviewCwd },
+        ]) {
+          t.deps.runtime.inspect = (agent) =>
+            agent === LEAD
+              ? { ...inspect(agent), ...mismatch }
+              : inspect(agent);
+          recycle(t.deps, current(t.paths));
+          expect(sent, JSON.stringify(mismatch)).toEqual([OLD, second, NEW]);
+        }
+        t.deps.runtime.inspect = inspect;
+        recycle(t.deps, current(t.paths));
+        expect(sent, t.out.join('\n')).toEqual([OLD, second, NEW, LEAD]);
+        expect(t.calls.filter((call) => call.includes('archive'))).toEqual([]);
+      });
+
       test('doctor resumes each open builder and reviewer once on a scratch installation after a restart', async () => {
         const settings: { Mode?: string; Cwd?: string; Archived?: boolean } =
           {};
@@ -8791,6 +9058,140 @@ describe('the capacity router (issue 3403)', () => {
             line.includes('asleep: holding claim,pr, nothing new'),
           ),
         ).toHaveLength(2);
+      });
+
+      test.each([
+        'approval',
+        'changes',
+        'partial wake',
+        'archived owner',
+        'child owner',
+      ])('quiet PR wake: %s', (kind) => {
+        const sha = 'a'.repeat(40);
+        const owner = {
+          owner: OLD,
+          owner_role: 'backend-a',
+          branch: 'backend-a/issue-2656-task',
+          refs: ['issue:2656'],
+        };
+        const changes = {
+          ...newVerdict,
+          state: 'review',
+          sha,
+          fields: {
+            ...owner,
+            g5Verdict: 'changes',
+            headReviews: [
+              {
+                head: sha,
+                reviewer: 'G5',
+                word: 'CHANGES',
+                id: 1234,
+                at: newVerdict.ts,
+              },
+            ],
+          },
+        };
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events:
+            kind === 'changes'
+              ? [
+                  ...openIssueClaim,
+                  {
+                    ...changes,
+                    state: 'review',
+                    ts: '2026-12-01T19:20:00Z',
+                    fields: owner,
+                  },
+                  changes,
+                ]
+              : [newVerdict],
+        });
+        const runtime = runtimeFor(t.deps.run, { root: t.paths.root });
+        let reads = 0;
+        t.deps.runtime = {
+          ...runtime,
+          list: (scope) => {
+            reads++;
+            return runtime
+              .list(scope)
+              .filter(
+                (one) =>
+                  !(kind === 'partial wake' && reads > 1 && one.id === LEAD),
+              )
+              .map((one) => ({
+                ...one,
+                status: 'closed',
+                ...(reads > 1 && one.id === OLD && kind === 'archived owner'
+                  ? { archivedAt: NOW }
+                  : {}),
+                ...(reads > 1 && one.id === OLD && kind === 'child owner'
+                  ? { labels: { ...one.labels, 'paseo.parent-agent-id': LEAD } }
+                  : {}),
+              }));
+          },
+        };
+        // Supply a real owner marker, matching head and open linked issue.
+        // Losing ownership on the first read used to release this claim.
+        const run = t.deps.run;
+        t.deps.run = (command, args, options) => {
+          if (command === 'gh' && args[1]?.endsWith('/issues/2656'))
+            return {
+              code: 0,
+              stderr: '',
+              stdout: JSON.stringify({
+                number: 2656,
+                state: 'open',
+                labels: [{ name: 'role:backend' }],
+                title: 'Task',
+              }),
+            };
+          if (command === 'gh' && args[1]?.endsWith('/pulls/2660')) {
+            t.calls.push([command, ...args]);
+            return {
+              code: 0,
+              stderr: '',
+              stdout: JSON.stringify({
+                number: 2660,
+                draft: false,
+                state: 'open',
+                body: `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n<!-- factory-owner-project: ${PROJECT_CONFIG.team} -->\n\nRefs: issue 2656\n\nExisting verification.`,
+                head: {
+                  sha,
+                  ref: changes.fields.branch,
+                  repo: { full_name: PRODUCT.repo },
+                },
+                base: { ref: PRODUCT.base },
+                labels: [],
+                updated_at: newVerdict.ts,
+              }),
+            };
+          }
+          return run(command, args, options);
+        };
+        recycle(t.deps, t.state);
+        if (kind === 'changes') {
+          expect(t.state.subjects['pr:2660']!.state).toBe('review');
+          const after = current(t.paths);
+          expect(after.subjects['issue:2656']!.fields.claimed_by).toBe(
+            'backend-a:3c7d9fd3',
+          );
+          expect(after.subjects['pr:2660']!.fields.pr_recovery).toBeUndefined();
+          expect(t.calls.some((call) => call[2]?.endsWith('/pulls/2660'))).toBe(
+            false,
+          );
+        }
+        expect(
+          t.calls.filter((call) => call[1] === 'send').map((call) => call[2]),
+          t.out.join('\n'),
+        ).toEqual(kind === 'approval' || kind === 'changes' ? [OLD] : []);
+        if (kind !== 'approval' && kind !== 'changes')
+          expect(reads).toBeGreaterThan(1);
+        expect(mutating(t.calls)).toEqual([]);
       });
 
       test('wakes a collected session holding an open PR with one message on new activity and does not replace it once awake', () => {
