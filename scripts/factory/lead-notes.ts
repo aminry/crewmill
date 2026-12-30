@@ -135,11 +135,46 @@ export function issuePull(state: FactoryState, issue: string) {
   return newest ? { number: newest.id, head: newest.sha } : undefined;
 }
 
+// Keep only stable references in the retry book. Recycle rebuilds the
+// text from the corresponding receipts after checking live assignments.
+export interface ExitNotice {
+  kind: 'provider-exit';
+  at: number;
+  agents: string[];
+}
+
+function validExitNotice(key: string, value: unknown): value is ExitNotice {
+  const note = value as Partial<ExitNotice> | null;
+  return (
+    !!note &&
+    typeof note === 'object' &&
+    !('issue' in note) &&
+    note.kind === 'provider-exit' &&
+    Number.isSafeInteger(note.at) &&
+    Array.isArray(note.agents) &&
+    note.agents.length > 0 &&
+    new Set(note.agents).size === note.agents.length &&
+    note.agents.every(
+      (id) =>
+        typeof id === 'string' &&
+        /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id),
+    ) &&
+    key === noticeKey(note as ExitNotice)
+  );
+}
+
+const noticeKey = (one: NoticeContext | ExitNotice) =>
+  'issue' in one
+    ? one.issue
+    : one.agents.length === 1
+      ? 'exit:' + one.agents[0]
+      : 'incident:' + one.at;
+
 interface Book {
   /** Issue number to the id of the newest comment the lead was told about. */
   sent: Record<string, number>;
   /** Notices that failed to send or read, tried again each tick. */
-  pending: Record<string, NoticeContext>;
+  pending: Record<string, NoticeContext | ExitNotice>;
 }
 
 const file = (paths: Paths) => join(paths.root, 'lead-notes.json');
@@ -150,6 +185,7 @@ const validContext = (key: string, value: unknown): value is NoticeContext => {
     ISSUE.test(key) &&
     !!one &&
     typeof one === 'object' &&
+    !('kind' in one) &&
     one.issue === key &&
     typeof one.slot === 'string' &&
     (one.since === undefined || Number.isFinite(one.since)) &&
@@ -159,7 +195,10 @@ const validContext = (key: string, value: unknown): value is NoticeContext => {
   );
 };
 
-export function readBook(paths: Paths): Book {
+export function readBook(
+  paths: Paths,
+  out: (line: string) => void = console.warn,
+): Book {
   const book: Book = {
     sent: Object.create(null) as Book['sent'],
     pending: Object.create(null) as Book['pending'],
@@ -173,8 +212,11 @@ export function readBook(paths: Paths): Book {
     for (const [key, value] of Object.entries(parsed?.sent ?? {}))
       if (ISSUE.test(key) && Number.isSafeInteger(value))
         book.sent[key] = value as number;
+      else out('Skipped damaged delivery receipt in lead-notes.json.');
     for (const [key, value] of Object.entries(parsed?.pending ?? {}))
-      if (validContext(key, value)) book.pending[key] = value;
+      if (validContext(key, value) || validExitNotice(key, value))
+        book.pending[key] = value;
+      else out('Skipped damaged pending entry in lead-notes.json.');
   } catch {
     // An unreadable book starts empty: a repeated notice is better than none.
   }
@@ -295,15 +337,46 @@ export function tellLeadNote(deps: NoteDeps, context: NoticeContext): boolean {
 }
 
 /** Try the notices that did not go out on an earlier tick. */
-export function retryLeadNotes(deps: NoteDeps) {
-  for (const context of Object.values(readBook(deps.paths).pending))
-    tellLeadNote(deps, context);
+export function retryLeadNotes(
+  deps:
+    | NoteDeps
+    | {
+        paths: Paths;
+        out?: NoteDeps['out'];
+        provider: (one: ExitNotice) => boolean;
+      },
+) {
+  const book = readBook(deps.paths, deps.out);
+  for (const [key, context] of Object.entries(book.pending)) {
+    if ('provider' in deps) {
+      if ('kind' in context) {
+        if (!deps.provider(context)) break;
+        delete book.pending[key];
+        saveBook(deps.paths, book);
+      }
+    } else if ('issue' in context) tellLeadNote(deps, context);
+  }
 }
 
-/** Keep a notice for the next tick's retry (a read that failed while the desk message went out). */
-export function queueLeadNote(paths: Paths, context: NoticeContext) {
-  const book = readBook(paths);
-  book.pending[context.issue] = context;
+/** Save before sending, including when the desk cannot be reached this tick. */
+export function queueLeadNote(
+  paths: Paths,
+  context: NoticeContext | ExitNotice,
+  out?: (line: string) => void,
+) {
+  const book = readBook(paths, out);
+  const key = noticeKey(context);
+  if ('kind' in context) {
+    const notices = Object.entries(book.pending).filter(
+      (pair): pair is [string, ExitNotice] => 'kind' in pair[1],
+    );
+    if (!book.pending[key] && notices.length >= 64) {
+      const [oldest] = notices.sort((a, b) => a[1].at - b[1].at)[0]!;
+      delete book.pending[oldest];
+      out?.('Dropped oldest pending provider notice at capacity: ' + oldest);
+    }
+  }
+  book.pending[key] = context;
   saveBook(paths, book);
 }
 

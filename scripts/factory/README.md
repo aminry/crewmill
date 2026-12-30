@@ -2722,6 +2722,14 @@ After a runtime restart, recycle uses the same ownership, workspace and review-h
 Recycle also checks for the provider exits above on a mixed listing, with the same ownership and workspace checks for builders and the lead.
 Recycle records attempts in `provider-exits.json` before sending and logs the signal exit code for each attempt.
 A third loss of the same turn gets one log entry and the ordinary agent-error incident still applies.
+Recycle groups signal exits by UTC minute and reports a minute with multiple sessions once, naming each session even after it recovers.
+An incident records history and expires on delivery.
+An action for an exhausted builder expires when its session recovers or loses the assignment.
+A review action follows the request through retirement and replacement until the gate gives a verdict on that pull request and head.
+The lead's own exhausted attempts appear in `crewmill status` for one day instead of waiting for a message to itself.
+Recycle keeps up to 64 pending provider notices in `lead-notes.json`, dropping the oldest with a log entry at capacity and keeping issue handoffs separately.
+The first unavailable desk or failed send ends provider delivery for the tick.
+A later pass retries against the current running or idle lead and respects operator stops.
 The lead needs an unanswered message, and builders waiting on dependencies stay asleep.
 Resumes count against the tick's start limit and share the once-per-start record below, including when a later pass sees the first batch awake.
 
