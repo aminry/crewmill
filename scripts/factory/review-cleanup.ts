@@ -1,5 +1,12 @@
-import { existsSync, rmSync, readdirSync, realpathSync } from 'node:fs';
+import {
+  readFileSync,
+  existsSync,
+  rmSync,
+  readdirSync,
+  realpathSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { writePrivate } from './seat-state.ts';
 import { finishedReview } from './sweep-reviews.ts';
 import {
   inspectFolders,
@@ -99,6 +106,7 @@ function cleanLocalReviews(
   deps: Cleanup,
   paths: string[],
   ready: (name: string) => boolean,
+  hourly = false,
 ) {
   const { root, home, active, run } = deps;
   const safe = () =>
@@ -117,15 +125,24 @@ function cleanLocalReviews(
   )
     throw Error('invalid review path');
   if (!safe()) throw Error('untrusted scratch root');
-  const inspect = (paths: string[]) =>
-    inspectFolders(home, active, run, paths, root, deps.cwd).scratch;
+  const inspect = (
+    paths: string[],
+    listing?: 'shortlist' | { started: number },
+  ) =>
+    inspectFolders(home, active, run, paths, root, deps.cwd, listing).scratch;
+  const started = Date.now();
+  const reached = inspect(paths, hourly ? 'shortlist' : undefined);
+  if (reached.length < paths.length)
+    deps.out(
+      `scratch listing time exhausted: ${paths.length - reached.length} review folders not reached`,
+    );
   release(
     deps,
-    inspect(paths),
+    reached,
     ready,
     (item) => {
       if (!safe()) throw Error('scratch root changed');
-      const again = inspect([item.path])[0];
+      const again = inspect([item.path], hourly ? { started } : undefined)[0];
       if (
         !again ||
         again.keep ||
@@ -138,12 +155,19 @@ function cleanLocalReviews(
       rmSync(item.path, { recursive: true });
     },
     (path) => {
+      // A partial listing cannot grant permission to prune downloads.
+      if (hourly) {
+        const full = inspect([path])[0];
+        if (!full || full.reserved || (full.keep && !full.disposableDownloads))
+          return;
+      }
       if (allowed(path))
         pruneReviewDownloads(home, active, run, path, root, deps.cwd, () =>
           allowed(path),
         );
     },
   );
+  return reached.at(-1)?.path;
 }
 
 export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
@@ -187,11 +211,7 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
 
 // An independent hourly slice keeps going even between daily scratch listings.
 // Rotate past expensive or permanently dirty checkouts.
-export function drainReviews(
-  deps: Cleanup,
-  ready: (name: string) => boolean,
-  now: Date,
-) {
+export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
   const paths = readdirSync(deps.root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
@@ -199,14 +219,27 @@ export function drainReviews(
     .sort();
   if (!paths.length) return;
   const perHour = 64;
-  const start = (Math.floor(now.getTime() / 3600000) * perHour) % paths.length;
+  const file = join(deps.home, 'scratch-review-cursor');
+  let cursor = '';
+  try {
+    cursor = readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const start = Math.max(
+    0,
+    paths.findIndex((name) => name > cursor),
+  );
   const batch = paths
     .slice(start)
     .concat(paths.slice(0, start))
     .slice(0, perHour);
-  cleanLocalReviews(
+  const last = cleanLocalReviews(
     deps,
     batch.map((name) => join(deps.root, name)),
     ready,
+    true,
   );
+  // The next tick can resume even after this folder has been removed.
+  if (last) writePrivate(file, basename(last));
 }
