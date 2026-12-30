@@ -444,6 +444,69 @@ test('sends one line per account in a batch and retries when the desk cannot rec
   expect(tellDesk).toHaveBeenCalledTimes(2);
 });
 
+const lastSuccessful = {
+  fetchedAt: NOW,
+  report: report('codex', [quota('weekly', 20, '2026-12-15T00:00:00Z')]).report,
+};
+
+const failedFetch = {
+  sourceId: 'codex',
+  report: { status: 'error' },
+  lastSuccessful,
+};
+
+test('a failed refresh keeps the original observation until it goes stale', () => {
+  const root = testTempDir('usage-refresh-');
+  const desk = vi.fn(() => true);
+  const tick = (seconds: number, row: object) =>
+    collectUsage(
+      root,
+      () => ({ code: 0, stdout: JSON.stringify([row]), stderr: '' }),
+      () => new Date(Date.parse(NOW) + seconds * 1000),
+      desk,
+      vi.fn(),
+    );
+  // Seed the stale alarm with an older poll, as on an existing installation.
+  tick(
+    -31 * 60,
+    report(
+      'codex',
+      [quota('weekly', 10, CLAUDE_RESET)],
+      '2026-12-10T23:18:12Z',
+    ),
+  );
+  tick(70, failedFetch);
+  expect(readUsage(root, new Date(Date.parse(NOW) + 70000))).toMatchObject([
+    { account: 'codex', usedPct: 20, observedAt: NOW },
+  ]);
+  expect(desk).not.toHaveBeenCalled();
+  tick(31 * 60, failedFetch);
+  expect(desk).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining('codex subscription reading is stale'),
+  );
+});
+
+test('ignores missing or malformed saved reports alongside a current account', () => {
+  const current = report('codex', [quota('weekly', 30, CLAUDE_RESET)]);
+  const expired = { sourceId: 'codex', report: { status: 'error' } };
+  expect(
+    parseUsageReports([
+      expired,
+      { ...expired, lastSuccessful: { report: lastSuccessful.report } },
+      {
+        ...failedFetch,
+        successfulAt: NOW,
+        lastSuccessful: { ...lastSuccessful, fetchedAt: 'bad' },
+      },
+      {
+        ...expired,
+        lastSuccessful: { fetchedAt: NOW, report: expired.report },
+      },
+      { ...current, lastSuccessful },
+    ]),
+  ).toEqual(parseUsageReports([current]));
+});
+
 test('a stale subscription names the missing account once, then rearms after a fresh reading', () => {
   const root = testTempDir('usage-stale-');
   let at = new Date(NOW);
