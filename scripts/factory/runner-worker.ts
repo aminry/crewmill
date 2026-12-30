@@ -12,6 +12,6 @@ const {
 } = workerData;
 parentPort!.postMessage(
   job.op === 'work'
-    ? workReport(home, job)
+    ? workReport(home, job, containers)
     : handler(home, undefined, undefined, undefined, containers)(job),
 );
