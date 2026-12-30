@@ -513,6 +513,12 @@ A session the runtime answers it no longer has (a daemon restart can lose one) c
 Its row then records `ended: agent-lost`: it settles from the verdict comment the session posted for that request and head (`finished`, or `failed` for a product G6 approval, whose label may be missing), or else fails, and the builder is told either way, so a plain request asks the gate again only when no verdict stands.
 A runtime that does not answer, or comments that cannot be read, leave the review active, and the next pass tries again.
 An idle, closed or errored one may only be between turns, so its review fails once every pass that saw it for 10 minutes found it that way, and no sooner than 15 minutes from its start.
+If Paseo reports a provider process exit with code 143 or 137 in an error session, the next dispatch pass checks the active assignment, workspace and open head and resumes the same session immediately.
+The review log records the exit code and each of the two permitted resumes for a turn.
+Another signal exit on that turn records the reason for giving up and follows the failed review path immediately.
+The requester can then ask for the same head in a fresh session.
+A delivery that fails or leaves the same error visible follows the usual quiet interval.
+A posted verdict ends recovery.
 A review whose session cannot be reconciled is named in the log at most once an hour.
 Queued requests start in order in free slots on a dispatch pass.
 The review job (`recycle/reviews-tick.sh`, every 20 seconds, log `reviews.log`, installed by `recycle/install.sh on`) runs `crewmill reviews`, so a free slot is used within a minute.
@@ -2713,6 +2719,9 @@ A closed session that still holds its claim (`closed, holding`) is otherwise lef
 When Paseo lists every team session as closed, the unarchived lead named by the roster confirms that the listing belongs to the project.
 That pass leaves archives and replacements for a live listing, but can wake a pull request owner for new activity and start a builder in a free seat.
 After a runtime restart, recycle uses the same ownership, workspace and review-head checks as doctor to resume interrupted assignments in place.
+Recycle also checks for the provider exits above on a mixed listing, with the same ownership and workspace checks for builders and the lead.
+Recycle records attempts in `provider-exits.json` before sending and logs the signal exit code for each attempt.
+A third loss of the same turn gets one log entry and the ordinary agent-error incident still applies.
 The lead needs an unanswered message, and builders waiting on dependencies stay asleep.
 Resumes count against the tick's start limit and share the once-per-start record below, including when a later pass sees the first batch awake.
 
