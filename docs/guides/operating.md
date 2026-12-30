@@ -18,6 +18,15 @@ This guide covers the day-to-day running of an installation: reading its state, 
 
 Each job writes its log in the installation home (`collect.log`, `watch.log`, `recycle.log` and so on); in an installation with several projects every line starts with `[<project id>]`.
 
+## GitHub Actions retention
+
+Setup and `crewmill doctor` warn when a project's **Settings > Actions > General > Artifact and log retention** is below 14 days or cannot be checked.
+GitHub deletes workflow runs, checks and commit statuses (including `Review gates`) when they expire, so an open pull request can appear to have lost its checks.
+Raise the setting to at least 14 days to keep future results longer.
+Raising it cannot restore deleted results.
+Private repository artifacts and logs count towards storage, so use `retention-days` in an artifact upload step to expire that artifact sooner.
+The warning leaves the setting and merge decisions alone.
+
 ## Switches
 
 The task runner, resets and sweep jobs install `off` and take `dry` before `on`, and a few files in a project's home pause or enable one part of the factory without touching the jobs.

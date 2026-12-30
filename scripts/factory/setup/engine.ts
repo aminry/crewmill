@@ -1602,10 +1602,12 @@ async function verifyForRepair(
   step: SetupStep,
   storedAnswers: Answers | undefined,
   gate: { active: boolean },
+  automaticRepair = false,
 ): Promise<Check[]> {
   try {
     return await step.verify({
       ...readContext(deps, `${step.id} verify`, storedAnswers, true),
+      automaticRepair,
       repairRunner: (command, args, options) => {
         if (!gate.active)
           throw new Error('doctor writes require a confirmed repair');
@@ -1877,6 +1879,7 @@ export async function runAutoRepairs(
       step,
       storedAnswers,
       gate,
+      true,
     )) {
       if (check.error)
         report.unchecked.push(`${step.id}/${check.name}: ${check.error}`);

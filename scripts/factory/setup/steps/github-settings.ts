@@ -1684,6 +1684,35 @@ function inspectGithubSettings(
   };
 }
 
+function checkActionsRetention(run: Runner, repo: string): Check {
+  const name = 'Actions retention';
+  const subject = `${repo} ${name}`;
+  const read = readJson(run, [
+    'api',
+    `repos/${repo}/actions/permissions/artifact-and-log-retention`,
+  ]);
+  const days = read.ok && isPlainObject(read.data) ? read.data.days : undefined;
+  if (typeof days !== 'number' || !Number.isSafeInteger(days) || days < 1) {
+    const reason = read.ok ? 'unexpected retention response' : read.error;
+    return {
+      name,
+      ok: true,
+      lines: [`warning: ${subject} not checked (${reason})`],
+    };
+  }
+  const value = `${subject} is ${days} day${days === 1 ? '' : 's'}`;
+  if (days >= 14) return { name, ok: true, lines: [value] };
+  return {
+    name,
+    ok: true,
+    lines: [
+      `warning: ${value}. GitHub deletes workflow runs, checks and commit statuses (including Review gates) after that time, so older pull requests can appear to have no results.`,
+      'Set Settings > Actions > General > Artifact and log retention to at least 14 days. Raising it does not restore deleted results.',
+      'Private repository artifacts and logs count towards storage. Use retention-days to expire individual artifacts sooner.',
+    ],
+  };
+}
+
 export function createGithubSettingsStep(
   options: GithubSettingsStepOptions = {},
 ): SetupStep<GithubSettingsFacts> {
@@ -1869,8 +1898,12 @@ export function createGithubSettingsStep(
           },
         ];
       }
+      const checks: Check[] = [];
+      if (!context.automaticRepair)
+        checks.push(checkActionsRetention(context.run, facts.repo));
       if (facts.admin !== true) {
         return [
+          ...checks,
           {
             name: 'admin permission',
             ok: false,
@@ -1881,8 +1914,6 @@ export function createGithubSettingsStep(
           },
         ];
       }
-
-      const checks: Check[] = [];
 
       // 1. Labels check
       if (facts.labels.error) {
