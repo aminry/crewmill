@@ -14,6 +14,7 @@ export const hasCheckout = (entry: Job) =>
   entry.steps?.some((step) => /checkout|check out/i.test(step.name ?? ''));
 
 export function checkedOutMerge(run: Runner, number: number, jobs: Job[]) {
+  if (!Number.isSafeInteger(number) || number <= 0) return null;
   const receipt = new RegExp(
     `^\\S+Z +\\* \\[new (?:ref|branch)\\] +([a-f0-9]{40}) -> pull/${number}/merge\\s*$`,
     'm',
@@ -25,7 +26,9 @@ export function checkedOutMerge(run: Runner, number: number, jobs: Job[]) {
       Number.isSafeInteger(entry.id) &&
       entry.id! > 0,
   );
-  const job = candidates.find(hasCheckout) ?? candidates[0];
+  const job =
+    candidates.find(hasCheckout) ??
+    candidates.find((job) => job.steps === undefined);
   if (!job) return null;
   const log = jobLog(run, PRODUCT.repo, job.id!, 512 * 1024);
   if (log.code !== 0 && !log.truncated) return null;

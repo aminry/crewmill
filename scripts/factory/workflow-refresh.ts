@@ -1160,6 +1160,7 @@ export function refreshWorkflows(deps: Deps): boolean {
         .filter(
           ([, entry]) =>
             entry.refresh &&
+            !entry.conflict &&
             !entry.ready &&
             entry.commit === recheck.moved?.commit,
         )
@@ -1199,7 +1200,8 @@ export function refreshWorkflows(deps: Deps): boolean {
     }
 
     const canRefresh = draftChecksRunOnReopen(checkout, base);
-    if (!canRefresh) state.work = state.work.filter((work) => work.notice);
+    if (!canRefresh)
+      state.work = state.work.filter((work) => work.notice || work.source);
     const workflows =
       state.base === base || !canRefresh
         ? []
@@ -1245,7 +1247,12 @@ export function refreshWorkflows(deps: Deps): boolean {
     // Workflow and source landings share the close receipt. A concurrent
     // workflow refresh can satisfy the same request without a second close.
     let sourceBudget = BATCH_SIZE;
-    for (const [number, entry] of sourceRequests) {
+    const ordered = [...sourceRequests];
+    const start = ordered.findIndex(
+      ([number]) => number > (state.sourceCursor ?? 0),
+    );
+    if (start > 0) ordered.push(...ordered.splice(0, start));
+    for (const [number, entry] of ordered) {
       const listed = byNumber.get(number);
       if (
         !Number.isSafeInteger(number) ||
@@ -1259,14 +1266,12 @@ export function refreshWorkflows(deps: Deps): boolean {
         !SHA.test(entry.commit)
       )
         continue;
-      if (sourceBudget === 0) break;
       const closed = state.closed[number];
       if (
         closed?.head === entry.head &&
         closed.requestedAt >= entry.refresh &&
         closed.closedAt
       ) {
-        sourceBudget--;
         // Reopening can rebuild the merge a second too late for its own run.
         // Read once per tick. The label run still has to prove what it used.
         try {
@@ -1274,6 +1279,9 @@ export function refreshWorkflows(deps: Deps): boolean {
             finishSourceRefresh(root, number, entry.head, entry.refresh);
             continue;
           }
+          if (sourceBudget === 0) continue;
+          sourceBudget--;
+          state.sourceCursor = number;
           const pull = api<Pull>(`pulls/${number}`);
           if (!openOnBase(pull, number) || pull.head.sha !== entry.head)
             continue;
@@ -1285,7 +1293,9 @@ export function refreshWorkflows(deps: Deps): boolean {
         }
         continue;
       }
-      if (!canRefresh) continue;
+      // The reopen rebuilds the merge. A source request starts the
+      // deciding checks by label even in a workflow without reopened.
+
       if (!state.work.some((work) => work.number === number))
         state.work.push({
           number,
@@ -1410,6 +1420,21 @@ export function refreshWorkflows(deps: Deps): boolean {
           closeActor,
           retries.get(work.number),
         );
+        const source = sourceRequests.get(work.number);
+        if (
+          done &&
+          work.source &&
+          work.notice?.kind === 'conflicts' &&
+          source?.refresh &&
+          source.head === work.notice.head
+        )
+          finishSourceRefresh(
+            root,
+            work.number,
+            source.head,
+            source.refresh,
+            'conflicts',
+          );
       } catch {
         say(`#${work.number} could not finish; will retry`);
         ok = false;

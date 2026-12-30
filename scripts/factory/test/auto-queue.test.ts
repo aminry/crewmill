@@ -82,6 +82,8 @@ function fixture(draft = false) {
     workflowHead: undefined as string | undefined,
     useMergify: true,
     coreRemaining: 4_900,
+    workflowConclusion: undefined as string | undefined,
+    heavy: undefined as string | undefined,
     runOffset: 0,
     attempt: 1,
     runStarted: '2026-12-12T08:00:00Z',
@@ -230,9 +232,10 @@ function fixture(draft = false) {
         conclusion:
           world.preQueueChecks === 'in_progress'
             ? null
-            : world.preQueueChecks === 'failure'
-              ? 'failure'
-              : world.draftChecks,
+            : (world.workflowConclusion ??
+              (world.preQueueChecks === 'failure'
+                ? 'failure'
+                : world.draftChecks)),
       };
       const runs = world.firstRunStarted
         ? [
@@ -263,8 +266,18 @@ function fixture(draft = false) {
     ) {
       const preQueueChecks = earlierRun ? 'success' : world.preQueueChecks;
       return ok({
-        total_count: preQueueChecks === null ? 2 : 3,
+        total_count:
+          (preQueueChecks === null ? 2 : 3) + Number(world.heavy !== undefined),
         jobs: [
+          ...(world.heavy === undefined
+            ? []
+            : [
+                {
+                  name: 'Requested suite',
+                  status: 'completed',
+                  conclusion: earlierRun ? 'success' : world.heavy,
+                },
+              ]),
           {
             id: number,
             name: 'Draft checks',
@@ -2190,6 +2203,93 @@ describe('a landing that deletes or renames source files', () => {
     expect(world.writes).toEqual([labelled]);
   });
 
+  test('a cheap current admission pass cannot inherit a skipped requested suite', () => {
+    const { world, history, queue } = recheck();
+    history.land(landedAt, moveCart);
+    history.world.checkoutBase = history.head();
+    const configured = { ...settings, checks: ['Requested suite'] };
+    world.heavy = 'skipped';
+    queue(at, configured);
+    expect(world.writes).toEqual([labelled]);
+    world.heavy = 'success';
+    world.runOffset = 1;
+    queue('2026-12-12T08:12:00Z', configured);
+    expect(world.writes).toEqual([labelled, '@mergifyio queue']);
+  });
+
+  test.each(['cancelled', 'skipped', 'missing', 'job skipped'])(
+    'a terminal %s attempt cannot carry green, report red or prevent retry',
+    (kind) => {
+      const { world, history, queue, notice } = recheck();
+      history.land(landedAt, moveCart);
+      queue();
+      world.firstRunStarted = world.runStarted;
+      world.runOffset = 1;
+      history.world.checkoutBase = history.head();
+      if (kind === 'missing') world.preQueueChecks = null;
+      else if (kind === 'job skipped') world.preQueueChecks = 'skipped';
+      else world.workflowConclusion = kind;
+      queue('2026-12-12T08:09:00Z');
+      expect(world.writes).toEqual([labelled]);
+      queue('2026-12-12T08:22:00Z');
+      expect(world.writes).toEqual([labelled, labelled]);
+      expect(notice).not.toHaveBeenCalled();
+    },
+  );
+
+  test('an existing refresh hold prevents admission writes on a terminal cheap attempt', () => {
+    const { world, history, queue, paths } = recheck();
+    const base = history.land(landedAt, moveCart);
+    queue();
+    world.firstRunStarted = world.runStarted;
+    world.runOffset = 1;
+    world.preQueueChecks = 'skipped';
+    writeRefreshState(paths.root, {
+      base,
+      work: [],
+      closed: {},
+      verify: { 3942: { head: readyHead, at: Date.parse(at) } },
+    });
+    queue('2026-12-12T08:27:00Z');
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('a pending requested job cannot trigger a retry after the retry interval', () => {
+    const { world, history, queue } = recheck();
+    history.land(landedAt, moveCart);
+    queue();
+    world.runOffset = 1;
+    world.firstRunStarted = world.runStarted;
+    world.preQueueChecks = 'in_progress';
+    queue('2026-12-12T08:30:00Z');
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('refresh completion with checks running preserves the cutoff and waits before asking', () => {
+    const { world, history, queue, asked, paths, notice } = recheck();
+    history.land(landedAt, moveCart);
+    world.runOffset = -1;
+    queue();
+    world.runOffset = 0;
+    queue('2026-12-12T08:08:00Z');
+    const request = asked()['3942'] as {
+      refresh: number;
+      run: number;
+      staleRun: number;
+    };
+    finishSourceRefresh(paths.root, 3942, readyHead, request.refresh);
+    world.preQueueChecks = 'in_progress';
+    queue('2026-12-12T08:09:00Z');
+    expect(world.writes).toEqual([labelled]);
+    expect(asked()['3942']).toEqual({ ...request, ready: true });
+    world.preQueueChecks = 'success';
+    queue('2026-12-12T08:10:00Z');
+    expect(asked()['3942']).toMatchObject({ run: request.staleRun });
+    queue('2026-12-12T08:11:00Z');
+    expect(world.writes).toEqual([labelled, labelled]);
+    expect(notice).not.toHaveBeenCalled();
+  });
+
   test('a stale refresh tells the lead once with both commits, then retries later', () => {
     const { world, history, queue, asked, paths, notice } = recheck();
     const landed = history.land(landedAt, moveCart);
@@ -2210,6 +2310,13 @@ describe('a landing that deletes or renames source files', () => {
     );
     queue('2026-12-12T08:25:00Z');
     expect(world.writes).toEqual([labelled, labelled, labelled]);
+    world.runOffset = 2;
+    queue('2026-12-12T08:42:00Z');
+    expect(asked()['3942']).toMatchObject({
+      reopened: Date.parse('2026-12-12T08:09:00Z'),
+    });
+    expect(asked()['3942']).not.toHaveProperty('refresh');
+    expect(world.writes).toEqual([labelled, labelled, labelled, labelled]);
   });
 
   test.each([null, 'skipped', 'cancelled', 'in_progress'])(
@@ -2424,6 +2531,15 @@ describe('a landing that deletes or renames source files', () => {
       expect.stringContaining('could not request checks'),
     );
     expect(world.writes).toEqual([]);
+  });
+
+  test('unreadable labels defer every request including the first one', () => {
+    const { world, history, queue, asked } = recheck();
+    history.land(landedAt, moveCart);
+    Reflect.deleteProperty(world.pull, 'labels');
+    queue();
+    expect(world.writes).toEqual([]);
+    expect(asked()).toEqual({});
   });
 
   test('an ask GitHub refuses is logged, not recorded, and made again on the next pass', () => {

@@ -23,6 +23,7 @@ import {
 import {
   observeLandings,
   pruneRechecks,
+  readRecheckState,
   recheckHold,
   rechecks,
   type RecheckDeps,
@@ -597,6 +598,8 @@ export function autoQueue(deps: Deps): boolean {
           'auto-queue: could not read the landings on the base for re-checks',
         );
       }
+    const movedSources =
+      recheck && !landingsUnread && readRecheckState(paths.root).moved;
     // The tick waits for every call: a slow or hung hook must not hold the
     // passes after this one, while quick answers starve no pull request.
     let gateMs = 0;
@@ -920,11 +923,21 @@ export function autoQueue(deps: Deps): boolean {
           run,
           candidate,
           (branchCounts.get(candidate.headRefName) ?? 0) > 1,
+          movedSources && recheckPull.base === PRODUCT.base ? settings : null,
         );
-        if (checked?.result !== 'green') {
-          // A head whose checks failed when asked again: its owner is told.
+        if (
+          !checked ||
+          (!movedSources && checked.result !== 'green') ||
+          checked.running
+        ) {
+          // Observe failures and deadlines only. A label request or a reopen
+          // must go through the admission guards below.
           if (recheck && !landingsUnread)
-            recheckHold(recheckOf(), recheckPull, checked);
+            recheckHold(
+              { ...recheckOf(), observeOnly: true },
+              recheckPull,
+              checked,
+            );
           continue;
         }
         const checkedSince = checked.since;
@@ -1030,6 +1043,7 @@ export function autoQueue(deps: Deps): boolean {
           out(`auto-queue: #${number} at ${head}: not queued: ${held}`);
           continue;
         }
+        if (checked.result !== 'green') continue;
         if (!write) {
           out(
             `auto-queue: #${number} at ${head}: would ${queueGate ? 'run the queue gate, then ' : ''}${pull.draft ? 'mark ready and ' : ''}request queue entry`,

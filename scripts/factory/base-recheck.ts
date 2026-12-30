@@ -71,6 +71,7 @@ interface Asked {
   /** Set on the first label request after the reopen. */
   reopened?: number;
   ready?: boolean;
+  conflict?: true;
   warned?: true;
   overdue?: true;
   /** Merge that last prompted a guarded reopen. */
@@ -362,6 +363,8 @@ export interface RecheckDeps {
   now: Date;
   write: boolean;
   out: (line: string) => void;
+  /** A pre-admission read can send notices but may never start checks. */
+  observeOnly?: boolean;
   lead?: (message: string) => boolean;
   /**
    * Tells the pull request's owner, or the lead, that its checks failed
@@ -431,6 +434,21 @@ function evidence(
   return { reason: null };
 }
 
+// The first response after a write can still list the run from before it.
+// Keep the highest run and attempt seen across both the reopen and the label.
+function labelCutoff(previous: Asked | undefined, checks: PreQueueChecks) {
+  const run = Math.max(
+    previous?.run ?? 0,
+    previous?.staleRun ?? 0,
+    checks.runId,
+  );
+  const attempt = Math.max(
+    run === previous?.run ? (previous.attempt ?? 1) : 1,
+    run === checks.runId ? checks.attempt : 1,
+  );
+  return { run, attempt };
+}
+
 export function recheckHold(
   deps: RecheckDeps,
   pull: RecheckPull,
@@ -465,11 +483,12 @@ export function recheckHold(
     verified.commit === moved.commit &&
     verified.run === checks?.runId &&
     verified.attempt === checks?.attempt;
-  const proof = !checks?.completeRun
-    ? { reason: 'waiting for required jobs' }
-    : cached
-      ? { reason: null }
-      : evidence(deps.run, pull, checks, moved.commit);
+  const proof =
+    !checks?.completeRun || checks.running
+      ? { reason: 'waiting for required jobs' }
+      : cached
+        ? { reason: null }
+        : evidence(deps.run, pull, checks, moved.commit);
   if (checks && !proof.reason && checks.result === 'green' && !asked?.refresh) {
     if (!deps.write || (cached && !asked && !state.failures?.[pull.number]))
       return null;
@@ -491,7 +510,10 @@ export function recheckHold(
       return null;
     });
   }
-  if (!asked && (!checks || checks.result !== 'green'))
+  if (
+    !asked &&
+    (!checks || checks.result === 'red' || deps.observeOnly || checks.running)
+  )
     return 'waiting for required jobs';
   if (!asked && at < moved.at)
     return `${why}; asked again once GitHub's test merge has the landing`;
@@ -518,9 +540,11 @@ export function recheckHold(
         (checks.runId > (active.run ?? 0) ||
           (checks.runId === active.run &&
             checks.attempt > (active.attempt ?? 1)));
-      const holdReason = active.refresh
-        ? 'waiting for test merge refresh'
-        : (proof.reason ?? 'checks failed');
+      const holdReason = active.conflict
+        ? 'test merge conflicts with the base'
+        : active.refresh
+          ? 'waiting for test merge refresh'
+          : (proof.reason ?? 'checks failed');
       if (
         !active.overdue &&
         at - (active.started ?? active.at) >= NOTICE_MS &&
@@ -543,6 +567,9 @@ export function recheckHold(
           active.told = true;
         return reason;
       }
+      if (deps.observeOnly || !checks || checks.running) return holdReason;
+      if (active.conflict)
+        return 'test merge conflicts with the base; waiting for a push';
       if (active.refresh && !active.ready)
         return 'waiting for test merge refresh';
       if (
@@ -568,11 +595,12 @@ export function recheckHold(
       )
         active.warned = true;
       // Do not cancel a running job with a premature label event.
-      if (!active.ready && (at - active.at < RETRY_MS || !checks?.completeRun))
+      if (!active.ready && at - active.at < RETRY_MS)
         return `${why}; asked again`;
     }
-    if (active?.ready && pull.labels === undefined)
-      return 'waiting for current labels';
+    if (deps.observeOnly || !checks || checks.running)
+      return 'waiting for checks';
+    if (pull.labels === undefined) return 'waiting for current labels';
 
     const prior = fresh.failures?.[pull.number];
     const blocked =
@@ -608,12 +636,11 @@ export function recheckHold(
       at,
       started: active?.started ?? blocked?.since ?? at,
       overdue: active?.overdue ?? blocked?.overdue,
-      run: checks?.runId,
-      attempt: checks?.attempt,
+      ...labelCutoff(active, checks),
       staleRun: undefined,
       refresh: undefined,
       ready: undefined,
-      reopened: active?.ready ? at : undefined,
+      reopened: active?.ready ? at : active?.reopened,
     };
     deps.out(
       `base-recheck: ${subject}: asked its checks again after ${landing}`,
@@ -628,9 +655,12 @@ export function finishSourceRefresh(
   number: number,
   head: string,
   requested: number,
+  outcome: 'ready' | 'conflicts' = 'ready',
 ) {
   update(root, (state) => {
     const entry = state.pulls[number];
-    if (entry?.head === head && entry.refresh === requested) entry.ready = true;
+    if (entry?.head !== head || entry.refresh !== requested) return;
+    if (outcome === 'conflicts') entry.conflict = true;
+    else entry.ready = true;
   });
 }

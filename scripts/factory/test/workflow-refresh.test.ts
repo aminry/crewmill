@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkedOutMerge } from '../checkout-merge.ts';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { FACTORY, G6_APPROVAL, PRODUCT } from '../project.ts';
@@ -326,9 +327,9 @@ function fixture(sourceChecks = false) {
     }
     return answer(pull);
   };
-  const tick = () =>
+  const tick = (enabled = sourceChecks) =>
     refreshWorkflows({
-      sourceChecks,
+      sourceChecks: enabled,
       root,
       checkout,
       scratch,
@@ -427,10 +428,22 @@ function fixture(sourceChecks = false) {
   };
 }
 
-function requestSourceRefresh(enabled = true) {
-  const f = fixture(enabled);
+test('a checkout needs a valid pull number and no fallback over explicit non-checkout steps', () => {
+  const run = vi.fn(() => {
+    throw new Error('unexpected log read');
+  });
+  expect(checkedOutMerge(run, 0, [{ id: 1 }])).toBeNull();
+  expect(checkedOutMerge(run, NaN, [{ id: 1 }])).toBeNull();
+  expect(
+    checkedOutMerge(run, 1, [{ id: 1, steps: [{ name: 'Publish results' }] }]),
+  ).toBeNull();
+  expect(run).not.toHaveBeenCalled();
+});
+
+function requestSourceRefresh(number = 1) {
+  const f = fixture(true);
   f.tick();
-  const head = f.pulls[0]!.head.sha;
+  const head = f.pulls[number - 1]!.head.sha;
   const commit = f.git('rev-parse', 'HEAD');
   const request = join(f.root, 'base-recheck.json');
   const refresh = Date.parse(elapsed) - 1;
@@ -439,16 +452,88 @@ function requestSourceRefresh(enabled = true) {
     JSON.stringify({
       base: commit,
       moved: { commit, at: 0, paths: [] },
-      pulls: { 1: { head, commit, at: refresh, refresh, staleRun: 51 } },
+      pulls: { [number]: { head, commit, at: refresh, refresh, staleRun: 51 } },
     }),
   );
   const ready = () => JSON.parse(readFileSync(request, 'utf8')).pulls[1].ready;
-  return { ...f, commit, refresh, ready };
+  return { ...f, landing: commit, refresh, ready, request };
 }
 
 test('disabling source requests drops pending reopen work', () => {
-  const f = requestSourceRefresh(false);
+  const f = requestSourceRefresh();
+  const head = f.pulls[0]!.head.sha;
+  f.draftRuns.set(head, [{ id: 52, status: 'in_progress' }]);
   expect(f.tick()).toBe(true);
+  expect(readRefreshState(f.root).work[0]?.source).toBe(true);
+  f.draftRuns.clear();
+  expect(f.tick(false)).toBe(true);
+  expect(readRefreshState(f.root).work).toEqual([]);
+  expect(f.writes).toEqual([]);
+});
+
+test('a source conflict is delivered once and retires the reopen request', () => {
+  const f = requestSourceRefresh(2);
+  f.put('conflict.txt', 'base\n');
+  f.commit('source conflict');
+  expect(f.tick()).toBe(true);
+  expect(f.tick()).toBe(true);
+  expect(f.notices).toEqual([expect.stringMatching(/#2.*conflicts/)]);
+  expect(f.writes).toEqual([]);
+  expect(JSON.parse(readFileSync(f.request, 'utf8')).pulls[2].conflict).toBe(
+    true,
+  );
+});
+
+test('a label-only workflow uses the same guarded reopen to rebuild its test merge', () => {
+  const f = requestSourceRefresh();
+  f.put(
+    workflow,
+    'name: Draft checks\non:\n  pull_request:\n    types: [labeled]\n',
+  );
+  f.commit('label-only checks');
+  f.tick();
+  expect(f.writes).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+});
+
+test('a full batch of slow parent reads cannot starve later pulls or hide their expired receipts', () => {
+  const f = requestSourceRefresh();
+  const started = Date.parse(elapsed) - 1000;
+  const row = JSON.parse(readFileSync(f.request, 'utf8'));
+  const closed: Record<
+    string,
+    { requestedAt: number; actor: number; head: string; closedAt: string }
+  > = {};
+  const clean = f.pulls[0]!;
+  f.pulls.splice(0, f.pulls.length);
+  for (let number = 1; number <= 7; number++) {
+    f.pulls.push({
+      ...clean,
+      number,
+      merge_commit_sha: number.toString().repeat(40),
+      head: { ...clean.head, ref: 'trial/' + number },
+    });
+    row.pulls[number] = { ...row.pulls[1], refresh: started - 12 * 60000 };
+    closed[number] = {
+      head: clean.head.sha,
+      requestedAt: number === 7 ? started - 11 * 60000 : started,
+      actor: 1,
+      closedAt: new Date(
+        number === 7 ? started - 11 * 60000 : started,
+      ).toISOString(),
+    };
+    f.mergeBases.set(number, number === 6 ? f.landing : '1'.repeat(40));
+  }
+  writeFileSync(f.request, JSON.stringify(row));
+  writeRefreshState(f.root, { base: f.landing, closed, work: [] });
+  const held = () => JSON.parse(readFileSync(f.request, 'utf8')).pulls;
+  expect(f.tick()).toBe(true);
+  expect(held()[7].ready).toBe(true);
+  expect(held()[6].ready).toBeUndefined();
+  expect(f.tick()).toBe(true);
+  expect(held()[6].ready).toBe(true);
   expect(f.writes).toEqual([]);
 });
 
@@ -460,7 +545,7 @@ test('a stale source check reuses the guarded reopen and waits for current paren
     [1, 'open'],
   ]);
   expect(f.ready()).toBeUndefined();
-  f.mergeBases.set(1, f.commit);
+  f.mergeBases.set(1, f.landing);
   expect(f.tick()).toBe(true);
   expect(f.ready()).toBe(true);
   expect(f.writes).toHaveLength(2);

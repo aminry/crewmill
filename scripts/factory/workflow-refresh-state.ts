@@ -76,6 +76,8 @@ export interface PrequeueVerify {
 }
 
 interface RefreshState {
+  /** Last source PR whose merge parents we read. */
+  sourceCursor?: number;
   base?: string;
   work: RefreshWork[];
   closed: Record<string, RefreshClose>;
@@ -178,6 +180,7 @@ export function readRefreshState(root: string): RefreshState {
     );
     if (
       !isRecord(state) ||
+      (state.sourceCursor !== undefined && !isId(state.sourceCursor)) ||
       (state.base !== undefined && !isSha(state.base)) ||
       !Array.isArray(state.work) ||
       !state.work.every(validWork) ||
