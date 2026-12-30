@@ -70,7 +70,7 @@ export function bindScratch(owner: Ownership) {
   });
 }
 
-export function verifyScratch(owner: Ownership) {
+export function verifyScratch(owner: Ownership, allowRemovedFiles = false) {
   const dir = join(
     owner.home,
     'container-scratch',
@@ -84,7 +84,7 @@ export function verifyScratch(owner: Ownership) {
     (lstatSync(dir).mode & 0o7777) !== 0o700
   )
     throw Error('unsafe scratch generation');
-  const info = lstatSync(files);
+  const info = lstatSync(files, { throwIfNoEntry: false });
   if (
     !owner.generation ||
     !markedSession(dir) ||
@@ -92,10 +92,12 @@ export function verifyScratch(owner: Ownership) {
       'session-' + owner.name + '-' + owner.generation ||
     !lstatSync(join(dir, 'ownership.json')).isFile() ||
     readFileSync(join(dir, 'ownership.json'), 'utf8') !== marker(owner) ||
-    !info.isDirectory() ||
-    info.uid !== process.getuid!() ||
-    (info.mode & 0o7777) !== 0o700 ||
-    realpathSync(files) !== files ||
+    (info
+      ? !info.isDirectory() ||
+        info.uid !== process.getuid!() ||
+        (info.mode & 0o7777) !== 0o700 ||
+        realpathSync(files) !== files
+      : !allowRemovedFiles) ||
     !lstatSync(owner.cwd).isDirectory() ||
     realpathSync(owner.cwd) !== owner.cwd
   )

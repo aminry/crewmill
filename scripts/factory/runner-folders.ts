@@ -9,6 +9,7 @@ import { reservedSession, markedSession } from './scratch-root.ts';
 import {
   containerPolicy,
   retireContainers,
+  pendingRemoval,
   removeGuestDirectory,
   registration as readRegistration,
   registrationPath,
@@ -509,6 +510,10 @@ function removeLocked(
         rmSync(registrationPath(home, path), { force: true });
         return { removed: true };
       };
+      if (pendingRemoval(home, path)) {
+        checkIdle(home, path);
+        return unregister();
+      }
       if (!found && item.expected === 'missing') {
         checkIdle(home, path);
         return unregister();
