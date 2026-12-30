@@ -60,7 +60,7 @@ jobs:
         run: |
           echo "$PROGRAM" | base64 -d > capture-links.ts
           node capture-links.ts
-  # A permanent API receipt binds the comment ID to this protected writer.
+  # The job name records the comment ID across publisher attempts.
   record:
     needs: publish
     if: needs.publish.outputs.record != ''

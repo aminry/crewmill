@@ -27,7 +27,7 @@ class CleanTest(unittest.TestCase):
         data.add_text("payload", "@person")
         Image.new("RGBA", (1440, 900), (0, 0, 0, 0)).save(self.image, pnginfo=data)
 
-    @patch("subprocess.check_output", return_value=b"Inbox")
+    @patch("subprocess.check_output", return_value=b"Inbox @ Tonight @")
     def test_reconstructs_pixels_and_text(self, _ocr):
         clean(self.source, self.output)
         self.assertEqual((self.output / "result.txt").read_text(), "Tonight / Inbox\nInbox ask missing\n")

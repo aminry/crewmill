@@ -56,20 +56,23 @@ function fixture() {
     { ...comment, id: 91, user: { ...comment.user, type: 'User' } },
     comment,
   ];
+  const source = {
+    repository: { id: 2 },
+    path: '.github/workflows/capture-links.yml',
+    head_branch: 'main',
+    event: 'workflow_run',
+  };
   const responses: Record<string, unknown> = {
     'actions/runs/11': run,
     'actions/workflows/capture.yml': { id: 3 },
     'actions/runs/11/attempts/1/jobs': { total_count: 3, jobs },
     'actions/runs/11/artifacts': { total_count: 2, artifacts },
-    'actions/runs/50': {
-      repository: { id: 2 },
-      path: '.github/workflows/capture-links.yml',
-      head_branch: 'main',
-      event: 'workflow_run',
+    'actions/runs/50': source,
+    'actions/runs/50/jobs?filter=all&per_page=100&page=1': {
+      jobs: [{ name: 'Inbox record 7 92' }],
     },
-    'actions/runs/50/jobs': { jobs: [{ name: 'Inbox record 7 92' }] },
     'pulls/7': pull,
-    'issues/7/comments?per_page=100': comments,
+    'issues/7/comments?per_page=10&page=1': comments,
   };
   const writes: { path: string; method: string; body: string }[] = [];
   const api = (path: string, method?: string, body?: string) => {
@@ -88,6 +91,7 @@ function fixture() {
     comment,
     comments,
     responses,
+    source,
     writes,
     go: (reviewer = 'fixture') => publish(api, repo, 2, '11', 51, reviewer),
   };
@@ -115,47 +119,142 @@ test('a copied receipt on another bot comment cannot redirect a write', () => {
   f.go();
   expect(f.writes[0]?.method).toBe('POST');
 });
-test('late, conflicting, foreign and ambiguous results cannot replace the comparison', () => {
-  for (const change of [
-    (f: ReturnType<typeof fixture>) => {
-      f.pull.head.sha = base;
-      f.comment.body = head + '\nInbox receipt 50. Capture 3.';
-      f.pull.state = 'closed';
-    },
-    (f: ReturnType<typeof fixture>) => {
-      f.run.run_number = 2;
-    },
-    (f: ReturnType<typeof fixture>) => {
-      f.run.repository.id = 5;
-    },
-    (f: ReturnType<typeof fixture>) => {
-      f.run.path = 'other';
-    },
-    (f: ReturnType<typeof fixture>) => {
-      f.run.conclusion = 'success';
-    },
-    (f: ReturnType<typeof fixture>) => {
-      f.jobs.push(f.jobs[1]!);
-    },
-    (f: ReturnType<typeof fixture>) => {
-      f.jobs[1]!.name = hostile;
-    },
-    (f: ReturnType<typeof fixture>) => {
-      f.comments.push(f.comment);
-    },
-  ]) {
+test('a publisher retry finds the earlier attempt receipt and patches the same ID', () => {
+  const f = fixture();
+  f.comment.body = 'Inbox comparison\nInbox receipt 51. Capture 4.';
+  f.responses['actions/runs/51'] = f.responses['actions/runs/50'];
+  f.responses['actions/runs/51/jobs'] = { jobs: [{ name: 'publish' }] };
+  f.responses['actions/runs/51/jobs?filter=all&per_page=100&page=1'] = {
+    jobs: Array(100).fill({ name: 'publish' }),
+  };
+  f.responses['actions/runs/51/jobs?filter=all&per_page=100&page=2'] = {
+    jobs: [{ name: 'Inbox record 7 92' }],
+  };
+  expect(f.go()).toBe('Inbox record 7 92');
+  expect(f.writes).toEqual([
+    expect.objectContaining({ method: 'PATCH', path: 'issues/comments/92' }),
+  ]);
+});
+
+test('a busy discussion can have the recorded comment on a later page', () => {
+  const f = fixture();
+  f.responses['issues/7/comments?per_page=10&page=1'] = Array(10).fill(
+    f.comments[0],
+  );
+  f.responses['issues/7/comments?per_page=10&page=2'] = [f.comment];
+  f.go();
+  expect(f.writes[0]?.method).toBe('PATCH');
+});
+
+type Fixture = ReturnType<typeof fixture>;
+const invalidReceipt: Record<string, (f: Fixture) => void> = {
+  login: (f) => {
+    f.comment.user.login = 'other[bot]';
+  },
+  type: (f) => {
+    f.comment.user.type = 'User';
+  },
+  identity: (f) => {
+    f.comment.user.id = 1;
+  },
+  issue: (f) => {
+    f.comment.issue_url += '0';
+  },
+  repository: (f) => {
+    f.source.repository.id = 1;
+  },
+  path: (f) => {
+    f.source.path = '.github/workflows/other.yml';
+  },
+  branch: (f) => {
+    f.source.head_branch = 'other';
+  },
+  event: (f) => {
+    f.source.event = 'pull_request';
+  },
+};
+test.each(Object.entries(invalidReceipt))(
+  'ignores a receipt with a different %s',
+  (_key, change) => {
     const f = fixture();
     change(f);
-    try {
-      f.go();
-    } catch (error) {
-      expect(error).toBeInstanceOf(Error);
-    }
+    f.go();
+    expect(f.writes).toEqual([
+      expect.objectContaining({ path: 'issues/7/comments', method: 'POST' }),
+    ]);
+  },
+);
+
+const invalidCapture: Record<string, (f: Fixture) => void> = {
+  repository: (f) => {
+    f.run.repository.id = 5;
+  },
+  headRepository: (f) => {
+    f.run.head_repository.id = 5;
+  },
+  workflow: (f) => {
+    f.run.workflow_id = 9;
+  },
+  path: (f) => {
+    f.run.path = 'other';
+  },
+  branch: (f) => {
+    f.run.head_branch = 'other';
+  },
+  event: (f) => {
+    f.run.event = 'pull_request';
+  },
+  conclusion: (f) => {
+    f.run.conclusion = 'success';
+  },
+  extraJob: (f) => {
+    f.jobs.push(f.jobs[1]!);
+  },
+  jobName: (f) => {
+    f.jobs[1]!.name = hostile;
+  },
+  receipts: (f) => {
+    f.comments.push(f.comment);
+  },
+};
+test.each(Object.entries(invalidCapture))(
+  'rejects invalid capture %s before writing',
+  (_key, change) => {
+    const f = fixture();
+    change(f);
+    expect(() => f.go()).toThrow(
+      /Unexpected capture|Conclusion mismatch|Ambiguous jobs|Invalid comparison|Ambiguous comment/,
+    );
+    expect(f.writes).toEqual([]);
+  },
+);
+
+test('closed, superseded or rebased comparisons leave the latest comment alone', () => {
+  const closed = fixture();
+  closed.pull.state = 'closed';
+  const older = fixture();
+  older.run.run_number = 2;
+  const rebased = fixture();
+  rebased.pull.base.sha = 'e'.repeat(40);
+  rebased.comment.body = head + '\nInbox receipt 50. Capture 3.';
+  for (const f of [closed, older, rebased]) {
+    expect(f.go()).toBeUndefined();
     expect(f.writes).toEqual([]);
   }
-  const f = fixture();
-  expect(() => f.go('GitHub-Actions[bot]')).toThrow();
 });
+
+test('the writer rejects a target change after validating the prior receipt', () => {
+  const f = fixture();
+  Object.defineProperty(f.responses, 'actions/runs/11/artifacts', {
+    get() {
+      f.comment.id = 93;
+      return { total_count: 2, artifacts: f.artifacts };
+    },
+  });
+  expect(() => f.go()).toThrow(/comment|write/i);
+  expect(f.writes).toEqual([]);
+});
+
 test('refuses both links on missing, forged, duplicate, expired or foreign artifacts', () => {
   for (const change of [
     (a: ReturnType<typeof fixture>['artifacts']) => {

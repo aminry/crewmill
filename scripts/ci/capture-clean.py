@@ -40,7 +40,7 @@ def clean(source, output):
             ["tesseract", str(target), "stdout"], timeout=30, stderr=subprocess.DEVNULL
         ).decode()
         if re.search(
-            r"(?i)@|://|password|bearer|private.key|api.key|token|gh[pousr]_|[a-z0-9_-]{32,}",
+            r"(?i)[\w.+%-]+@[\w.-]+|://|password|bearer|private.key|api.key|token|gh[pousr]_|[a-z0-9_-]{32,}",
             text,
         ):
             target.unlink()

@@ -334,6 +334,8 @@ The largest process during high swap is a starting point for investigation since
 
 Dispatch Dashboard capture from protected main with the number of an open pull request against that revision.
 The comparison runs the offline Tonight fixture against two UI trees under the same harness.
+Keep the Actions setting that allows GitHub Actions to create and approve pull requests disabled.
+The publisher token cannot read this administration setting.
 The protected Inbox downloads workflow checks the capture jobs, current pull request and artifact inventory before posting.
 Its comment links to a capture attempt and two seven-day Actions downloads.
 Each archive contains a fixed text result and, when available, a 1440 by 900 PNG.
@@ -345,8 +347,12 @@ Any signed-in user can read public repository artifacts.
 Private downloads require repository read access.
 
 Dispatch Inbox downloads on protected main with the capture run ID to reconcile deleted or expired artifacts.
-Run a new capture after a push or a base change.
+Dispatch a new Dashboard capture after a push, a base change or a failed capture.
+Re-running individual jobs can leave an incomplete pair and repeating the whole capture can mix attempts in the artifact list.
+Retrying Inbox downloads reads comment receipts from all publisher attempts.
 The bot checks the ID recorded in its earlier workflow jobs before editing a comment.
 A missing receipt, unavailable storage or a failed publisher can leave old evidence on the thread.
+All comparisons share one publication queue, so a third completion can displace another pull request's pending update.
+Dispatch Inbox downloads with the displaced capture run ID to restore that update.
 Check the printed revisions and run before using the comparison.
 Capture and publication are optional and have no queue gate.

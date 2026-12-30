@@ -147,10 +147,18 @@ export function publish(
     p.base.sha === base &&
     p.head.sha === head;
   const issue = 'issues/' + pr;
-  const comments = api(issue + '/comments?per_page=100') as Comment[];
-  if (comments.length >= 100) throw new Error('Incomplete comment inventory');
+  // Read the entire thread before deciding that a POST is safe.
+  function* thread() {
+    for (let page = 1; ; page++) {
+      const comments = api(
+        issue + '/comments?per_page=10&page=' + page,
+      ) as Comment[];
+      yield* comments;
+      if (comments.length < 10) return;
+    }
+  }
   const records = [];
-  for (const comment of comments) {
+  for (const comment of thread()) {
     if (
       comment.user.login !== bot ||
       comment.user.type !== 'Bot' ||
@@ -171,13 +179,19 @@ export function publish(
       !['workflow_run', 'workflow_dispatch'].includes(source.event)
     )
       continue;
-    const receipt = api('actions/runs/' + prior + '/jobs') as { jobs: Job[] };
-    if (
-      receipt.jobs.some(
-        (job) => job.name === 'Inbox record ' + pr + ' ' + id(comment.id),
-      )
-    )
-      records.push({ comment, number: id(footer[2]) });
+    // A retry of this very publisher has no record job yet. The receipt
+    // belongs to an earlier attempt and can be beyond the first page.
+    const expected = 'Inbox record ' + pr + ' ' + id(comment.id);
+    for (let page = 1; ; page++) {
+      const receipt = api(
+        'actions/runs/' + prior + '/jobs?filter=all&per_page=100&page=' + page,
+      ) as { jobs: Job[] };
+      if (receipt.jobs.some((job) => job.name === expected)) {
+        records.push({ comment, number: id(footer[2]) });
+        break;
+      }
+      if (receipt.jobs.length < 100) break;
+    }
   }
   if (records.length > 1) throw new Error('Ambiguous comment');
   const previous = records[0];
@@ -282,6 +296,7 @@ if (import.meta.main) {
       ],
       {
         input: body ? JSON.stringify({ body }) : undefined,
+        maxBuffer: 8 * 1024 * 1024,
         encoding: 'utf8',
         stdio: ['pipe', 'pipe', 'pipe'],
       },
