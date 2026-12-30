@@ -2408,3 +2408,26 @@ dialog::backdrop {
     margin-right: -400px;
   }
 }
+
+.draft-answer {
+  border-top: 1px solid currentColor;
+  padding-block: 1rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.draft-answer .actions {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.draft-project {
+  color: var(--ink);
+  font-weight: 600;
+}
+.draft-answer .ask-confirm-summary {
+  margin: 0.375rem 0;
+  white-space: pre-wrap;
+}
+.draft-source[hidden] {
+  display: none;
+}

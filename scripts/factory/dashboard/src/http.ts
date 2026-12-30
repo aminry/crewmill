@@ -1,3 +1,4 @@
+import { AnswerBatches } from './answer-batches.ts';
 import type { ReaderUpdate } from './reader.ts';
 import { Worker } from 'node:worker_threads';
 /**
@@ -79,6 +80,8 @@ export interface DashboardProject {
 }
 
 export interface DashboardOptions {
+  batchNow?: () => number;
+  batchRefusal?: AnswerRoutes['recordRefusal'];
   /** Keep the listening process free while each project builds its views. */
   background?: boolean;
   /** The one project of a single-project factory; with `projects` it is not given. */
@@ -202,6 +205,11 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   const ids = new Set(projects.map(({ id }) => id));
   if (ids.size !== projects.length)
     throw new Error('the dashboard’s project ids must differ');
+  const batches = new AnswerBatches(
+    projects,
+    options.batchNow,
+    options.batchRefusal,
+  );
   const hasAnswers = projects.some(({ answers }) => answers);
   const deviceRefusal = refusalLogger();
   const files = new Map<string, { body: Buffer; etag: string }>();
@@ -350,6 +358,17 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   /** The views' data as this listener's page gets it. */
   function viewsFor(listener: Listener, project: DashboardProject): ViewData {
     return {
+      ...(projects.length > 1 || project.id
+        ? {
+            inboxAsks: projects.flatMap((one) =>
+              (one.store.views?.asks ?? []).map((card) => ({
+                ...card,
+                project: one.id,
+                interactive: interactiveFor(listener, one),
+              })),
+            ),
+          }
+        : {}),
       ...project.store.views!,
       ...(loading.has(project) ? { message: 'Loading dashboard data…' } : {}),
       version: project.store.version,
@@ -504,6 +523,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     JSON.stringify(
       projects.map(({ store }) => [
         store.views?.needs,
+        store.views?.asks,
         store.views?.analytics,
         store.views?.tasks,
         store.views?.agents,
@@ -514,8 +534,8 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   let shared = switcherData();
   /**
    * Tells the streams what changed: those of the projects whose views changed,
-   * and every stream when a project's count or sessions change, since
-   * the switcher and Agents cover the installation.
+   * and every stream when a project's count, cards or sessions change, since
+   * the switcher, Inbox and Agents cover the installation.
    */
   function pushChanges(changed: readonly DashboardProject[]) {
     const next = switcherData();
@@ -681,7 +701,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         path,
         req,
         res,
-        askPost ? answerTarget(target.answers!) : deviceTarget(),
+        askPost ? answerTarget(target.answers!, pathname) : deviceTarget(),
       );
       return;
     }
@@ -1127,14 +1147,26 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     failure: string;
   }
 
-  const answerTarget = (answers: AnswerRoutes): PasskeyTarget => ({
+  const answerTarget = (
+    answers: AnswerRoutes,
+    pathname: string,
+  ): PasskeyTarget => ({
     origin: answers.origin,
-    refuse: answers.recordRefusal.bind(answers),
-    limit: BODY_LIMIT,
+    refuse: pathname.startsWith('/api/ask/batch/')
+      ? batches.log
+      : answers.recordRefusal.bind(answers),
+    limit: pathname.startsWith('/api/ask/batch/') ? 64 * 1024 : BODY_LIMIT,
     unavailable:
       'Owner passkey state could not be verified. Check the `crewmill doctor` report.',
     failure: 'owner passkey state could not be verified',
     answer: async (path, body) => {
+      if (path === '/api/ask/batch/challenge')
+        return batches.challenge(answers.origin, body);
+      if (path === '/api/ask/batch/answer') {
+        const response = await batches.answer(answers.origin, body);
+        if (response.status === 200) refresh();
+        return response;
+      }
       if (path === '/api/ask/challenge') return answers.issueChallenge(body);
       const result = await answers.submitAnswer(body);
       if (result.status === 200) refresh();
@@ -1423,7 +1455,12 @@ export function createDashboard(options: DashboardOptions): Dashboard {
 }
 
 const POST_ROUTES = new Set(['/api/push/subscribe', '/api/push/unsubscribe']);
-const ASK_POST_ROUTES = new Set(['/api/ask/challenge', '/api/ask/answer']);
+const ASK_POST_ROUTES = new Set([
+  '/api/ask/challenge',
+  '/api/ask/answer',
+  '/api/ask/batch/challenge',
+  '/api/ask/batch/answer',
+]);
 const APPLY_POST_ROUTES = new Set([
   '/api/setup/preview',
   '/api/setup/apply/challenge',

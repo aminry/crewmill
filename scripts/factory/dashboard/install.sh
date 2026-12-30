@@ -77,5 +77,15 @@ job() {
 
 job "$label" server.ts dashboard.log --keep-alive 10
 job "$truth_label" truth.ts truth.log --every 900
-echo "installed $label: http://127.0.0.1:${dashboard_port:-<port>}/ (port from $HOME/$project_config, default 8796)"
+dashboard_url=$(FACTORY_HOME="$home" FACTORY_DASHBOARD_CONFIG="$HOME/$project_config" FACTORY_PRODUCT_DIR="$product" "$node" --experimental-strip-types --input-type=module - "$factory_scripts" <<'NODE'
+import { pathToFileURL } from 'node:url';
+const {ownerDashboardUrl}=await import(pathToFileURL(process.argv[2]+'/dashboard/src/config.ts'));
+console.log(ownerDashboardUrl() ?? '');
+NODE
+) || dashboard_url=''
+if [[ -n $dashboard_url ]]; then
+  echo "installed $label: $dashboard_url"
+else
+  echo "installed $label: http://127.0.0.1:${dashboard_port:-<port>}/ (port from $HOME/$project_config, default 8796)"
+fi
 echo "installed $truth_label: at install and every 15 minutes, report in $home/truth-latest.json"

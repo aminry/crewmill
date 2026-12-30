@@ -10,7 +10,9 @@ import {
 
 const entry = fileURLToPath(new URL('../answer-process.ts', import.meta.url));
 
-export type AnswerRequest = ProjectRequest<'challenge' | 'answer'>;
+export type AnswerRequest = ProjectRequest<
+  'challenge' | 'answer' | 'prepare' | 'commit'
+>;
 export type AnswerReply = ProjectReply<ApiResult>;
 
 export class ProjectAnswers implements AnswerRoutes {
@@ -29,6 +31,13 @@ export class ProjectAnswers implements AnswerRoutes {
 
   submitAnswer(body: unknown) {
     return this.request('answer', body);
+  }
+
+  prepare(body: unknown) {
+    return this.request('prepare', body);
+  }
+  commit(body: unknown) {
+    return this.request('commit', body);
   }
 
   close() {
