@@ -8,7 +8,8 @@
 // counts two real `claude -p` turns reported (Claude Code 2.1.358, Claude
 // Haiku 5.5, a first turn and a `--resume`), and with the refusal a real
 // session got at its weekly limit.
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { writeInstallationSettings } from '../runtime/settings.ts';
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
@@ -186,6 +187,7 @@ function setup() {
     now,
     say: () => {},
   });
+  writeInstallationSettings(home, { runtime: 'standalone' }, env);
   const runtime = createStandaloneRuntime({
     home,
     run: realRunner,
@@ -640,6 +642,21 @@ describe('the standalone runtime records each turn for the cost report and routi
       }).route('backend-a')?.entry;
     const capacity = join(t.root, 'capacity');
     mkdirSync(capacity);
+    // During a runtime switch, the installation can still hold standalone
+    // history while Paseo is authoritative.
+    writeInstallationSettings(t.home, { runtime: 'paseo' }, t.env);
+    expect(() => readSessionTokens(t.dirs, [DAY], PROJECT.team)).toThrow(
+      /Paseo session store/,
+    );
+    expect(() => recordedLimits(t.env, NOW)).toThrow(/Paseo session store/);
+    writeInstallationSettings(t.home, { runtime: 'standalone' }, t.env);
+    // This is evidence of an installation that had Paseo history, even
+    // when standalone is now serving its own sessions.
+    mkdirSync(t.dirs.agentsDir + '.migrated');
+    expect(() => readSessionTokens(t.dirs, [DAY], PROJECT.team)).toThrow(
+      /Paseo session store/,
+    );
+    rmSync(t.dirs.agentsDir + '.migrated', { recursive: true });
     // Before the limit: Claude has room and comes first.
     expect(recordedLimits(t.env, NOW)).toEqual([]);
     expect(

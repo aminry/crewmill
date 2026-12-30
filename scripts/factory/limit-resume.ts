@@ -4,15 +4,14 @@ import { GEMINI_CLI } from './model-routes.ts';
 // 10:48Z until the lead woke 21 sessions by hand, well after the reset. The
 // watch job sends it, once per error.
 import { PROJECT } from './project.ts';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { homedir } from 'node:os';
+  agentRecord,
+  agentRecords,
+  hasPaseoStore,
+  paseoAgents,
+} from './paseo-records.ts';
+import { configuredRuntimeKind } from './runtime/settings.ts';
 import { join } from 'node:path';
 import { conversationErrors } from './antigravity.ts';
 import {
@@ -229,10 +228,6 @@ export function limitReset(
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** Paseo's folder of agent records. */
-const recordsOf = (env: NodeJS.ProcessEnv) =>
-  join(env.PASEO_HOME || join(homedir(), '.paseo'), 'agents');
-
 /** A recorded session error, cleared by Paseo when the session runs again. */
 function recordError(record: Record<string, unknown>) {
   const { lastError, attentionTimestamp, lastActivityAt } = record;
@@ -241,9 +236,6 @@ function recordError(record: Record<string, unknown>) {
     ? { message: lastError, at }
     : null;
 }
-
-const readRecord = (file: string): Record<string, unknown> =>
-  JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
 
 /** A provider limit with no readable reset is checked again after an hour. */
 function reportedReset(message: string, at: Date, zone?: string) {
@@ -307,6 +299,7 @@ export function limitOf(
   id: string,
   env: NodeJS.ProcessEnv,
   conversations: readonly string[] = defaultContextDirs().antigravityDirs ?? [],
+  zone = localZone(),
 ): Date | null {
   if (!UUID.test(id)) return null;
   const standalone = standaloneStore(env);
@@ -317,28 +310,24 @@ export function limitOf(
       return null;
     }
   }
-  const agents = recordsOf(env);
-  try {
-    for (const folder of readdirSync(agents)) {
-      const file = join(agents, folder, `${id}.json`);
-      if (!existsSync(file)) continue;
-      const record = readRecord(file);
-      const error = recordError(record);
-      if (error) return reportedReset(error.message, error.at);
-      if (record.provider !== 'antigravity') return null;
-      // A quota error from a previous turn still describes the account, but
-      // cannot identify the session as stuck if it has since taken a prompt.
-      const turn = Date.parse(String(record.lastUserMessageAt));
-      if (!Number.isFinite(turn)) return null;
-      const latest = conversationErrors(record, conversations)
-        .filter((one) => one.at.getTime() >= turn)
-        .sort((a, b) => b.at.getTime() - a.at.getTime())[0];
-      return latest ? reportedReset(latest.message, latest.at) : null;
-    }
-  } catch {
+  if (
+    configuredRuntimeKind({ env }) === 'standalone' &&
+    !hasPaseoStore(paseoAgents(env))
+  )
     return null;
-  }
-  return null;
+  const record = agentRecord(id, paseoAgents(env));
+  if (!record) return null;
+  const error = recordError(record);
+  if (error) return reportedReset(error.message, error.at, zone);
+  if (record.provider !== 'antigravity') return null;
+  // A quota error from a previous turn still describes the account, but
+  // cannot identify the session as stuck if it has since taken a prompt.
+  const turn = Date.parse(String(record.lastUserMessageAt));
+  if (!Number.isFinite(turn)) return null;
+  const latest = conversationErrors(record, conversations)
+    .filter((one) => one.at.getTime() >= turn)
+    .sort((a, b) => b.at.getTime() - a.at.getTime())[0];
+  return latest ? reportedReset(latest.message, latest.at, zone) : null;
 }
 
 /** The account name reaches the log and the capacity file. */
@@ -387,59 +376,42 @@ export function recordedLimits(
   zone?: string,
   conversations: readonly string[] = defaultContextDirs().antigravityDirs ?? [],
 ): SeenLimit[] {
-  const agents = recordsOf(env);
-  const found: SeenLimit[] = standaloneLimits(env, now, zone);
-  let folders: string[];
-  try {
-    folders = readdirSync(agents);
-  } catch {
+  const found = standaloneLimits(env, now, zone);
+  if (
+    !hasPaseoStore(paseoAgents(env)) &&
+    configuredRuntimeKind({ env }) === 'standalone'
+  )
     return found;
-  }
   const since = now.getTime() - RECORD_MAX_AGE_MIN * MINUTE;
-  for (const folder of folders) {
-    let files: string[];
-    try {
-      files = readdirSync(join(agents, folder));
-    } catch {
-      continue;
-    }
-    for (const name of files) {
-      const id = name.replace(/\.json$/, '');
-      if (!UUID.test(id) || name === id) continue;
-      const file = join(agents, folder, name);
-      try {
-        if (statSync(file).mtimeMs < since) continue;
-        const record = readRecord(file);
-        const provider = record.provider;
-        if (typeof provider !== 'string' || !ACCOUNT.test(provider)) continue;
-        const error = recordError(record);
-        const errors =
-          provider === 'antigravity'
-            ? conversationErrors(record, conversations)
-            : [];
-        if (error) errors.push(error);
-        const model = (record.config as { model?: unknown } | undefined)?.model;
-        for (const { message, at } of errors) {
-          const match = ANTIGRAVITY_LIMIT.exec(message);
-          if (provider === 'antigravity' && !match) continue;
-          if (provider !== 'antigravity' && match) continue;
-          const until = reportedReset(message, at, zone);
-          if (at > now || !until || until <= now) continue;
-          const pool = match?.[2]?.toLowerCase();
-          const account =
-            pool === 'third-party'
-              ? ANTIGRAVITY_CLAUDE
-              : pool === 'gemini'
-                ? ANTIGRAVITY_GEMINI
-                : accountOf(provider, typeof model === 'string' ? model : null);
-          // A model-less Antigravity record cannot identify a pool unless the
-          // error itself names one.
-          if (account === 'antigravity') continue;
-          found.push({ account, until, seen: at, session: id });
-        }
-      } catch {
-        // Being written, or not a record.
-      }
+  for (const record of agentRecords(paseoAgents(env), since)) {
+    const id = String(record.id);
+    if (!UUID.test(id)) continue;
+    const provider = record.provider;
+    if (typeof provider !== 'string' || !ACCOUNT.test(provider)) continue;
+    const error = recordError(record);
+    const errors =
+      provider === 'antigravity'
+        ? conversationErrors(record, conversations)
+        : [];
+    if (error) errors.push(error);
+    const model = (record.config as { model?: unknown } | undefined)?.model;
+    for (const { message, at } of errors) {
+      const match = ANTIGRAVITY_LIMIT.exec(message);
+      if (provider === 'antigravity' && !match) continue;
+      if (provider !== 'antigravity' && match) continue;
+      const until = reportedReset(message, at, zone);
+      if (at > now || !until || until <= now) continue;
+      const pool = match?.[2]?.toLowerCase();
+      const account =
+        pool === 'third-party'
+          ? ANTIGRAVITY_CLAUDE
+          : pool === 'gemini'
+            ? ANTIGRAVITY_GEMINI
+            : accountOf(provider, typeof model === 'string' ? model : null);
+      // A model-less Antigravity record cannot identify a pool unless the
+      // error itself names one.
+      if (account === 'antigravity') continue;
+      found.push({ account, until, seen: at, session: id });
     }
   }
   return found;
@@ -511,7 +483,13 @@ export function resumeLimited(deps: {
         Date.parse(other.createdAt) > Date.parse(one.createdAt),
     );
     if (replaced) continue;
-    const reset = limitOf(one.id, deps.env, deps.conversations);
+    let reset;
+    try {
+      reset = limitOf(one.id, deps.env, deps.conversations);
+    } catch {
+      deps.out('limit reset: cannot read Paseo session store');
+      continue;
+    }
     if (!reset || now < reset.getTime() + RESUME_AFTER_MIN * MINUTE) continue;
     const key = `${one.id} ${reset.toISOString()}`;
     if (sent[key]) continue;

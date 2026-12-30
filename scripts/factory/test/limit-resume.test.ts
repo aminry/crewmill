@@ -445,7 +445,51 @@ describe("the limits in Paseo's records, by provider account", () => {
     ]);
   });
 
+  test('a missing store is an error', () => {
+    expect(seen).toThrow(/Paseo session store/);
+    expect(() =>
+      limitOf('11111111-1111-4111-8111-111111111111', { PASEO_HOME: home }),
+    ).toThrow(/Paseo session store/);
+  });
+
+  test('a moved store is an error', () => {
+    mkdirSync(join(home, 'agents.migrated'));
+    expect(seen).toThrow(/Paseo session store/);
+    mkdirSync(join(home, 'agents'));
+    expect(seen).toThrow(/Paseo session store/);
+  });
+
+  test('an unreadable database takes precedence over a legacy folder', () => {
+    mkdirSync(join(home, 'agents'));
+    writeFileSync(join(home, 'paseo.db'), 'broken');
+    expect(seen).toThrow(/Paseo session store/);
+  });
+
+  test('a 0.23 reset is visible by ID and by account', () => {
+    const id = '8fd15195-9488-4d94-b796-e0ab1df207bb';
+    const db = new DatabaseSync(join(home, 'paseo.db'));
+    db.exec(
+      'CREATE TABLE agents(id TEXT PRIMARY KEY, updated_at TEXT, record_json TEXT)',
+    );
+    db.prepare('INSERT INTO agents VALUES(?,?,?)').run(
+      id,
+      NOW.toISOString(),
+      JSON.stringify({
+        id,
+        provider: 'codex',
+        lastError: CODEX,
+        lastActivityAt: '2026-12-09T23:45:14.235Z',
+      }),
+    );
+    db.close();
+    expect(seen()[0]?.account).toBe('codex');
+    expect(limitOf(id, { PASEO_HOME: home }, [], MAC)?.toISOString()).toBe(
+      '2026-12-10T07:27:00.000Z',
+    );
+  });
+
   test('none when Paseo has no records', () => {
+    mkdirSync(join(home, 'agents'));
     expect(recordedLimits({ PASEO_HOME: home }, NOW, MAC)).toEqual([]);
   });
 });
@@ -512,6 +556,13 @@ describe('the watch resumes a session that hit its usage limit', () => {
     said = [];
     sendCode = 0;
     record(ID.platform, REAL);
+  });
+
+  test('resume logs a failed store read and sends no prompt for that session', () => {
+    writeFileSync(join(home, 'paseo.db'), 'corrupt');
+    tick('2026-12-08T13:33:00Z');
+    expect(said).toEqual(['limit reset: cannot read Paseo session store']);
+    expect(sends).toEqual([]);
   });
 
   test('once, a few minutes after the reset, queued, and it is logged', () => {

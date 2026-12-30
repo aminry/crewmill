@@ -21,6 +21,7 @@ import { fleetSpendStatusLine } from './fleet-spend.ts';
 import { cpuPressureStatus } from './cpu-pressure.ts';
 import { ackLines } from './watch-acks.ts';
 import { mainHealthLine, quarantineLines } from './main-health.ts';
+import { PaseoStoreError } from './paseo-records.ts';
 import { recordedLimits } from './limit-resume.ts';
 import { capacityLines } from './router.ts';
 import { readProviders } from './runtime-providers.ts';
@@ -74,14 +75,12 @@ export function reportStatus(
           '; ',
         )}${installationCap ? ` (installation cap ${installationCap})` : ''}`
     : undefined;
-  const lines = statusLines({
-    state,
-    now,
-    sessionCaps: projectCapsOf(process.env),
-    projectId: process.env.FACTORY_PROJECT_ID,
-    collectSchedule: readCollectSchedule(paths.root),
-    watch: stateWatchLines(paths, state, now),
-    capacity: capacityLines(
+  // A failed limit read must not publish an optimistic route. Keep the
+  // remainder of the status report available to diagnose the outage.
+  let capacity: string[] = [];
+  let issue: string | undefined;
+  try {
+    capacity = capacityLines(
       ROUTES,
       mergeAccounts(
         readAccounts(sharedRoot(paths)),
@@ -95,7 +94,19 @@ export function reportStatus(
       readUsageHistory(sharedRoot(paths), now),
       state,
       readProviders(sharedRoot(paths), now),
-    ),
+    );
+  } catch (error) {
+    if (!(error instanceof PaseoStoreError)) throw error;
+    issue = 'Capacity unavailable: ' + error.message;
+  }
+  const lines = statusLines({
+    state,
+    now,
+    sessionCaps: projectCapsOf(process.env),
+    projectId: process.env.FACTORY_PROJECT_ID,
+    collectSchedule: readCollectSchedule(paths.root),
+    watch: stateWatchLines(paths, state, now),
+    capacity,
     cost: taken.length ? dayReport(snapshots, state, today) : null,
     costAt: taken.at(-1)?.ts ?? null,
     taskCosts: Object.values(readTaskCosts(paths.root).finished),
@@ -148,6 +159,7 @@ export function reportStatus(
       : undefined,
     roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
   });
+  if (issue) lines.push(issue);
   return lines.concat(
     waitingLines(paths.root, now),
     cloudStatus(sharedRoot(paths), now),

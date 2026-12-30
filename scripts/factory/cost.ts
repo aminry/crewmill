@@ -26,6 +26,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { hasPaseoStore, installationAgents } from './paseo-records.ts';
 import { agentRecords, type ContextDirs } from './context.ts';
 import type { FactoryState } from './fold.ts';
 import { sharedRoot, type Paths } from './log.ts';
@@ -68,6 +69,9 @@ export interface TokenReading {
 }
 
 export interface Snapshot extends TokenReading {
+  recovered?: { from: string; through: string };
+  recordTime?: string;
+  staleSince?: string;
   ts: string;
   agents: Record<
     string,
@@ -85,6 +89,7 @@ export interface Snapshot extends TokenReading {
 
 export interface Deps {
   paths: Paths;
+  incident?: (message: string) => boolean;
   run: Runner;
   runtime?: AgentRuntime;
   now: () => Date;
@@ -168,20 +173,130 @@ export function takeSnapshot(deps: Deps): Snapshot {
   const today = ts.slice(0, 10);
   // The day's first snapshot also reads yesterday: its last hour is in no
   // snapshot of yesterday's.
-  const tokenDays = earlier.some((one) => one.ts.slice(0, 10) === today)
+  const tokenDays = earlier.some(
+    (one) => !one.recovered && one.ts.slice(0, 10) === today,
+  )
     ? [today]
     : [dayBefore(today, 1), today];
+  const previous = [...earlier].reverse().find((one) => !one.recovered);
+  let records;
+  try {
+    records =
+      runtime.kind === 'standalone' && !hasPaseoStore(deps.dirs.agentsDir)
+        ? []
+        : agentRecords(deps.dirs.agentsDir);
+  } catch (error) {
+    if (runtime.kind !== 'standalone') reportMissing(deps, ts);
+    throw error;
+  }
+  const running = listed.filter(
+    (one) => one.status === 'running' && one.labels?.team === team,
+  );
+  const live = new Set(running.map((one) => one.id));
+  const matching = records.filter((record) => live.has(String(record.id)));
+  const recordTime = matching
+    .map((record) =>
+      String(
+        record.updatedAt ?? record.lastActivityAt ?? record.createdAt ?? '',
+      ),
+    )
+    .sort()
+    .at(-1);
+  // Idle alone cannot establish that a stalled store has recovered.
+  const stalled =
+    runtime.kind === 'paseo' &&
+    (running.length
+      ? new Set(matching.map((one) => one.id)).size < live.size ||
+        (!!previous?.recordTime && recordTime === previous.recordTime)
+      : !!previous?.staleSince);
   const snapshot: Snapshot = {
     ts,
     agents,
     tokenDays,
-    tokens: readSessionTokens(deps.dirs, tokenDays, team),
+    tokens: readSessionTokens(deps.dirs, tokenDays, team, records),
+    recordTime: recordTime || (stalled ? previous?.recordTime : undefined),
+    ...(stalled ? { staleSince: previous?.staleSince ?? ts } : {}),
   };
   mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
-  appendFileSync(snapshotsPath(deps.paths), `${JSON.stringify(snapshot)}\n`, {
-    mode: 0o600,
-  });
+  withLock(snapshotsPath(deps.paths) + '.lock', () =>
+    appendFileSync(snapshotsPath(deps.paths), `${JSON.stringify(snapshot)}\n`, {
+      mode: 0o600,
+    }),
+  );
+  if (snapshot.staleSince) reportMissing(deps, snapshot.staleSince);
+  else rmSync(join(deps.paths.root, 'cost-store.incident'), { force: true });
   return snapshot;
+}
+
+function reportMissing(deps: Deps, since: string) {
+  if (!deps.incident) return;
+  mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
+  const marker = join(deps.paths.root, 'cost-store.incident');
+  if (existsSync(marker)) return;
+  if (
+    deps.incident(
+      'INCIDENT: cost snapshot cannot see fresh Paseo records since ' +
+        since +
+        '; check the session store.',
+    )
+  )
+    writeFileSync(marker, since, { mode: 0o600 });
+}
+
+/** Append only missing session-days. Reports key transcript totals by session and UTC day. */
+export function recoverTokens(
+  deps: Deps,
+  from: string,
+  through: string,
+  write = false,
+) {
+  if (
+    !isCalendarDay(from) ||
+    !isCalendarDay(through) ||
+    through < from ||
+    Date.parse(through) - Date.parse(from) > 30 * 86400000
+  )
+    throw new Error('Choose 1 to 31 UTC days to recover');
+  const days: string[] = [];
+  for (let day = from; day <= through; day = dayBefore(day, -1)) days.push(day);
+  const tokens = readSessionTokens(
+    deps.dirs,
+    days,
+    (deps.project ?? PROJECT).team,
+  );
+  const path = snapshotsPath(deps.paths);
+  const reconcile = () => {
+    let count = 0;
+    const existing = readSnapshots(deps.paths);
+    for (const [id, session] of Object.entries(tokens)) {
+      const missing = Object.fromEntries(
+        Object.entries(session.days ?? {}).filter(
+          ([day]) =>
+            !existing.some(
+              (one) =>
+                one.tokenDays?.includes(day) && one.tokens?.[id]?.days?.[day],
+            ),
+        ),
+      );
+      count += Object.keys(missing).length;
+      if (!Object.keys(missing).length) delete tokens[id];
+      else session.days = missing;
+    }
+    if (write && count) {
+      const row: Snapshot = {
+        ts: deps.now().toISOString(),
+        agents: {},
+        tokenDays: days,
+        tokens,
+        recovered: { from, through },
+      };
+      appendFileSync(path, JSON.stringify(row) + '\n', { mode: 0o600 });
+    }
+    return { sessions: Object.keys(tokens).length, sessionDays: count };
+  };
+  if (!write) return reconcile();
+  mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
+  return withLock(path + '.lock', reconcile);
 }
 
 export function readSnapshots(paths: Paths): Snapshot[] {
@@ -489,7 +604,7 @@ export function dayReport(
   let count = 0;
   for (const snapshot of ordered) {
     const date = snapshot.ts.slice(0, 10);
-    if (date === day) count += 1;
+    if (!snapshot.recovered && date === day) count += 1;
     for (const [id, agent] of Object.entries(snapshot.agents)) {
       if (
         typeof agent.cost !== 'number' ||
@@ -1076,7 +1191,7 @@ export function tick(
             roles: sessionRoles(
               snapshots,
               [],
-              deps.dirs.agentsDir,
+              installationAgents(deps.dirs.agentsDir, deps.dirs.standaloneHome),
               deps.project,
             ),
             project: deps.project,
@@ -1111,7 +1226,12 @@ export function weekReport(
     tokenDays: days,
     tokens: readSessionTokens(dirs, days, project.team),
   };
-  const roles = sessionRoles(snapshots, [live], dirs.agentsDir, project);
+  const roles = sessionRoles(
+    snapshots,
+    [live],
+    installationAgents(dirs.agentsDir, dirs.standaloneHome),
+    project,
+  );
   const modelSummary = analyzeProjectModels({
     id: project.team,
     home: paths.root,
@@ -1160,7 +1280,12 @@ export function oneDayReport(
     tokens: readSessionTokens(dirs, [day], project.team),
   };
   const snapshots = costSnapshots(paths, day);
-  const roles = sessionRoles(snapshots, [live], dirs.agentsDir, project);
+  const roles = sessionRoles(
+    snapshots,
+    [live],
+    installationAgents(dirs.agentsDir, dirs.standaloneHome),
+    project,
+  );
   return render(
     [dayReport(snapshots, state, day, live, { roles, project })],
     `Cost, ${day} (UTC)`,
@@ -1197,7 +1322,12 @@ export function reviewCostReport(
     tokenDays: days,
     tokens: readSessionTokens(dirs, days, PROJECT.team),
   };
-  const roles = sessionRoles(snapshots, [live], dirs.agentsDir, PROJECT);
+  const roles = sessionRoles(
+    snapshots,
+    [live],
+    installationAgents(dirs.agentsDir, dirs.standaloneHome),
+    PROJECT,
+  );
   return reviewCostSummary(
     paths,
     days.map((day) => dayReport(snapshots, state, day, live, { roles })),

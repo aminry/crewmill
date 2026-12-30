@@ -13,15 +13,15 @@
 // guesses.
 import {
   closeSync,
-  existsSync,
   fstatSync,
   openSync,
   readdirSync,
-  readFileSync,
   readSync,
   realpathSync,
   statSync,
 } from 'node:fs';
+import { agentRecord, paseoAgents } from './paseo-records.ts';
+export { agentRecord, agentRecords } from './paseo-records.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -36,7 +36,7 @@ export const MAX_TAIL_BYTES = 16 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export interface ContextDirs {
-  /** ~/.paseo/agents: one folder per working directory, one <agent id>.json per agent. */
+  /** Legacy agents path. Paseo 0.23 keeps paseo.db beside it. */
   agentsDir: string;
   /** ~/.claude/projects: one folder per working directory, one <session id>.jsonl per session. */
   projectsDir: string;
@@ -53,7 +53,7 @@ export interface ContextDirs {
 export function defaultContextDirs(home = homedir()): ContextDirs {
   const codex = process.env.CODEX_HOME || join(home, '.codex');
   return {
-    agentsDir: join(home, '.paseo', 'agents'),
+    agentsDir: paseoAgents(process.env, home),
     projectsDir: join(home, '.claude', 'projects'),
     codexSessionsDir: join(codex, 'sessions'),
     codexArchivedDir: join(codex, 'archived_sessions'),
@@ -71,45 +71,6 @@ function names(dir: string): string[] {
   } catch {
     return [];
   }
-}
-
-/** The agent's stored record, by ID, from whichever folder holds it. */
-export function agentRecord(
-  agentId: string,
-  agentsDir: string,
-): Record<string, unknown> | null {
-  for (const folder of names(agentsDir)) {
-    const file = join(agentsDir, folder, `${agentId}.json`);
-    if (!existsSync(file)) continue;
-    try {
-      const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
-      return parsed && typeof parsed === 'object'
-        ? (parsed as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-/** Every stored agent record, from every folder: the records that parse. */
-export function agentRecords(agentsDir: string): Record<string, unknown>[] {
-  const records: Record<string, unknown>[] = [];
-  for (const folder of names(agentsDir))
-    for (const name of names(join(agentsDir, folder))) {
-      if (!name.endsWith('.json')) continue;
-      try {
-        const parsed = JSON.parse(
-          readFileSync(join(agentsDir, folder, name), 'utf8'),
-        ) as unknown;
-        if (parsed && typeof parsed === 'object')
-          records.push(parsed as Record<string, unknown>);
-      } catch {
-        // A record being rewritten, or not a record: not one.
-      }
-    }
-  return records;
 }
 
 /** The ID a harness keeps a Paseo session under. */
@@ -304,7 +265,12 @@ export function transcriptContext(
   dirs: ContextDirs = defaultContextDirs(),
 ): number | null {
   if (!UUID.test(agentId)) return null;
-  const record = agentRecord(agentId, dirs.agentsDir);
+  let record;
+  try {
+    record = agentRecord(agentId, dirs.agentsDir);
+  } catch {
+    return null;
+  }
   if (!record || (record.provider !== 'claude' && record.provider !== 'codex'))
     return null;
   const persistence = record.persistence as

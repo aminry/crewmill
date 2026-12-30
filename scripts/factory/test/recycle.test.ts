@@ -1,3 +1,4 @@
+import { defaultContextDirs } from '../context.ts';
 import {
   SEATS,
   FACTORY,
@@ -215,6 +216,11 @@ interface Options {
 
 function setup(options: Options = {}) {
   const home = testTempDir('shop-recycle-');
+  const taskUsageDirs = {
+    ...defaultContextDirs(home),
+    agentsDir: join(home, '.paseo', 'agents'),
+  };
+  mkdirSync(taskUsageDirs.agentsDir, { recursive: true });
   const paths = factoryPaths({ FACTORY_HOME: home });
   const program = testTempDir('shop-program-');
   mkdirSync(join(program, 'handover'));
@@ -501,6 +507,7 @@ function setup(options: Options = {}) {
   const out: string[] = [];
   const deps: Deps = {
     paths,
+    taskUsageDirs,
     run,
     now: () => new Date(NOW),
     mode: options.mode_ ?? 'on',
