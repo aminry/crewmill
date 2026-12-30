@@ -1895,7 +1895,9 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     for (const gate of others) {
       if (answered.has(gate) || carried.has(gate)) {
         deps.out(
-          `${gate.toUpperCase()} ${answered.has(gate) ? 'already has a verdict on' : 'approval is carried to'} ${head}; not asked`,
+          answered.has(gate)
+            ? `${gate.toUpperCase()} already has a verdict on ${head}; not asked`
+            : `${gate.toUpperCase()} approval is carried to ${head} from ${carried.get(gate)}; not asked`,
         );
         continue;
       }
