@@ -93,8 +93,11 @@ function fixture() {
     responses,
     source,
     writes,
-    go: (reviewer = 'fixture', history = [base]) =>
-      publish(api, repo, 2, '11', 51, reviewer, () => history),
+    go: (reviewer = 'fixture', history: string[] | (() => string[]) = [base]) =>
+      publish(api, repo, 2, '11', 51, reviewer, (_repo, depth) => {
+        expect(depth).toBe(513);
+        return typeof history === 'function' ? history() : history;
+      }),
   };
 }
 test('links the API pair on a failure and edits only the recorded bot ID', () => {
@@ -426,4 +429,92 @@ test('an incompatible older UI withholds both screenshots', () => {
   f.go('fixture', [dispatch, base]);
   expect(f.writes[0]?.body).toContain('Comparison not available');
   expect(f.writes[0]?.body).not.toContain('/artifacts/');
+});
+
+function revisions(count: number) {
+  return Array.from({ length: count }, (_, i) =>
+    i.toString(16).padStart(40, '0'),
+  );
+}
+test.each([1, 235, 462])(
+  'the full 50 steps remain available after %i landings',
+  (landings) => {
+    const { f, dispatch } = behind();
+    f.go('fixture', [
+      ...revisions(landings),
+      dispatch,
+      ...revisions(49).map((s) => 'd' + s.slice(1)),
+      base,
+    ]);
+    expect(f.writes[0]?.body).toContain('/artifacts/20');
+  },
+);
+
+test('an old dispatch still reconciles expiry and a moved head', () => {
+  const history = [...revisions(200), base];
+  const expired = fixture();
+  expired.artifacts[0]!.expired = true;
+  expired.go('fixture', history);
+  expect(expired.writes[0]?.body).toContain('expired');
+  expect(expired.writes[0]?.body).not.toContain('/artifacts/');
+  const moved = fixture();
+  moved.pull.head.sha = 'e'.repeat(40);
+  moved.go('fixture', history);
+  expect(moved.writes[0]?.body).toContain('stale');
+  expect(moved.writes[0]?.body).not.toContain('/artifacts/');
+});
+
+test('an exact dispatch at entry 513 still qualifies but a lost dispatch can only withdraw its own links', () => {
+  const f = fixture();
+  f.go('fixture', [...revisions(512), base]);
+  expect(f.writes[0]?.body).toContain('/artifacts/20');
+  const old = fixture();
+  old.comment.body = f.writes[0]!.body.replace('receipt 51', 'receipt 50');
+  old.go('fixture', revisions(513));
+  expect(old.writes).toHaveLength(1);
+  expect(old.writes[0]).toMatchObject({
+    method: 'PATCH',
+    path: 'issues/comments/92',
+  });
+  expect(old.writes[0]?.body).toContain('Comparison not available');
+  expect(old.writes[0]?.body).not.toContain('https:');
+});
+
+test('a failed fetch cannot create or repurpose a comment', () => {
+  const own = fixture();
+  own.go();
+  for (const kind of [
+    'own',
+    'different head',
+    'different base',
+    'different sequence',
+    'absent',
+  ]) {
+    const f = fixture();
+    f.comment.body = own.writes[0]!.body.replace('receipt 51', 'receipt 50');
+    if (kind === 'different head')
+      f.comment.body = f.comment.body.replace(head, base);
+    if (kind === 'different base')
+      f.comment.body = f.comment.body.replace(base, head);
+    if (kind === 'different sequence')
+      f.comment.body = f.comment.body.replace('Capture 4.', 'Capture 3.');
+    if (kind === 'absent') f.comments.length = 0;
+    const fail = () =>
+      f.go('fixture', () => {
+        throw new Error('fetch failed');
+      });
+    if (kind === 'own') {
+      expect(fail()).toBe('Inbox record 7 92');
+      expect(f.writes).toEqual([
+        expect.objectContaining({
+          method: 'PATCH',
+          path: 'issues/comments/92',
+        }),
+      ]);
+      expect(f.writes[0]?.body).not.toContain('https:');
+    } else {
+      expect(fail).toThrow('Comparison not available');
+      expect(f.writes).toEqual([]);
+    }
+  }
 });

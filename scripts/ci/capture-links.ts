@@ -57,7 +57,13 @@ function sha(value: string) {
 
 // Never run git in a checkout here. Only public main's commit graph is
 // needed, and neither the resolver token nor the writer token goes to git.
-export function mainHistory(repo: string) {
+// Count dispatch itself as entry zero and allow 50 earlier first parents.
+const resolveDepth = 51;
+// Main can advance during the seven-day lifetime of a download. Leave room
+// for reconciliation without extending the comparison window itself.
+const publishDepth = 513;
+
+export function mainHistory(repo: string, depth: number = resolveDepth) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('Invalid repository');
   const dir = mkdtempSync(
     join(process.env.RUNNER_TEMP ?? tmpdir(), 'main-history-'),
@@ -89,11 +95,16 @@ export function mainHistory(repo: string) {
       '--no-tags',
       '--no-recurse-submodules',
       '--filter=tree:0',
-      '--depth=51',
+      '--depth=' + depth,
       'https://github.com/' + repo + '.git',
       'refs/heads/main',
     );
-    return git('rev-list', '--first-parent', '--max-count=51', 'FETCH_HEAD')
+    return git(
+      'rev-list',
+      '--first-parent',
+      '--max-count=' + depth,
+      'FETCH_HEAD',
+    )
       .trim()
       .split('\n')
       .map(sha);
@@ -107,7 +118,7 @@ export function mainHistory(repo: string) {
 export function checkBase(history: string[], dispatch: string, base: string) {
   const start = history.indexOf(sha(dispatch));
   const end = history.indexOf(sha(base));
-  if (start < 0 || end < start || end - start > 50)
+  if (start < 0 || end < start || end - start >= resolveDepth)
     throw new Error(
       'Comparison not available: base outside main history limit',
     );
@@ -191,7 +202,6 @@ export function publish(
   const head = sha(match[2]!);
   // Pre-upgrade jobs always compared against the dispatch revision.
   const base = match[3] ? sha(match[3]) : dispatch;
-  checkBase(readHistory(repo), dispatch, base);
   const prefix = match[0].slice(0, -'base'.length);
   const results = ['base', 'head'].map((side) => {
     const job = pair.find((item) => item.name === prefix + side);
@@ -265,6 +275,30 @@ export function publish(
     commentPath(pr, recorded, path, method);
     return request(path, method, body) as Comment;
   }
+  const footer =
+    '\n\nInbox receipt ' + id(writer) + '. Capture ' + sequence + '.';
+  const identity = 'Base `' + base + '` · Head `' + head + '`';
+  try {
+    checkBase(readHistory(repo, publishDepth), dispatch, base);
+  } catch {
+    // History can disappear before evidence expires. Only revoke this
+    // comparison's own links, never publish an unverified pair.
+    if (
+      previous?.number === sequence &&
+      previous.comment.body.split('\n').includes(identity)
+    ) {
+      const p = pull();
+      if (p.number === pr && p.base.repo.id === repositoryId) {
+        write(
+          'issues/comments/' + id(previous.comment.id),
+          'PATCH',
+          'Comparison not available.' + footer,
+        );
+        return 'Inbox record ' + pr + ' ' + id(previous.comment.id);
+      }
+    }
+    throw new Error('Comparison not available: unverified main history');
+  }
   const inventory = api('actions/runs/' + runId + '/artifacts') as {
     total_count: number;
     artifacts: Artifact[];
@@ -301,14 +335,12 @@ export function publish(
     artifacts.length === 2 &&
     links.every(Boolean) &&
     artifacts[0].id !== artifacts[1].id;
-  const footer =
-    '\n\nInbox receipt ' + id(writer) + '. Capture ' + sequence + '.';
   const stale = 'Inbox comparison is stale. Capture again.' + footer;
   const unavailable = base !== dispatch && results[0] !== 'success';
   const summary =
     [
       '### Inbox comparison',
-      'Base `' + base + '` · Head `' + head + '`',
+      identity,
       ...(base !== dispatch
         ? ['Base is behind main. Harness main `' + dispatch + '`.']
         : []),

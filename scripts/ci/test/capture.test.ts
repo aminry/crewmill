@@ -434,6 +434,33 @@ esac
         '--filter=tree:0 --depth=51 https://github.com/example/fixture.git refs/heads/main',
       ),
     ]);
+    const pin = (revision: string) =>
+      spawnSync(
+        process.execPath,
+        [join(import.meta.dirname, '../capture-links.ts'), 'pin', revision],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GITHUB_REPOSITORY: 'example/fixture',
+            GITHUB_SHA: main,
+          },
+        },
+      );
+    expect(pin(boundary).status).toBe(0);
+    expect(pin(merged).status).toBe(1);
+    expect(pin(fork).status).toBe(1);
+    expect(pin(old).status).toBe(1);
+    expect(pin('main').status).toBe(1);
+    git('commit', '--allow-empty', '-qm', 'landing');
+    const recent = mainHistory('example/fixture', 513);
+    expect(() => checkBase(recent, main, boundary)).not.toThrow();
+    expect(() => checkBase(recent, merged, merged)).toThrow();
+    expect(() => checkBase(recent, main, old)).toThrow();
+    expect(
+      readFileSync(join(root, 'fetches'), 'utf8').trim().split('\n').at(-1),
+    ).toContain('--depth=513');
     standIn(join(root, 'git'), '#!/bin/sh\nexit 1\n');
     expect(() => mainHistory('example/fixture')).toThrow(/cannot read main/);
   } finally {
