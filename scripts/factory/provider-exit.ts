@@ -370,7 +370,9 @@ export function reportExits(
     out,
     provider: (notices) => {
       const lines: string[] = [];
-      for (const { agents, at } of notices) {
+      const dropped: typeof notices = [];
+      for (const notice of notices) {
+        const { agents, at } = notice;
         // Incidents describe history. Only actions depend on current work.
         if (agents.length > 1) {
           lines.push(
@@ -382,13 +384,13 @@ export function reportExits(
         const id = agents[0]!;
         const row = snapshot.sessions[id];
         if (!row || row.attempts < 3 || row.at !== at || !applies(id, row)) {
+          dropped.push(notice);
           out('Dropped provider action: assignment ended or recovered.');
           continue;
         }
         lines.push(actionLine(id, row));
       }
-      if (!lines.length) return true;
-      if (!available()) return false;
+      if (!lines.length || !available()) return dropped;
       if (
         !runtime.send(
           lead,
@@ -396,9 +398,9 @@ export function reportExits(
           sendBehavior(process.env),
         ).delivered
       )
-        return false;
+        return dropped;
       lines.forEach(out);
-      return true;
+      return notices;
     },
   });
 }

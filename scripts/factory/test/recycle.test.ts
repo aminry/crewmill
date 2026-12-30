@@ -1,4 +1,4 @@
-import { readBook } from '../lead-notes.ts';
+import { queueLeadNote, readBook } from '../lead-notes.ts';
 import {
   leadExitStatus,
   recoverExit,
@@ -6162,6 +6162,64 @@ describe('the capacity router (issue 3403)', () => {
           recycle(t.deps, t.state);
           expect(delivered).toEqual([!archived]);
           expect(sent).toEqual(archived ? [] : [LEAD]);
+        },
+      );
+      test.each(['unavailable', 'failed send'])(
+        'a stale provider action leaves the book while a due incident waits (%s)',
+        (failure) => {
+          const t = claimant();
+          const base = runtimeFor(t.deps.run, { root: t.paths.root });
+          const at = Date.parse(NOW) - 60000;
+          const incident = {
+            kind: 'provider-exit' as const,
+            at,
+            agents: [OLD, NEW],
+          };
+          const sent: string[] = [];
+          let ready = false;
+          const runtime = {
+            ...base,
+            logs: (id: string) => ({ sessionId: id, raw: '', messages: [] }),
+            resume: () => ({ delivered: true }),
+            send: (_: string, line: string) => {
+              if (ready) sent.push(line);
+              return { delivered: ready };
+            },
+          };
+          recoverExit(
+            t.paths,
+            runtime,
+            OLD,
+            'backend-a',
+            { code: 143, at },
+            'continue',
+            t.deps.out,
+            OLD,
+          );
+          queueLeadNote(t.paths, { kind: 'provider-exit', at, agents: [NEW] });
+          queueLeadNote(t.paths, incident);
+          const pass = () =>
+            reportExits(
+              t.paths,
+              runtime,
+              LEAD,
+              new Date(NOW),
+              t.deps.out,
+              () => ready || failure === 'failed send',
+              () => false,
+            );
+          pass();
+          expect(Object.values(readBook(t.paths).pending)).toEqual([incident]);
+          pass();
+          expect(
+            t.out.filter((line) => line.includes('Dropped provider action')),
+          ).toHaveLength(1);
+          ready = true;
+          pass();
+          pass();
+          expect(sent).toHaveLength(1);
+          expect(sent[0]).toContain('INCIDENT:');
+          expect(readBook(t.paths).pending).toEqual({});
         },
       );
       test('late review and builder receipts join the same closed minute across separate passes', () => {

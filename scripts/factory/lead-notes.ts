@@ -343,7 +343,8 @@ export function retryLeadNotes(
     | {
         paths: Paths;
         out?: NoteDeps['out'];
-        provider: (notices: ExitNotice[]) => boolean;
+        /** Return only notices delivered or retired in this pass. */
+        provider: (notices: ExitNotice[]) => ExitNotice[];
       },
 ) {
   const book = readBook(deps.paths, deps.out);
@@ -351,8 +352,10 @@ export function retryLeadNotes(
     const notices = Object.values(book.pending).filter(
       (context): context is ExitNotice => 'kind' in context,
     );
-    if (notices.length && deps.provider(notices)) {
-      for (const notice of notices) delete book.pending[noticeKey(notice)];
+    if (!notices.length) return;
+    const settled = deps.provider(notices);
+    if (settled.length) {
+      for (const notice of settled) delete book.pending[noticeKey(notice)];
       saveBook(deps.paths, book);
     }
     return;

@@ -226,7 +226,7 @@ type Sent = Record<string, string>;
  * What `paseo ls` lists (archived sessions are left out), or why it could not
  * be read. A message to a retired session revives it (G6): a
  * brief that lags a recycle must wake nobody. The identity check is send.ts's;
- * unlike `crewmill send`, this timed job never reloads an unloaded session.
+ * only the lead can be woken here, after the same reload check as a direct send.
  * An unreadable list is no answer about any session: a runtime's daemon that
  * is still starting after a host restart fails the listing (issue 274).
  */
