@@ -231,7 +231,7 @@ const GATE_RUN_FIELDS = 'databaseId externalId conclusion status summary';
 const CARRY_FIELDS = PRODUCT.reviewGates.carryName
   ? ` carryRuns: checkRuns(last: 5, filterBy: { checkName: ${JSON.stringify(PRODUCT.reviewGates.carryName)}, checkType: ALL }) { nodes { ${GATE_RUN_FIELDS} } }`
   : '';
-const gateIdentity = reviewGateFor(PRODUCT.repo)!;
+const gateIdentity = reviewGateFor(PRODUCT.repo, FACTORY, PRODUCT)!;
 const GATE_FIELDS = `checkSuites(last: 5, filterBy: { appId: ${gateIdentity.appId} }) { pageInfo { hasPreviousPage } nodes { checkRuns(last: 25, filterBy: { checkName: ${JSON.stringify(gateIdentity.name)}, checkType: ALL }) { pageInfo { hasPreviousPage } nodes { ${GATE_RUN_FIELDS} } }${CARRY_FIELDS} } }`;
 
 export const restPullState = (pull: {

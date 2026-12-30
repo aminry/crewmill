@@ -42,7 +42,7 @@ function latestCompletedGate(
   number: number,
   head: string,
 ) {
-  const gate = reviewGateFor(repo);
+  const gate = reviewGateFor(repo, FACTORY, PRODUCT);
   if (
     !gate ||
     !gate.name ||

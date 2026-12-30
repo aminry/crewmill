@@ -547,11 +547,12 @@ export const FACTORY: Project = {
 export function reviewGateFor(
   repo: string,
   factory: Pick<Project, 'repo' | 'gateCheck'> = FACTORY,
+  product: Pick<typeof PRODUCT, 'repo' | 'reviewGates'> = PRODUCT,
 ) {
   if (repo.toLowerCase() === factory.repo.toLowerCase() && factory.gateCheck)
     return { name: factory.gateCheck.name, appId: factory.gateCheck.app.id };
-  return repo.toLowerCase() === PRODUCT.repo.toLowerCase()
-    ? PRODUCT.reviewGates
+  return repo.toLowerCase() === product.repo.toLowerCase()
+    ? product.reviewGates
     : undefined;
 }
 

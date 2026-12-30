@@ -321,6 +321,13 @@ test('the factory check has its own publisher even when the product uses another
   ).toEqual({ name: 'Factory gates', appId: 456 });
   expect(reviewGateFor(PRODUCT.repo)).toEqual(PRODUCT.reviewGates);
   expect(reviewGateFor('unrelated/repo')).toBeUndefined();
+  const shared = { ...PRODUCT, repo: FACTORY.repo };
+  expect(reviewGateFor(shared.repo, { repo: shared.repo }, shared)).toEqual(
+    shared.reviewGates,
+  );
+  expect(
+    reviewGateFor(shared.repo, { repo: shared.repo, gateCheck }, shared),
+  ).toEqual({ name: gateCheck.name, appId: gateCheck.app.id });
 });
 
 test('only a complete latest check from this App on the same PR and head carries', () => {
