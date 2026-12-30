@@ -337,6 +337,21 @@ CI runs the comparison and the parsing on fixtures (`test/truth.test.ts`).
   node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/factory/dashboard/check-passkey.ts
   ```
 
+### Compare the Inbox at two revisions
+
+Run the Dashboard capture workflow on protected main with the number of an open pull request based on that tip.
+The workflow resolves both commits once and rejects a moved head during fetch.
+Each hosted job builds the same main harness and supplies only the selected revision's `scripts/factory/dashboard/ui` files.
+This measures the UI against main's dashboard server, dependencies, public assets and frozen tonight fixture.
+A change outside that directory needs its own check.
+The page controls what the screenshot shows.
+
+Each job prints a receipt and leaves `result.json` and, when captured, `inbox.png` under `$RUNNER_TEMP/capture` until the runner is discarded.
+Exit 0 means a visible Inbox ask, 1 a missing ask and 2 a capture error.
+Treat the image as untrusted even if the assertion passed.
+The receipt is the durable job log output.
+The raw images stay on their respective runners pending a separate sanitizer and publisher.
+
 ## Add or remove an owner passkey
 
 Open **Passkeys** on the owner’s tailnet dashboard.
