@@ -483,7 +483,7 @@ describe("the limits in Paseo's records, by provider account", () => {
     );
     db.close();
     expect(seen()[0]?.account).toBe('codex');
-    expect(limitOf(id, { PASEO_HOME: home })?.toISOString()).toBe(
+    expect(limitOf(id, { PASEO_HOME: home }, [], MAC)?.toISOString()).toBe(
       '2026-12-10T07:27:00.000Z',
     );
   });

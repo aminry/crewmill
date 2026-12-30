@@ -42,6 +42,8 @@ const LINE =
 function installation(answer: 'no-daemon' | 'other') {
   const home = testTempDir('shop-daemon-down-home-');
   const factory = join(home, 'factory');
+  const paseoHome = join(home, '.paseo');
+  mkdirSync(join(paseoHome, 'agents'), { recursive: true });
   const scratch = join(home, 'scratch');
   const bin = join(home, 'bin');
   for (const dir of [factory, scratch, bin, join(factory, 'handover')])
@@ -104,6 +106,7 @@ function installation(answer: 'no-daemon' | 'other') {
         env: {
           ...process.env,
           HOME: home,
+          PASEO_HOME: paseoHome,
           FACTORY_HOME: factory,
           FACTORY_SCRATCH: scratch,
           FACTORY_RECYCLE: 'on',

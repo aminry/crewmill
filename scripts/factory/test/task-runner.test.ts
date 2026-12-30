@@ -300,6 +300,11 @@ interface Options {
 
 function setup(options: Options = {}) {
   const home = testTempDir('shop-tasks-');
+  const taskUsageDirs = {
+    ...defaultContextDirs(home),
+    agentsDir: join(home, '.paseo', 'agents'),
+  };
+  mkdirSync(taskUsageDirs.agentsDir, { recursive: true });
   const paths = factoryPaths({ FACTORY_HOME: home });
   const program = testTempDir('shop-program-');
   mkdirSync(join(program, 'handover'));
@@ -749,7 +754,7 @@ function setup(options: Options = {}) {
   const deps: Deps = {
     paths,
     run,
-    taskUsageDirs: defaultContextDirs(home),
+    taskUsageDirs,
     now: () => new Date(NOW),
     mode: options.mode ?? 'on',
     program,
@@ -12029,7 +12034,10 @@ describe('the soft cost limit', () => {
     model = 'gpt-6.2-sol',
     approvalReview = false,
   ) {
-    const dirs = defaultContextDirs(home);
+    const dirs = {
+      ...defaultContextDirs(home),
+      agentsDir: join(home, '.paseo', 'agents'),
+    };
     // defaultContextDirs honours CODEX_HOME. Test rollouts belong only in the fixture.
     const sessions = join(home, 'codex-sessions');
     const thread = '11111111-2222-4333-8444-555555555555';

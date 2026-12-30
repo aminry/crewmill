@@ -299,6 +299,7 @@ export function limitOf(
   id: string,
   env: NodeJS.ProcessEnv,
   conversations: readonly string[] = defaultContextDirs().antigravityDirs ?? [],
+  zone = localZone(),
 ): Date | null {
   if (!UUID.test(id)) return null;
   const standalone = standaloneStore(env);
@@ -317,7 +318,7 @@ export function limitOf(
   const record = agentRecord(id, paseoAgents(env));
   if (!record) return null;
   const error = recordError(record);
-  if (error) return reportedReset(error.message, error.at);
+  if (error) return reportedReset(error.message, error.at, zone);
   if (record.provider !== 'antigravity') return null;
   // A quota error from a previous turn still describes the account, but
   // cannot identify the session as stuck if it has since taken a prompt.
@@ -326,7 +327,7 @@ export function limitOf(
   const latest = conversationErrors(record, conversations)
     .filter((one) => one.at.getTime() >= turn)
     .sort((a, b) => b.at.getTime() - a.at.getTime())[0];
-  return latest ? reportedReset(latest.message, latest.at) : null;
+  return latest ? reportedReset(latest.message, latest.at, zone) : null;
 }
 
 /** The account name reaches the log and the capacity file. */
