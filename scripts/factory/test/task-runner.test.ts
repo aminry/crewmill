@@ -1120,6 +1120,70 @@ describe('starts follow project account capacity', () => {
     });
   });
 
+  test('a closed lead missing on the fresh seat check blocks the start', () => {
+    const t = setup({ events: [ready(4100)] });
+    t.listed[0]!.status = 'closed';
+    appendLines(t.deps.paths, t.lines);
+    const run = t.deps.run;
+    let reads = 0;
+    t.deps.run = (cmd, args, opts) => {
+      if (
+        cmd === 'paseo' &&
+        args[0] === 'ls' &&
+        !args.includes('--global') &&
+        ++reads === 2
+      )
+        t.listed.length = 0;
+      return run(cmd, args, opts);
+    };
+    recycle(t.deps, t.state);
+    expect(text(t.out)).toContain('fresh session listing');
+    expect(runs(t.calls)).toEqual([]);
+    expect(archives(t.calls)).toEqual([]);
+  });
+
+  test('a closed lead allows a ready issue to start without archiving', () => {
+    const t = setup({
+      events: [ready(4100)],
+      sessions: [{ id: OLD, role: 'platform', status: 'closed' }],
+    });
+    t.listed[0]!.status = 'closed';
+    appendLines(t.deps.paths, t.lines);
+    recycle(t.deps, t.state);
+    expect(runs(t.calls), text(t.out)).toHaveLength(1);
+    expect(archives(t.calls)).toEqual([]);
+  });
+
+  test.each([
+    'empty',
+    'missing lead',
+    'missing lead with live builder',
+    'archived lead',
+    'failed',
+  ])('refuses a %s listing', (kind) => {
+    const t = setup({ events: [ready(4100)] });
+    if (kind === 'archived lead')
+      Object.assign(t.listed[0]!, { status: 'closed', archivedAt: NOW });
+    else t.listed.length = 0;
+    if (kind.startsWith('missing lead'))
+      t.listed.push({
+        id: OLD,
+        name: 'builder',
+        status: kind.endsWith('live builder') ? 'running' : 'closed',
+        labels: { team: PROJECT.team, role: 'backend-a' },
+      });
+    const run = t.deps.run;
+    if (kind === 'failed')
+      t.deps.run = (cmd, args, opts) =>
+        cmd === 'paseo' && args[0] === 'ls'
+          ? { code: 1, stdout: '', stderr: 'down' }
+          : run(cmd, args, opts);
+    expect(recycle(t.deps, t.state)).toBe('refused');
+    expect(text(t.out)).toContain('DOUBT:');
+    expect(runs(t.calls)).toEqual([]);
+    expect(archives(t.calls)).toEqual([]);
+  });
+
   test('active routing launches and charges the selected account, and can defer a start', () => {
     const restore = activeOutcomes({
       claude: { ceilingPct: 0 },
@@ -5383,6 +5447,25 @@ describe('the task runner starts nothing', () => {
       };
       return { t, runs, record, lateSession, next };
     };
+
+    test('a closed team keeps the workspace of a refused builder launch past grace', () => {
+      const { t, record, next, runs } = refusedOnce();
+      recycle(t.deps, t.state);
+      const pending = record();
+      expect(pending).toHaveLength(1);
+      t.listed[0]!.status = 'closed';
+      const before = t.calls.length;
+      next(11, []);
+      expect(
+        t.calls.slice(before).filter((call) => call.includes('archive')),
+      ).toEqual([]);
+      expect(runs).toHaveLength(0);
+      expect(record()).toEqual(pending);
+      t.listed[0]!.status = 'idle';
+      next(12, []);
+      expect(runs).toHaveLength(1);
+      expect(record()).toEqual([]);
+    });
 
     test('a late session that appears once the slot is routed, while the issue is handed off, is put off: logged, pending, and nothing launched or taken', () => {
       const { t, runs, record, lateSession, next } = refusedOnce();
