@@ -8,7 +8,7 @@ COPY .factory .factory
 RUN git init -b main && git add .factory && \
     git -c user.name=fixture -c user.email=fixture@example.org commit -m fixture && \
     git remote add origin . && git fetch origin main && git remote set-head origin main && \
-    chown node /app
+    chown node /app && chown -R node /app/.git
 ENV FACTORY_PRODUCT_DIR=/app
 ENV PLAYWRIGHT_BROWSERS_PATH=/browsers HOME=/tmp FACTORY_SCRATCH=/tmp FACTORY_HOME=/tmp/factory
 USER node
