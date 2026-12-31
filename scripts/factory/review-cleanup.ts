@@ -11,13 +11,14 @@ import { MISSING_INDEX } from './checkout-state.ts';
 import { inspectionError } from './scratch-tree.ts';
 import { finishedReview } from './sweep-reviews.ts';
 import {
+  hasReviewDownloads,
   inspectFolders,
   pruneReviewDownloads,
   type FolderReading,
 } from './runner-folders.ts';
 import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import { rootFault, type RootCheck } from './scratch-root.ts';
-import { CommitProof } from './sweep-checkout.ts';
+import { CHECKOUTS_PER_TICK, CommitProof } from './sweep-checkout.ts';
 import type { Runner } from './runner.ts';
 import type { ReviewRequest } from './review-request.ts';
 import type { AgentRuntime } from './runtime/runtime.ts';
@@ -167,6 +168,14 @@ function cleanLocalReviews(
         deps.out('recheck kept ' + basename(item.path) + ': ' + again.keep);
         throw Error('scratch changed');
       }
+      if ((again?.clones?.length ?? 0) > (item.clones?.length ?? 0)) {
+        deps.out(
+          'recheck kept ' +
+            basename(item.path) +
+            ': additional checkout found during full inspection',
+        );
+        throw Error('scratch changed');
+      }
       if (!again || JSON.stringify(again) !== JSON.stringify(item))
         throw Error('scratch changed');
       if (!safe() || dirname(realpathSync(item.path)) !== realpathSync(root))
@@ -177,6 +186,7 @@ function cleanLocalReviews(
     (path) => {
       // A partial listing cannot grant permission to prune downloads.
       if (hourly) {
+        if (!hasReviewDownloads(path)) return;
         const full = inspect([path])[0];
         if (!full || full.reserved || (full.keep && !full.disposableDownloads))
           return;
@@ -253,7 +263,7 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     deps.out(`review folders kept for ${MISSING_INDEX}: 0`);
     return;
   }
-  const perHour = 64;
+  const perHour = 4 * CHECKOUTS_PER_TICK;
   const file = join(deps.home, 'scratch-review-cursor');
   let cursor = '';
   try {
