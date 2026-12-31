@@ -5,7 +5,8 @@
  * items 6 and 7). Browsers receive the views' data (`views.ts`), never the
  * log itself.
  */
-import { readAnalytics } from './analytics.ts';
+import { readAnalyticsSummary, type AnalyticsSummary } from './analytics.ts';
+import { createHash } from 'node:crypto';
 import { reviewArchiveFiles } from '../../review-archive.ts';
 import { taskSnapshot } from './tasks.ts';
 import {
@@ -15,11 +16,11 @@ import {
 } from '../../task-cost-report.ts';
 import type { FactoryState as Fold } from '../../fold.ts';
 import { factoryPaths } from '../../log.ts';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readCollectSchedule } from '../../collect-schedule.ts';
 import { buildModel, showsInLog, type Model } from './model.ts';
-import { readLog, sameLog, tailLog } from './log.ts';
+import { logIdOf, readLog, sameLog, tailLog } from './log.ts';
 import { buildViews, type Snapshot, type TruthReport } from './views.ts';
 import type { ViewData } from '../ui/data.ts';
 
@@ -85,15 +86,60 @@ function stamp(path: string) {
   }
 }
 
+const digestOf = (value: unknown) =>
+  createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+/**
+ * Checks whether an append-only growth of `events.jsonl` contains no
+ * analytics-relevant keys (`"claimed_at"` or `"ciChecks"`), allowing the
+ * cached summary to stay valid without re-reading the entire event log.
+ */
+function logAppendSkipsAnalytics(
+  path: string,
+  prevId: string,
+  prevEnd: number,
+): { skip: boolean; end: number } {
+  try {
+    const stat = statSync(path);
+    if (logIdOf(stat.ino) !== prevId || stat.size < prevEnd)
+      return { skip: false, end: 0 };
+    if (stat.size === prevEnd) return { skip: true, end: prevEnd };
+    const start = Math.max(0, prevEnd - 32);
+    const length = stat.size - start;
+    const fd = openSync(path, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(length);
+      let offset = 0;
+      while (offset < length) {
+        const read = readSync(fd, buf, offset, length - offset, start + offset);
+        if (read <= 0) break;
+        offset += read;
+      }
+      const text = buf.subarray(0, offset).toString('utf8');
+      if (text.includes('"claimed_at"') || text.includes('"ciChecks"'))
+        return { skip: false, end: 0 };
+      return { skip: true, end: start + offset };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return { skip: false, end: 0 };
+  }
+}
+
 export class Store {
   readonly options: StoreOptions;
-  private analytics?: Views['analytics'];
+  private analytics?: AnalyticsSummary;
+  private analyticsLogId: string | null = null;
+  private analyticsLogEnd = 0;
   private costs?: TaskRow[];
   private costStamp = '';
   snapshot: Snapshot = { status: 'empty' };
   events: LoggedEvent[] = [];
   model: Model | null = null;
   views: Views | null = null;
+  /** Compact digest of `views.analytics` for cross-project diffing without re-stringifying. */
+  analyticsDigest = '';
   /** Bumped whenever the views' data changes. */
   version = 0;
   private scheduleStamp = '';
@@ -111,7 +157,11 @@ export class Store {
 
   /** A worker owns its render cache. Local errors must compare against
    * the newly published views, never an error from before recovery. */
-  accept(update: Pick<Store, 'snapshot' | 'model' | 'views'>) {
+  accept(
+    update: Pick<Store, 'snapshot' | 'model' | 'views'> & {
+      analyticsDigest?: string;
+    },
+  ) {
     this.snapshot = update.snapshot;
     this.model = update.model;
     const last = this.views?.tasks;
@@ -125,8 +175,18 @@ export class Store {
     ) {
       this.views = { ...this.views, tasks: { ...last, stale: true } };
     }
-    if (update.snapshot.status !== 'ok' && previous && this.views)
+    const keptPreviousAnalytics =
+      update.snapshot.status !== 'ok' &&
+      Boolean(previous) &&
+      Boolean(this.views);
+    if (keptPreviousAnalytics && previous && this.views)
       this.views = { ...this.views, analytics: { ...previous, stale: true } };
+    this.analyticsDigest =
+      !keptPreviousAnalytics && update.analyticsDigest !== undefined
+        ? update.analyticsDigest
+        : this.views?.analytics
+          ? digestOf(this.views.analytics)
+          : '';
     this.viewsJson = '';
     this.version += 1;
   }
@@ -252,7 +312,21 @@ export class Store {
     const logStamp = stamp(this.options.logPath);
     if (logStamp !== this.logStamp) {
       changed = true;
-      this.analytics = undefined;
+      if (
+        this.analytics &&
+        !this.analytics.unavailable.includes('events') &&
+        this.analyticsLogId !== null
+      ) {
+        const check = logAppendSkipsAnalytics(
+          this.options.logPath,
+          this.analyticsLogId,
+          this.analyticsLogEnd,
+        );
+        if (check.skip) this.analyticsLogEnd = check.end;
+        else this.analytics = undefined;
+      } else {
+        this.analytics = undefined;
+      }
       this.logStamp = logStamp;
       if (this.snapshot.status === 'ok') this.readOn();
     }
@@ -303,18 +377,33 @@ export class Store {
         }
       }
       try {
-        this.analytics ??= readAnalytics(
-          factoryPaths({ FACTORY_HOME: root }),
-          state as unknown as Fold,
-          this.options.project ?? '',
-          repository,
-          new Date(clock.now),
-        );
+        if (!this.analytics) {
+          let beforeId: string | null = null;
+          let beforeEnd = 0;
+          try {
+            const stat = statSync(this.options.logPath);
+            beforeId = logIdOf(stat.ino);
+            beforeEnd = stat.size;
+          } catch {
+            // Missing or unreadable log is handled inside readAnalyticsSummary.
+          }
+          this.analytics = readAnalyticsSummary(
+            factoryPaths({ FACTORY_HOME: root }),
+            state as unknown as Fold,
+            this.options.project ?? '',
+            repository,
+            new Date(clock.now),
+          );
+          this.analyticsLogId = beforeId;
+          this.analyticsLogEnd = beforeEnd;
+        }
         views.analytics = { ...this.analytics, stale: views.fresh.late };
       } catch {
         // A partial fold may support the other views but lack analytics inputs.
         // Leave this project out of the published samples until the next read.
         this.analytics = undefined;
+        this.analyticsLogId = null;
+        this.analyticsLogEnd = 0;
       }
       views.tasks = taskSnapshot(
         state,
@@ -334,6 +423,7 @@ export class Store {
     const json = JSON.stringify({ ...views, now: 0 });
     if (json === this.viewsJson) return false;
     this.viewsJson = json;
+    this.analyticsDigest = views.analytics ? digestOf(views.analytics) : '';
     this.views = views;
     this.version += 1;
     return true;

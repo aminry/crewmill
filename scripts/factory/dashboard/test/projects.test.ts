@@ -296,10 +296,14 @@ describe('the page of an installation with several projects', () => {
     const initial = JSON.parse(
       (await call(local, '/api/views?project=shop')).body,
     ) as ViewData;
+    expect(initial.analytics).toBeUndefined();
     expect(initial.analyticsProjects?.map((s) => s.project)).toEqual([
       'shop',
       'blog',
     ]);
+    expect(
+      initial.analyticsProjects?.every((s) => typeof s.version === 'number'),
+    ).toBe(true);
     const feed = stream(local, '/api/stream?project=shop');
     try {
       await feed.opened;

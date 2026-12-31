@@ -1,4 +1,5 @@
-import { readFileSync, existsSync } from 'node:fs';
+import { createReadStream, readFileSync, existsSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { productNames } from '../../repository-identity.ts';
 import { readArchiveSlice, reviewArchiveFiles } from '../../review-archive.ts';
@@ -48,15 +49,23 @@ export interface Landing extends Target {
   usd: number | null;
 }
 type Job = ReturnType<typeof completedChecks>['jobs'][number] & { url: string };
-interface Check extends Target {
+export interface Check extends Target {
   head: string;
   workflow: string;
   job: string;
   first: Job;
   retry: Job | null;
 }
+export interface CheckBucket {
+  /** UTC day (YYYY-MM-DD) of the check's first completion. */
+  day: string;
+  /** Landed pull request's builder model, or null if not landed. */
+  model: string | null;
+  total: number;
+  retries: number;
+}
 type Source = 'repository' | 'reviews' | 'costs' | 'events';
-export interface AnalyticsSnapshot {
+export interface AnalyticsSummary {
   unavailable: Source[];
   project: string;
   repo: string;
@@ -65,7 +74,18 @@ export interface AnalyticsSnapshot {
   costsFrom: string | null;
   checksFrom: string | null;
   landings: Landing[];
+  checkBuckets: CheckBucket[];
+}
+export interface AnalyticsSnapshot extends AnalyticsSummary {
   checks: Check[];
+}
+
+interface RawCheckEvent {
+  by?: string;
+  op?: string;
+  subject?: string;
+  ts?: string;
+  fields?: { ciChecks?: ReturnType<typeof completedChecks> };
 }
 
 interface Inputs {
@@ -77,119 +97,184 @@ interface Inputs {
   claims: readonly Claim[];
   reviews: readonly ReviewRequest[];
   events: readonly { text: string }[];
+  /** Pre-computed check history from a single-pass log read, when available. */
+  checkData?: { checks: Check[]; checksFrom: string | null };
   /** Earliest instant with complete review records, if history was truncated. */
   reviewsFrom?: string;
   unavailable?: Source[];
 }
 
+const FAILED_CHECK_RESULTS = new Set([
+  'FAILURE',
+  'TIMED_OUT',
+  'STARTUP_FAILURE',
+  'ERROR',
+]);
+
+function recordCheckEvent(
+  checks: Map<string, Check>,
+  event: RawCheckEvent,
+  repo: string,
+  project: string,
+  nowMs: number,
+): number | null {
+  const number = Number(/^pr:([1-9]\d*)$/.exec(event?.subject ?? '')?.[1]);
+  const data = event?.fields?.ciChecks;
+  const seen = Date.parse(event?.ts ?? '');
+  if (
+    event?.by !== 'collector:github' ||
+    event.op !== 'set' ||
+    !number ||
+    typeof event.ts !== 'string' ||
+    typeof data?.head !== 'string' ||
+    !data.head ||
+    !Array.isArray(data.jobs) ||
+    !(seen <= nowMs)
+  )
+    return null;
+  for (const item of data.jobs) {
+    if (
+      typeof item?.workflow !== 'string' ||
+      !item.workflow ||
+      typeof item.job !== 'string' ||
+      !item.job ||
+      typeof item.result !== 'string' ||
+      !item.result ||
+      !Number.isSafeInteger(item.run) ||
+      item.run < 1 ||
+      (item.id !== undefined &&
+        (!Number.isSafeInteger(item.id) || item.id < 1)) ||
+      typeof item.at !== 'string' ||
+      !(Date.parse(item.at) <= nowMs) ||
+      !validRepository(repo)
+    )
+      continue;
+    const url =
+      'https://github.com/' +
+      repo +
+      '/actions/runs/' +
+      item.run +
+      (Number.isSafeInteger(item.id) ? '/job/' + item.id : '');
+    const job: Job = {
+      at: item.at,
+      job: item.job,
+      workflow: item.workflow,
+      workflowId: item.workflowId,
+      run: item.run,
+      id: item.id,
+      result: item.result,
+      url,
+    };
+    const key = JSON.stringify([
+      number,
+      data.head,
+      job.workflowId ?? job.workflow,
+      job.job,
+    ]);
+    const check = checks.get(key);
+    if (!check) {
+      checks.set(key, {
+        project,
+        repo,
+        kind: 'pr',
+        number,
+        head: data.head,
+        workflow: job.workflow,
+        job: job.job,
+        first: job,
+        retry: null,
+      });
+      continue;
+    }
+    // A rerun can keep its workflow run ID. Job completion orders attempts.
+    if (Date.parse(job.at) < Date.parse(check.first.at)) {
+      if (check.first.result === 'SUCCESS') check.retry = check.first;
+      check.first = job;
+    } else if (
+      job.result === 'SUCCESS' &&
+      Date.parse(job.at) > Date.parse(check.first.at) &&
+      (!check.retry || Date.parse(job.at) < Date.parse(check.retry.at))
+    )
+      check.retry = job;
+  }
+  return seen;
+}
+
+function finalizeChecks(checks: Map<string, Check>) {
+  for (const check of checks.values())
+    if (!FAILED_CHECK_RESULTS.has(check.first.result)) check.retry = null;
+  return [...checks.values()];
+}
+
 function checkHistory({ events, repo, project, now }: Inputs) {
   const checks = new Map<string, Check>();
   let start = Infinity;
+  const nowMs = now.getTime();
   for (const { text } of events) {
     if (!text.includes('"ciChecks"')) continue;
-    let event: {
-      by?: string;
-      op?: string;
-      subject?: string;
-      ts?: string;
-      fields?: { ciChecks?: ReturnType<typeof completedChecks> };
-    };
+    let event: RawCheckEvent;
     try {
-      event = JSON.parse(text) as typeof event;
+      event = JSON.parse(text) as RawCheckEvent;
     } catch {
       continue;
     }
-    const number = Number(/^pr:([1-9]\d*)$/.exec(event?.subject ?? '')?.[1]);
-    const data = event?.fields?.ciChecks;
-    const seen = Date.parse(event?.ts ?? '');
-    if (
-      event?.by !== 'collector:github' ||
-      event.op !== 'set' ||
-      !number ||
-      typeof event.ts !== 'string' ||
-      typeof data?.head !== 'string' ||
-      !data.head ||
-      !Array.isArray(data.jobs) ||
-      !(seen <= now.getTime())
-    )
-      continue;
-    start = Math.min(start, seen);
-    for (const item of data.jobs) {
-      if (
-        typeof item?.workflow !== 'string' ||
-        !item.workflow ||
-        typeof item.job !== 'string' ||
-        !item.job ||
-        typeof item.result !== 'string' ||
-        !item.result ||
-        !Number.isSafeInteger(item.run) ||
-        item.run < 1 ||
-        (item.id !== undefined &&
-          (!Number.isSafeInteger(item.id) || item.id < 1)) ||
-        typeof item.at !== 'string' ||
-        !(Date.parse(item.at) <= now.getTime()) ||
-        !validRepository(repo)
-      )
-        continue;
-      const url =
-        'https://github.com/' +
-        repo +
-        '/actions/runs/' +
-        item.run +
-        (Number.isSafeInteger(item.id) ? '/job/' + item.id : '');
-      const job: Job = {
-        at: item.at,
-        job: item.job,
-        workflow: item.workflow,
-        workflowId: item.workflowId,
-        run: item.run,
-        id: item.id,
-        result: item.result,
-        url,
-      };
-      const key = JSON.stringify([
-        number,
-        data.head,
-        job.workflowId ?? job.workflow,
-        job.job,
-      ]);
-      const check = checks.get(key);
-      if (!check) {
-        checks.set(key, {
-          project,
-          repo,
-          kind: 'pr',
-          number,
-          head: data.head,
-          workflow: job.workflow,
-          job: job.job,
-          first: job,
-          retry: null,
-        });
-        continue;
-      }
-      // A rerun can keep its workflow run ID. Job completion orders attempts.
-      if (Date.parse(job.at) < Date.parse(check.first.at)) {
-        if (check.first.result === 'SUCCESS') check.retry = check.first;
-        check.first = job;
-      } else if (
-        job.result === 'SUCCESS' &&
-        Date.parse(job.at) > Date.parse(check.first.at) &&
-        (!check.retry || Date.parse(job.at) < Date.parse(check.retry.at))
-      )
-        check.retry = job;
-    }
+    const seen = recordCheckEvent(checks, event, repo, project, nowMs);
+    if (seen !== null) start = Math.min(start, seen);
   }
-  for (const check of checks.values())
-    if (
-      !['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ERROR'].includes(
-        check.first.result,
-      )
-    )
-      check.retry = null;
   return {
-    checks: [...checks.values()],
+    checks: finalizeChecks(checks),
     checksFrom: Number.isFinite(start) ? new Date(start).toISOString() : null,
+  };
+}
+
+export function summarizeChecks(
+  checks: readonly Check[],
+  landings: readonly Landing[],
+): CheckBucket[] {
+  const modelByPull = new Map<number, string>();
+  for (const landing of landings)
+    modelByPull.set(landing.number, landing.model);
+  const buckets = new Map<string, CheckBucket>();
+  for (const check of checks) {
+    const ms = Date.parse(check.first.at);
+    if (!Number.isFinite(ms)) continue;
+    const day = new Date(ms).toISOString().slice(0, 10);
+    const model = modelByPull.get(check.number) ?? null;
+    const key = day + (model === null ? '\x00' : '\x01' + model);
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { day, model, total: 0, retries: 0 };
+      buckets.set(key, bucket);
+    }
+    bucket.total += 1;
+    if (check.retry) bucket.retries += 1;
+  }
+  return [...buckets.values()].sort(
+    (a, b) =>
+      a.day.localeCompare(b.day) ||
+      (a.model === null
+        ? b.model === null
+          ? 0
+          : -1
+        : b.model === null
+          ? 1
+          : a.model.localeCompare(b.model)),
+  );
+}
+
+export function analyticsSummary(
+  snapshot: AnalyticsSnapshot,
+): AnalyticsSummary {
+  return {
+    unavailable: snapshot.unavailable,
+    project: snapshot.project,
+    repo: snapshot.repo,
+    asOf: snapshot.asOf,
+    reviewsFrom: snapshot.reviewsFrom,
+    costsFrom: snapshot.costsFrom,
+    checksFrom: snapshot.checksFrom,
+    landings: snapshot.landings,
+    checkBuckets: snapshot.checkBuckets,
   };
 }
 
@@ -393,6 +478,7 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
       };
     },
   );
+  const checkData = inputs.checkData ?? checkHistory(inputs);
   return {
     project,
     repo,
@@ -401,7 +487,8 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
     reviewsFrom: inputs.reviewsFrom ?? null,
     costsFrom,
     landings,
-    ...checkHistory(inputs),
+    checkBuckets: summarizeChecks(checkData.checks, landings),
+    ...checkData,
   };
 }
 
@@ -444,18 +531,11 @@ function projectReviews(
   );
 }
 
-export function readAnalytics(
-  paths: Paths,
-  state: FactoryState,
-  project: string,
-  repo: string,
-  now: Date,
-) {
+function repositoryValid(state: FactoryState, repo: string): boolean {
   const history =
     state.repositoryHistory ?? (state.boundary ? [state.boundary] : []);
-  const unavailable: Source[] = [];
   const active = history.at(-1)?.slug;
-  if (
+  return !(
     !validRepository(repo) ||
     (state.boundary?.cut !== undefined &&
       !Number.isFinite(Date.parse(state.boundary.cut))) ||
@@ -464,7 +544,20 @@ export function readAnalytics(
         name !== undefined &&
         (typeof name !== 'string' || name.toLowerCase() !== repo.toLowerCase()),
     )
-  ) {
+  );
+}
+
+export function readAnalytics(
+  paths: Paths,
+  state: FactoryState,
+  project: string,
+  repo: string,
+  now: Date,
+): AnalyticsSnapshot {
+  const history =
+    state.repositoryHistory ?? (state.boundary ? [state.boundary] : []);
+  const unavailable: Source[] = [];
+  if (!repositoryValid(state, repo)) {
     return analyticsSnapshot({
       project,
       repo,
@@ -486,19 +579,50 @@ export function readAnalytics(
       return empty;
     }
   }
-  const lines = source(
+  const { line, cut } = state.boundary ?? {};
+  const boundary = cut ? Date.parse(cut) : null;
+  const nowMs = now.getTime();
+  const logData = source(
     'events',
     () => {
       const log = readTail(paths, 0);
       if (!log.id) throw new Error('Missing project log');
-      for (const { text } of log.lines) {
-        if (!text.includes('"claimed_at"') && !text.includes('"ciChecks"'))
+      const claimLines: { text: string }[] = [];
+      const checks = new Map<string, Check>();
+      let start = Infinity;
+      for (let index = 0; index < log.lines.length; index++) {
+        const { text } = log.lines[index]!;
+        const hasClaim = text.includes('"claimed_at"');
+        const hasChecks = text.includes('"ciChecks"');
+        if (!hasClaim && !hasChecks) continue;
+        const parsed = JSON.parse(text) as RawCheckEvent | null;
+        if (!parsed) throw new Error('Invalid project history');
+        if (
+          boundary !== null &&
+          !(line && index + 1 >= line) &&
+          !(Date.parse(parsed.ts ?? '') > boundary)
+        )
           continue;
-        if (!JSON.parse(text)) throw new Error('Invalid project history');
+        if (hasClaim) claimLines.push({ text });
+        if (hasChecks) {
+          const seen = recordCheckEvent(checks, parsed, repo, project, nowMs);
+          if (seen !== null) start = Math.min(start, seen);
+        }
       }
-      return log.lines;
+      return {
+        claims: claimsFromLog(claimLines),
+        checkData: {
+          checks: finalizeChecks(checks),
+          checksFrom: Number.isFinite(start)
+            ? new Date(start).toISOString()
+            : null,
+        },
+      };
     },
-    [],
+    {
+      claims: [] as Claim[],
+      checkData: { checks: [] as Check[], checksFrom: null },
+    },
   );
   const book = source<Inputs['book']>(
     'costs',
@@ -516,20 +640,7 @@ export function readAnalytics(
     () => projectReviews(paths, productNames(repo, history), repo),
     [],
   );
-  const { line, cut } = state.boundary ?? {};
-  let events = lines;
-  if (cut) {
-    const boundary = Date.parse(cut);
-    events = lines.filter(({ text }, index) => {
-      if (line && index + 1 >= line) return true;
-      if (!text.includes('"claimed_at"') && !text.includes('"ciChecks"'))
-        return false;
-      try {
-        return Date.parse(JSON.parse(text)?.ts) > boundary;
-      } catch {
-        return false;
-      }
-    });
+  if (boundary !== null) {
     book.finished = Object.fromEntries(
       Object.entries(book.finished).filter(
         ([, cost]) => Date.parse(cost.at) > boundary,
@@ -541,10 +652,81 @@ export function readAnalytics(
     repo,
     now,
     state,
-    events,
+    events: [],
+    checkData: logData.checkData,
     book,
-    claims: claimsFromLog(events),
+    claims: logData.claims,
     reviews,
     unavailable,
+  });
+}
+
+export function readAnalyticsSummary(
+  paths: Paths,
+  state: FactoryState,
+  project: string,
+  repo: string,
+  now: Date,
+): AnalyticsSummary {
+  return analyticsSummary(readAnalytics(paths, state, project, repo, now));
+}
+
+/**
+ * Streams raw check-run evidence from `events.jsonl` on demand for the
+ * Evidence dialog instead of keeping tens of thousands of checks in memory.
+ */
+export async function readAnalyticsChecks(
+  logPath: string,
+  state: FactoryState,
+  project: string,
+  repo: string,
+  now: Date,
+  filter: {
+    from: number;
+    until: number;
+    pulls?: ReadonlySet<number>;
+  },
+): Promise<Check[]> {
+  if (!repositoryValid(state, repo)) return [];
+  if (filter.pulls && filter.pulls.size === 0) return [];
+  const { line, cut } = state.boundary ?? {};
+  const boundary = cut ? Date.parse(cut) : null;
+  const nowMs = now.getTime();
+  const checks = new Map<string, Check>();
+  const stream = createReadStream(logPath, { encoding: 'utf8' });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  let lineNumber = 0;
+  try {
+    for await (const text of lines) {
+      lineNumber += 1;
+      if (!text.includes('"ciChecks"')) continue;
+      let parsed: RawCheckEvent | null;
+      try {
+        parsed = JSON.parse(text) as RawCheckEvent | null;
+      } catch {
+        continue;
+      }
+      if (!parsed) continue;
+      if (
+        boundary !== null &&
+        !(line && lineNumber >= line) &&
+        !(Date.parse(parsed.ts ?? '') > boundary)
+      )
+        continue;
+      recordCheckEvent(checks, parsed, repo, project, nowMs);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  } finally {
+    lines.close();
+    stream.destroy();
+  }
+  return finalizeChecks(checks).filter((check) => {
+    const firstMs = Date.parse(check.first.at);
+    return (
+      firstMs >= filter.from &&
+      firstMs < filter.until &&
+      (!filter.pulls || filter.pulls.has(check.number))
+    );
   });
 }
