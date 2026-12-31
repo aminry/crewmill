@@ -3785,41 +3785,68 @@ test.each(['hourly', 'immediate'])(
   },
 );
 
-test('a second checkout found after confirmation prevents hourly removal with its own reason', () => {
-  const { t, rows, add } = reviewBacklog();
-  const folder = add();
-  const outer = join(folder, 'outer');
-  const nested = join(outer, 'nested');
-  mkdirSync(nested, { recursive: true });
-  for (const dir of [outer, nested]) {
-    const git = reviewGit(dir);
-    git('init', '-q', '-b', 'main');
-    git(
-      'remote',
-      'add',
-      'origin',
-      'https://github.com/' + PRODUCT_REPO + '.git',
+test.each(['nested checkout', 'new tip'])(
+  'a %s missing from the proposed proof prevents hourly removal',
+  (change) => {
+    const { t, rows, add } = reviewBacklog();
+    const folder = add();
+    const outer = join(folder, 'outer');
+    const nested = join(outer, 'nested');
+    mkdirSync(change === 'nested checkout' ? nested : outer, {
+      recursive: true,
+    });
+    for (const dir of change === 'nested checkout'
+      ? [outer, nested]
+      : [outer]) {
+      const git = reviewGit(dir);
+      git('init', '-q', '-b', 'main');
+      git(
+        'remote',
+        'add',
+        'origin',
+        'https://github.com/' + PRODUCT_REPO + '.git',
+      );
+      git('commit', '--allow-empty', '-qm', dir === outer ? 'outer' : 'nested');
+    }
+    const head = reviewGit(outer)('rev-parse', 'HEAD');
+    using reads = vi.spyOn(reviewInspection, 'inspectReview');
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      if (args[1] === 'graphql' && change === 'new tip') {
+        // Git has an additional commit after GitHub was asked about HEAD.
+        // Restore HEAD so only the reflog can reveal the unpublished tip.
+        const git = reviewGit(outer);
+        git('commit', '--allow-empty', '-qm', 'private');
+        git('reset', '-q', '--hard', head);
+        expect(git('rev-parse', 'HEAD')).toBe(head);
+      }
+      const meter = { remaining: 4500, limit: 5000 };
+      const reply =
+        args[1] === 'graphql'
+          ? { data: { r0: { object: { oid: head } } } }
+          : { resources: { core: meter, graphql: meter } };
+      return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+    };
+    t.world.now += HOUR;
+    afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+    expect(existsSync(outer)).toBe(true);
+    if (change === 'new tip') {
+      expect(reviewGit(outer)('rev-parse', 'HEAD@{1}')).not.toBe(head);
+      const tips = reads.mock.calls.map(([, , reading]) =>
+        typeof reading === 'string' ? [] : reading.clones[0]?.commits,
+      );
+      expect(tips[0]).toEqual([head]);
+      expect(tips[1]).toContain(reviewGit(outer)('rev-parse', 'HEAD@{1}'));
+      expect(t.out.join(' ')).toContain('changed or in use');
+      return;
+    }
+    expect(existsSync(nested)).toBe(true);
+    expect(t.out.join(' ')).toContain(
+      'additional checkout found during full inspection',
     );
-    git('commit', '--allow-empty', '-qm', dir === outer ? 'outer' : 'nested');
-  }
-  const head = reviewGit(outer)('rev-parse', 'HEAD');
-  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
-  const run: Runner = (cmd, args, opts) => {
-    if (cmd !== 'gh') return t.run(cmd, args, opts);
-    const meter = { remaining: 4500, limit: 5000 };
-    const reply =
-      args[1] === 'graphql'
-        ? { data: { r0: { object: { oid: head } } } }
-        : { resources: { core: meter, graphql: meter } };
-    return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
-  };
-  t.world.now += HOUR;
-  afterReviewSetup(t.world.now, () => t.pass('on', { run }));
-  expect(existsSync(nested)).toBe(true);
-  expect(t.out.join(' ')).toContain(
-    'additional checkout found during full inspection',
-  );
-});
+  },
+);
 
 test('a detached shortlist reproduces packed and reflog-only tips, then refuses a dirty index', () => {
   const t = setup();

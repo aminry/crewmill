@@ -2486,6 +2486,7 @@ test('archiving and the two retained sweep passes use the installation runner fo
 test.each([
   'eligible',
   'cost missing',
+  'cost and verdict missing',
   'other runner',
   'dry',
   'held',
@@ -2533,8 +2534,11 @@ test.each([
           ...(!active
             ? {
                 archivedAt: now,
-                verdict: { word: 'APPROVE', id: 42 },
-                ...(kind === 'cost missing'
+                verdict:
+                  kind === 'cost and verdict missing'
+                    ? undefined
+                    : { word: 'APPROVE', id: 42 },
+                ...(kind.startsWith('cost')
                   ? {}
                   : {
                       cost: {
@@ -2573,11 +2577,10 @@ test.each([
         record(true);
     },
   });
-  expect(attempted, f.logs.join(' ')).toBe(kind === 'eligible');
+  const eligible = kind === 'eligible' || kind === 'cost missing';
+  expect(attempted, f.logs.join(' ')).toBe(eligible);
   if (kind === 'changed') expect(f.logs.join(' ')).toContain('after recheck');
-  expect(existsSync(folder), result + ' ' + f.logs.join(' ')).toBe(
-    kind !== 'eligible',
-  );
+  expect(existsSync(folder), result + ' ' + f.logs.join(' ')).toBe(!eligible);
 });
 
 test('runner review clones require clean isolated reads, upstream proof and a matching final reading', () => {
@@ -2977,6 +2980,9 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
       JSON.stringify([
         {
           ...review,
+          // A legacy verdict predates host attribution. Without a host it
+          // cannot authorize the first armed pass on this runner.
+          host: paid ? review.host : undefined,
           verdict: verified ? review.verdict : undefined,
           ...(paid
             ? {

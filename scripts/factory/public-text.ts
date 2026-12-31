@@ -9,7 +9,7 @@
 // (runner.ts's `realRunner`), so no posting path can skip it. It refuses rather
 // than rewrites, since several callers compare what GitHub stored with what
 // they sent.
-import { parse } from 'graphql';
+import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { policyMatches, withoutMachineLines } from '../ci/project-names.ts';
@@ -207,6 +207,11 @@ function singleQuery({ positional, options }: GhApiArgs) {
   )
     return false;
   try {
+    // Most factory commands never send GraphQL. Load its parser only here.
+    // If unavailable, the request stays subject to the write guard.
+    const { parse } = createRequire(import.meta.url)(
+      'graphql/language/parser.js',
+    ) as typeof import('graphql/language/parser.js');
     const { definitions } = parse(field.value.slice(6), { maxTokens: 20000 });
     const operations = definitions.filter(
       (node) => node.kind === 'OperationDefinition',
