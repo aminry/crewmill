@@ -575,9 +575,21 @@ function checkWorktreesDir(
     ) {
       if (hasEmbeddedParent(pointer.target))
         return 'worktree registration unreadable';
-      const external = isAbsolute(pointer.target)
-        ? resolve(pointer.target)
-        : resolve(wtAdmin, pointer.target);
+      try {
+        lstat(join(wtAdmin, 'locked'));
+        return 'worktree registered outside folder';
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT')
+          return 'worktree registered outside folder';
+      }
+      let external: string;
+      try {
+        external = isAbsolute(pointer.target)
+          ? resolve(pointer.target)
+          : resolve(realpathSync(wtAdmin), pointer.target);
+      } catch {
+        return 'worktree registration unreadable';
+      }
       try {
         lstat(external);
         return 'worktree registered outside folder';

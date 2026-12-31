@@ -55,7 +55,7 @@ import {
 } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { basename, join } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
@@ -6138,6 +6138,28 @@ describe('finished review folder 7-day retention limit', () => {
       bareOutsideTarget,
     ]);
 
+    // A locked outside worktree whose directory is currently missing (e.g. detached volume).
+    const lockedMissingOutbound = makeDirty();
+    const lockedOutsideTarget = join(t.base, 'locked-missing-wt');
+    execFileSync('git', [
+      '-C',
+      join(lockedMissingOutbound.path, 'code'),
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'locked-out-wt',
+      lockedOutsideTarget,
+    ]);
+    execFileSync('git', [
+      '-C',
+      join(lockedMissingOutbound.path, 'code'),
+      'worktree',
+      'lock',
+      lockedOutsideTarget,
+    ]);
+    rmSync(lockedOutsideTarget, { recursive: true, force: true });
+
     // Folders without a valid finished verdict record stay untouched.
     const noRecordId = '93500000-1234-4234-8234-999999999901';
     const noRecordPath = t.folder('review-' + noRecordId, { 'notes.md': 'x' });
@@ -6237,6 +6259,7 @@ describe('finished review folder 7-day retention limit', () => {
       ['externalWorktree', externalWorktree.path],
       ['outboundWorktree', outboundWorktree.path],
       ['bareOutboundWorktree', bareOutboundWorktree.path],
+      ['lockedMissingOutbound', lockedMissingOutbound.path],
       ['noRecord', noRecordPath],
       ['noVerdict', noVerdict.path],
       ['notFinished', notFinished.path],
@@ -6254,6 +6277,94 @@ describe('finished review folder 7-day retention limit', () => {
     );
     expect(t.out).toContain(
       `kept review-${bareOutboundWorktree.id}: worktree registered outside folder`,
+    );
+    expect(t.out).toContain(
+      `kept review-${lockedMissingOutbound.id}: worktree registered outside folder`,
+    );
+  });
+
+  test('a relative outside worktree registration stays guarded when an ancestor above scratch root is a symlink', () => {
+    const t = setup();
+    const realParent = join(t.base, 'real', 'holder');
+    const realRoot = join(realParent, 'tmp');
+    mkdirSync(realRoot, { recursive: true, mode: 0o700 });
+    writeFileSync(join(realRoot, MARKER), MARKER_TEXT);
+    const parentLink = join(t.base, 'link-holder');
+    symlinkSync(realParent, parentLink);
+    const linkedRoot = join(parentLink, 'tmp');
+
+    expect(t.pass('on', { root: linkedRoot })).toBe('dry');
+    t.world.now += 24 * HOUR;
+    expect(t.pass('on', { root: linkedRoot })).toBe('swept');
+
+    const rows: unknown[] = [];
+    const createdAt = Date.now();
+    const id = '93500000-1234-4234-8234-000000000999';
+    rows.push({
+      id,
+      repo: PRODUCT_REPO,
+      number: 5,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: 'a'.repeat(40),
+      status: 'finished',
+      requestedAt: new Date(createdAt - HOUR).toISOString(),
+      attempts: 1,
+      cost: {
+        amount: 0.12,
+        model: 'test',
+        at: new Date(createdAt).toISOString(),
+        created: new Date(createdAt).toISOString(),
+      },
+      archivedAt: new Date(createdAt).toISOString(),
+      verdict: { word: 'APPROVE', id: 999 },
+    });
+    const folder = join(realRoot, 'review-' + id);
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'notes.md'), 'done');
+    const clone = join(folder, 'code');
+    makeLocalCommit(clone);
+
+    // Put the worktree beyond realParent so lexical resolution from linkedRoot
+    // escapes parentLink and misses the real target while realpathSync finds it.
+    const outsideTarget = join(t.base, 'real', 'relative-outside-wt');
+    execFileSync('git', [
+      '-C',
+      clone,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'rel-out-wt',
+      outsideTarget,
+    ]);
+    const wtAdmin = join(clone, '.git', 'worktrees', 'relative-outside-wt');
+    const relGitdir = relative(
+      realpathSync(wtAdmin),
+      join(outsideTarget, '.git'),
+    );
+    writeFileSync(join(wtAdmin, 'gitdir'), `${relGitdir}\n`);
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+
+    const linkedWtAdmin = join(
+      linkedRoot,
+      'review-' + id,
+      'code',
+      '.git',
+      'worktrees',
+      'relative-outside-wt',
+    );
+    expect(existsSync(resolve(realpathSync(linkedWtAdmin), relGitdir))).toBe(
+      true,
+    );
+    expect(existsSync(resolve(linkedWtAdmin, relGitdir))).toBe(false);
+
+    t.world.now = createdAt + 10 * DAY;
+    afterReviewSetup(t.world.now, () => t.pass('on', { root: linkedRoot }));
+
+    expect(existsSync(folder), t.out.join('\n')).toBe(true);
+    expect(t.out).toContain(
+      `kept review-${id}: worktree registered outside folder`,
     );
   });
 
