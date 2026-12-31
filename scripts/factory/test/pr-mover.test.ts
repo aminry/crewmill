@@ -37,6 +37,7 @@ import {
   type MoverPulls,
   type RouteDeps,
 } from '../pr-mover.ts';
+import { recordRateLimitRetry } from '../installation-rate-limit.ts';
 import type { RecoveryTarget } from '../pr-recovery.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
 import { startLimits } from '../start-room.ts';
@@ -118,6 +119,7 @@ function world() {
   const bodies = new Map<number, string>();
   const heads = new Map<number, string>();
   const bases = new Map<number, string>();
+  const labels = new Map<number, string[]>();
   const asks: string[] = [];
   const reads: string[] = [];
   const writes: string[] = [];
@@ -127,6 +129,7 @@ function world() {
     bodies,
     heads,
     bases,
+    labels,
     asks,
     reads,
     writes,
@@ -173,6 +176,9 @@ function world() {
             head: heads.get(number) ?? HEAD,
             branch: `platform/issue-${number}`,
             base: bases.get(number) ?? 'main',
+            ...(labels.has(number)
+              ? { labels: labels.get(number)!.map((name) => ({ name })) }
+              : {}),
           };
     },
     write: (number, body) => {
@@ -3721,13 +3727,15 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
     alsoRequired: ['Draft checks'],
     graceSeconds: 60,
   };
+  const oneFailedStep = [{ name: 'Run step', conclusion: 'failure' }];
 
-  test('retries requested checks after bounded backoff up to the cap on installation 403, and never retries ordinary check failures', () => {
+  test('retries requested checks after bounded backoff up to the cap on installation 403, caches non-403 runs, and never retries ordinary check failures', () => {
     const askedAt = new Date(clock).toISOString();
     let failedAt = new Date(clock + 60_000).toISOString();
     let runId = 500;
     let mode: 'rate-limit' | 'ordinary' | 'unreadable' = 'ordinary';
     const labelWrites: string[] = [];
+    let jobsReads = 0;
 
     const makeRun = (): Runner => (_command, args) => {
       const path = args.find((one) => one.startsWith('repos/')) ?? '';
@@ -3782,7 +3790,8 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
           stdout: JSON.stringify({ statuses: [] }),
           stderr: '',
         };
-      if (path.includes(`/actions/runs/${runId}/jobs?`))
+      if (path.includes(`/actions/runs/${runId}/jobs?`)) {
+        jobsReads += 1;
         return {
           code: 0,
           stdout: JSON.stringify({
@@ -3793,11 +3802,13 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
                 name: 'Heavy suite',
                 conclusion: 'failure',
                 completed_at: failedAt,
+                steps: oneFailedStep,
               },
             ],
           }),
           stderr: '',
         };
+      }
       if (path.includes('/check-runs/8010/annotations'))
         return {
           code: 0,
@@ -3856,16 +3867,25 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
         checkRequest: checkRequestSettings,
       });
 
-    // Ordinary check failure: never retried even well past backoff.
+    // Ordinary check failure: never retried, and cached so subsequent passes skip re-judging the same run.
     clock += 10 * MINUTE;
     runPass();
     expect(labelWrites).toEqual([]);
+    expect(jobsReads).toBe(1);
+    expect(record(5)?.rateLimitChecksRun).toEqual({
+      id: 500,
+      rateLimit: false,
+    });
+    clock += 10 * MINUTE;
+    runPass();
+    expect(jobsReads).toBe(1);
     expect(
       record(5)?.actions.filter((one) => one.kind === 'retry-checks'),
     ).toEqual([]);
 
-    // Unreadable log: fail-closed, never retried.
+    // Unreadable log on a new run: fail-closed, never retried.
     mode = 'unreadable';
+    runId += 1;
     clock += 10 * MINUTE;
     runPass();
     expect(labelWrites).toEqual([]);
@@ -3911,12 +3931,18 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
     ).toHaveLength(3);
   });
 
-  test('dispatches Review gates after backoff up to cap on installation 403, and never retries genuine review-gate failures', () => {
-    let failedAt = new Date(clock + 60_000).toISOString();
-    let gateRunId = 700;
-    let gateCheckOnHead: { conclusion: string } | null = null;
-    let workflowMode: 'rate-limit' | 'real' | 'unreadable' = 'rate-limit';
+  test('dispatches Review gates only for runs matched to this PR, handles stale failing checks on re-judge, and enforces backoff and cap', () => {
+    const startIso = new Date(clock).toISOString();
+    interface GateRunMock {
+      id: number;
+      at: string;
+      log: string | null;
+    }
+    let gateRuns: GateRunMock[] = [];
+    let gateCheckOnHead: { conclusion: string; completedAt: string } | null =
+      null;
     const dispatches: string[] = [];
+    const workflowQueries: string[] = [];
 
     const makeRun = (): Runner => (_command, args) => {
       const path = args.find((one) => one.startsWith('repos/')) ?? '';
@@ -3932,6 +3958,7 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
                     head_sha: HEAD,
                     status: 'completed',
                     conclusion: gateCheckOnHead.conclusion,
+                    completed_at: gateCheckOnHead.completedAt,
                     app: { id: PRODUCT.reviewGates.appId },
                   },
                 ]
@@ -3943,39 +3970,45 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
         path.includes(
           `/actions/workflows/${PRODUCT.workflows.reviewGates}/runs?`,
         )
-      )
+      ) {
+        workflowQueries.push(path);
         return {
           code: 0,
           stdout: JSON.stringify({
-            workflow_runs: [
-              {
-                id: gateRunId,
-                status: 'completed',
-                conclusion: 'failure',
-                created_at: failedAt,
-                updated_at: failedAt,
-              },
-            ],
+            workflow_runs: gateRuns.map((one) => ({
+              id: one.id,
+              status: 'completed',
+              conclusion: 'failure',
+              created_at: one.at,
+              updated_at: one.at,
+            })),
           }),
           stderr: '',
         };
-      if (path.includes(`/actions/runs/${gateRunId}/jobs?`))
+      }
+      const jobsMatch = /actions\/runs\/(\d+)\/jobs\?/.exec(path);
+      if (jobsMatch) {
+        const found = gateRuns.find((one) => one.id === Number(jobsMatch[1]));
+        if (!found) return { code: 1, stdout: '', stderr: 'not found' };
         return {
           code: 0,
           stdout: JSON.stringify({
             total_count: 1,
             jobs: [
               {
-                id: 7001,
+                id: found.id * 10 + 1,
                 name: 'Judge review gates',
                 conclusion: 'failure',
-                completed_at: failedAt,
+                completed_at: found.at,
+                steps: oneFailedStep,
               },
             ],
           }),
           stderr: '',
         };
-      if (path.includes('/check-runs/7001/annotations'))
+      }
+      const notesMatch = /check-runs\/(\d+)\/annotations/.exec(path);
+      if (notesMatch)
         return {
           code: 0,
           stdout: JSON.stringify([
@@ -3986,17 +4019,13 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
           ]),
           stderr: '',
         };
-      if (path.includes('/actions/jobs/7001/logs')) {
-        if (workflowMode === 'unreadable')
+      const logMatch = /actions\/jobs\/(\d+)\/logs$/.exec(path);
+      if (logMatch) {
+        const runId = Math.floor(Number(logMatch[1]) / 10);
+        const found = gateRuns.find((one) => one.id === runId);
+        if (!found || found.log === null)
           return { code: 1, stdout: '', stderr: 'HTTP 502' };
-        return {
-          code: 0,
-          stdout:
-            workflowMode === 'rate-limit'
-              ? '2026-12-24T10:01:00Z review-gates-check: pulls/5: gh: API rate limit exceeded for installation ID 998877. (HTTP 403)\n##[error]Process completed with exit code 1.\n'
-              : 'review-gates-publish: abc12345 judged, but main is at def67890: not published\n##[error]Process completed with exit code 1.\n',
-          stderr: '',
-        };
+        return { code: 0, stdout: found.log, stderr: '' };
       }
       if (args.includes('POST') && path.endsWith('/dispatches')) {
         dispatches.push(args.join(' '));
@@ -4012,14 +4041,14 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
       draft: false,
       state: 'review',
       fields: {
-        headAt: new Date(clock).toISOString(),
+        headAt: startIso,
         queueBlockers: ['gate'],
         headReviews: [
           {
             head: HEAD,
             reviewer: 'G5',
             word: 'APPROVE',
-            at: new Date(clock).toISOString(),
+            at: startIso,
             id: 1,
           },
         ],
@@ -4027,61 +4056,96 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
         g5Verdict: 'APPROVE',
       },
     });
-    const runPass = () =>
-      prMoverPass({
-        ...t.deps(),
-        run: makeRun(),
-      });
+    const runPass = () => prMoverPass({ ...t.deps(), run: makeRun() });
 
-    // Genuine review-gate failure check run on head -> never retried.
-    gateCheckOnHead = { conclusion: 'failure' };
-    clock = Date.parse(failedAt) + 10 * MINUTE;
+    const realLog = (prNum: number) =>
+      `  PR: ${prNum}\nreview-gates-publish: abc12345 judged, but main is at def67890: not published\n##[error]Process completed with exit code 1.\n`;
+    const rate403Log = (prNum: number) =>
+      `  PR: ${prNum}\nreview-gates-check: pulls/${prNum}: gh: API rate limit exceeded for installation ID 998877. (HTTP 403)\n##[error]Process completed with exit code 1.\n`;
+    const unmatched403Log =
+      'gh: API rate limit exceeded for installation ID 998877. (HTTP 403)\n##[error]Process completed with exit code 1.\n';
+
+    // 1. PR #5's own run failed for a real reason at 10:01 while PR #6 hit 403 at 10:05 -> NO dispatch for PR #5.
+    gateRuns = [
+      {
+        id: 702,
+        at: new Date(clock + 5 * MINUTE).toISOString(),
+        log: rate403Log(6),
+      },
+      {
+        id: 701,
+        at: new Date(clock + 1 * MINUTE).toISOString(),
+        log: realLog(5),
+      },
+    ];
+    clock += 12 * MINUTE;
     runPass();
     expect(dispatches).toEqual([]);
+    // Listing must filter status=failure with a larger page so skipped runs do not hide failures.
+    expect(workflowQueries.at(-1)).toContain('status=failure&per_page=50');
 
-    // Real workflow failure without a check run -> never retried.
-    gateCheckOnHead = null;
-    workflowMode = 'real';
+    // 2. Unmatched 403 run (no PR or head SHA in log) -> NO dispatch.
+    gateRuns = [
+      {
+        id: 703,
+        at: new Date(clock + 1 * MINUTE).toISOString(),
+        log: unmatched403Log,
+      },
+    ];
     clock += 10 * MINUTE;
     runPass();
     expect(dispatches).toEqual([]);
 
-    // Unreadable workflow log -> fail-closed, never retried.
-    workflowMode = 'unreadable';
-    gateRunId += 1;
+    // 3. Genuine review-gate check failure newer than PR #5's 403 run -> NO dispatch.
+    const older403At = new Date(clock + 1 * MINUTE).toISOString();
+    gateRuns = [{ id: 704, at: older403At, log: rate403Log(5) }];
+    gateCheckOnHead = {
+      conclusion: 'failure',
+      completedAt: new Date(clock + 2 * MINUTE).toISOString(),
+    };
     clock += 10 * MINUTE;
     runPass();
     expect(dispatches).toEqual([]);
 
-    // Strict installation HTTP 403 on a newer run -> respects 5m backoff before first dispatch.
-    workflowMode = 'rate-limit';
-    gateRunId += 1;
-    failedAt = new Date(clock + 6 * MINUTE).toISOString();
-    clock = Date.parse(failedAt) + 4 * MINUTE;
+    // 4. Stale failing Review gates check (e.g. "Waiting for G6") BEFORE a newer re-judge 403 for PR #5,
+    //    even while PR #6 has an even newer genuine failure -> DISPATCHES for PR #5 after 5m backoff!
+    const staleCheckAt = new Date(clock + 1 * MINUTE).toISOString();
+    const rejudge403At = new Date(clock + 3 * MINUTE).toISOString();
+    const otherPrRealAt = new Date(clock + 5 * MINUTE).toISOString();
+    gateCheckOnHead = { conclusion: 'failure', completedAt: staleCheckAt };
+    gateRuns = [
+      { id: 706, at: otherPrRealAt, log: realLog(6) },
+      { id: 705, at: rejudge403At, log: rate403Log(5) },
+    ];
+    // Before 5m backoff (4m after re-judge 403) -> waits.
+    clock = Date.parse(rejudge403At) + 4 * MINUTE;
     runPass();
     expect(dispatches).toEqual([]);
 
-    // Retry 1 after 5m backoff.
-    clock = Date.parse(failedAt) + 5 * MINUTE;
+    // Retry 1 at 5m backoff.
+    clock = Date.parse(rejudge403At) + 5 * MINUTE;
     runPass();
     expect(dispatches).toHaveLength(1);
     expect(dispatches[0]).toContain('inputs[pr]=5');
 
     // Retry 2 after 10m backoff, retry 3 after 20m backoff, retry 4 capped at 3.
-    gateRunId += 1;
+    const retry2FailAt = new Date(clock + 1 * MINUTE).toISOString();
+    gateRuns = [{ id: 707, at: retry2FailAt, log: rate403Log(5) }];
     clock += 9 * MINUTE;
     runPass();
     expect(dispatches).toHaveLength(1);
-    clock += MINUTE;
+    clock = Date.parse(retry2FailAt) + 10 * MINUTE;
     runPass();
     expect(dispatches).toHaveLength(2);
 
-    gateRunId += 1;
-    clock += 20 * MINUTE;
+    const retry3FailAt = new Date(clock + 1 * MINUTE).toISOString();
+    gateRuns = [{ id: 708, at: retry3FailAt, log: rate403Log(5) }];
+    clock = Date.parse(retry3FailAt) + 20 * MINUTE;
     runPass();
     expect(dispatches).toHaveLength(3);
 
-    gateRunId += 1;
+    const retry4FailAt = new Date(clock + 1 * MINUTE).toISOString();
+    gateRuns = [{ id: 709, at: retry4FailAt, log: rate403Log(5) }];
     clock += 120 * MINUTE;
     runPass();
     expect(dispatches).toHaveLength(3);
@@ -4089,4 +4153,241 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
       record(5)?.actions.filter((one) => one.kind === 'retry-gate'),
     ).toHaveLength(3);
   });
+
+  test.each([
+    'head-moved',
+    'live-hold-label',
+    'live-queued-label',
+    'held-by-decision',
+    'non-landing-base',
+    'damaged-retry-ledger',
+    'concurrent-retry-race',
+  ] as const)(
+    'pre-write guard (%s) prevents writes on both retry-checks and retry-gate',
+    (guard) => {
+      const askedAt = new Date(clock).toISOString();
+      const failedAt = new Date(clock + MINUTE).toISOString();
+      const writes: string[] = [];
+
+      const runner: Runner = (_command, args) => {
+        const path = args.find((one) => one.startsWith('repos/')) ?? '';
+        if (args.includes('graphql'))
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: {
+                repository: {
+                  object: {
+                    requestSuites: {
+                      pageInfo: { hasPreviousPage: false },
+                      nodes: [
+                        {
+                          databaseId: 20,
+                          status: 'COMPLETED',
+                          conclusion: 'FAILURE',
+                          workflowRun: {
+                            databaseId: 600,
+                            createdAt: failedAt,
+                            event: 'pull_request',
+                            file: {
+                              path: '.github/workflows/draft-checks.yml',
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            }),
+            stderr: '',
+          };
+        if (path.includes(`/commits/${HEAD}/check-runs?check_name=`))
+          return {
+            code: 0,
+            stdout: JSON.stringify({ check_runs: [] }),
+            stderr: '',
+          };
+        if (path.includes('/check-runs') && !path.includes('/annotations'))
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              check_runs: [
+                {
+                  id: 801,
+                  name: 'Heavy suite',
+                  status: 'completed',
+                  conclusion: 'failure',
+                  check_suite: { id: 20 },
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        if (path.includes('/status'))
+          return {
+            code: 0,
+            stdout: JSON.stringify({ statuses: [] }),
+            stderr: '',
+          };
+        if (
+          path.includes(
+            `/actions/workflows/${PRODUCT.workflows.reviewGates}/runs?`,
+          )
+        )
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              workflow_runs: [
+                {
+                  id: 700,
+                  status: 'completed',
+                  conclusion: 'failure',
+                  created_at: failedAt,
+                  updated_at: failedAt,
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        if (path.includes('/actions/runs/600/jobs?'))
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              total_count: 1,
+              jobs: [
+                {
+                  id: 6001,
+                  name: 'Heavy suite',
+                  conclusion: 'failure',
+                  completed_at: failedAt,
+                  steps: oneFailedStep,
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        if (path.includes('/actions/runs/700/jobs?'))
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              total_count: 1,
+              jobs: [
+                {
+                  id: 7001,
+                  name: 'Judge review gates',
+                  conclusion: 'failure',
+                  completed_at: failedAt,
+                  steps: oneFailedStep,
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        if (path.includes('/annotations'))
+          return {
+            code: 0,
+            stdout: JSON.stringify([
+              {
+                annotation_level: 'failure',
+                message: 'Process completed with exit code 1.',
+              },
+            ]),
+            stderr: '',
+          };
+        if (path.includes('/actions/jobs/6001/logs')) {
+          if (guard === 'concurrent-retry-race')
+            recordRateLimitRetry(paths, 'checks:5', {
+              head: HEAD,
+              at: failedAt,
+              expectedCount: 0,
+              runId: 600,
+            });
+          return {
+            code: 0,
+            stdout:
+              'gh: API rate limit exceeded for installation ID 111222. (HTTP 403)\n##[error]Process completed with exit code 1.\n',
+            stderr: '',
+          };
+        }
+        if (path.includes('/actions/jobs/7001/logs')) {
+          if (guard === 'concurrent-retry-race')
+            recordRateLimitRetry(paths, 'gate:5', {
+              head: HEAD,
+              at: failedAt,
+              expectedCount: 0,
+              runId: 700,
+            });
+          return {
+            code: 0,
+            stdout:
+              '  PR: 5\nreview-gates-check: pulls/5: gh: API rate limit exceeded for installation ID 111222. (HTTP 403)\n##[error]Process completed with exit code 1.\n',
+            stderr: '',
+          };
+        }
+        if (args.includes('DELETE') || args.includes('POST')) {
+          writes.push(args.join(' '));
+          return { code: 0, stdout: '{}', stderr: '' };
+        }
+        return { code: 1, stdout: '', stderr: 'unexpected' };
+      };
+
+      const t = world();
+      t.bodies.set(5, complete(['g5']));
+      if (guard === 'head-moved') t.heads.set(5, sha('b'));
+      if (guard === 'live-hold-label') t.labels.set(5, ['run-heavy', 'hold']);
+      if (guard === 'live-queued-label')
+        t.labels.set(5, ['run-heavy', 'queued']);
+      if (guard === 'non-landing-base') t.bases.set(5, 'feature/other');
+
+      seed({
+        number: 5,
+        labels: ['run-heavy'],
+        fields: {
+          headAt: askedAt,
+          queueBlockers: ['gate'],
+          checksReadAt: clock + 2 * MINUTE,
+          requestedChecks: 'failure',
+          ...(guard === 'held-by-decision' ? { closes: [4] } : {}),
+        },
+      });
+      expect(
+        recordEvent(paths, () => ({
+          by: 'lead:00000000',
+          op: 'set',
+          subject: 'pr:5',
+          fields: {
+            checks_requested_head: HEAD,
+            checks_requested_at: askedAt,
+          },
+        })).written,
+      ).toBe(true);
+      if (guard === 'held-by-decision') {
+        expect(
+          recordEvent(paths, () => ({
+            by: 'collector:desk-issues',
+            op: 'set',
+            subject: 'issue:4',
+            fields: { desk_handoff: 'needs the lead to land it' },
+          })).written,
+        ).toBe(true);
+      }
+      if (guard === 'damaged-retry-ledger') {
+        writeFileSync(join(paths.root, 'rate-limit-retries.json'), '{damaged');
+      }
+
+      clock = Date.parse(failedAt) + 10 * MINUTE;
+      prMoverPass({
+        ...t.deps(),
+        run: runner,
+        checkRequest: checkRequestSettings,
+      });
+      expect(writes).toEqual([]);
+      expect(
+        record(5)?.actions.filter(
+          (one) => one.kind === 'retry-checks' || one.kind === 'retry-gate',
+        ),
+      ).toEqual([]);
+    },
+  );
 });

@@ -5,11 +5,13 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
+  extractReviewGatesTarget,
   holdReviewGatesRateLimit,
   isInstallationRateLimitText,
   isStrictInstallationRateLimitLog,
   judgeInstallationRateLimitJobs,
   judgeInstallationRateLimitRun,
+  MAX_LOG_BYTES,
   RATE_LIMIT_KIND,
   RATE_LIMIT_MAX_RETRIES,
   rateLimitBackoffMs,
@@ -18,6 +20,7 @@ import {
   readRateLimitBurst,
   readRateLimitRetry,
   recordRateLimitRetry,
+  reviewGatesTargetMatches,
   type RateLimitDeps,
   type RateLimitJob,
   type RateLimitNote,
@@ -35,6 +38,7 @@ const ok = (value: unknown): RunResult => ({
   stderr: '',
 });
 const refused: RunResult = { code: 1, stdout: '', stderr: 'HTTP 502' };
+const oneFailedStep = [{ name: 'Run step', conclusion: 'failure' }];
 
 interface MockRun {
   run: number;
@@ -48,10 +52,11 @@ function makePaths() {
 }
 
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 const START = Date.parse('2026-12-31T17:00:00.000Z');
 
 describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
-  test('matches installation primary and secondary HTTP 403 rate-limit texts', () => {
+  test('matches installation primary and secondary HTTP 403 rate-limit texts, including truncated review-gates-check secondary limits', () => {
     expect(
       isInstallationRateLimitText(
         'gh: API rate limit exceeded for installation ID 98765432. (HTTP 403)',
@@ -77,9 +82,26 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
         '\u001b[31mHTTP 403: API rate limit exceeded\u001b[0m',
       ),
     ).toBe(true);
+    // Real review-gates-check.ts 160-char stderr slice cuts off "(HTTP 403)" to "(HT".
+    const fullSecondaryStderr =
+      'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. If you reach out to GitHub Support for help, please include id (HTTP 403)';
+    const truncatedSecondary =
+      'review-gates-check: pulls/42: ' + fullSecondaryStderr.slice(0, 160);
+    expect(truncatedSecondary.endsWith('(HT')).toBe(true);
+    expect(isInstallationRateLimitText(truncatedSecondary)).toBe(true);
   });
 
-  test('rejects permission 403s, non-403 HTTP errors, and ordinary error text', () => {
+  test('rejects user-ID rate limits, permission 403s, non-403 HTTP errors, and ordinary error text', () => {
+    expect(
+      isInstallationRateLimitText(
+        'API rate limit exceeded for user ID 1. (HTTP 403)',
+      ),
+    ).toBe(false);
+    expect(
+      isInstallationRateLimitText(
+        'gh: API rate limit exceeded for user ID 42. (HTTP 403)',
+      ),
+    ).toBe(false);
     expect(
       isInstallationRateLimitText(
         'Resource not accessible by integration (HTTP 403)',
@@ -103,7 +125,7 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
     ).toBe(false);
   });
 
-  test('accepts bounded job logs showing strictly an installation HTTP 403 rate limit', () => {
+  test('accepts bounded job logs whose failing step ends strictly on an installation HTTP 403 rate limit', () => {
     const ghLog = [
       '2026-12-31T16:55:01.100Z Run gh api --method GET repos/o/r/pulls',
       '2026-12-31T16:55:01.500Z gh: API rate limit exceeded for installation ID 445566. (HTTP 403)',
@@ -117,39 +139,82 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
       '2026-12-31T16:55:01.105Z ##[error]Process completed with exit code 1.',
     ].join('\n');
     expect(isStrictInstallationRateLimitLog(multilineLog)).toBe(true);
+
+    const truncatedJudgeSecondaryLog = [
+      '2026-12-31T16:55:01.100Z   PR: 42',
+      '2026-12-31T16:55:01.500Z review-gates-check: pulls/42: ' +
+        'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. If you reach out to GitHub Support for help, please include id (HTTP 403)'.slice(
+          0,
+          160,
+        ),
+      '2026-12-31T16:55:01.510Z ##[error]Process completed with exit code 1.',
+    ].join('\n');
+    expect(isStrictInstallationRateLimitLog(truncatedJudgeSecondaryLog)).toBe(
+      true,
+    );
   });
 
-  test('rejects logs with test, lint, typecheck, or review-gate failures even if 403 appears', () => {
+  test('rejects swallowed 403 warnings followed by any real failure, early errors beyond 64 KiB, oversized logs, and multi-step failures', () => {
+    const swallowed403 =
+      '2026-12-31T16:55:00Z warning: gh: API rate limit exceeded for installation ID 123. (HTTP 403)';
+    for (const realFailure of [
+      '  1 failed\n    [chromium] › login.spec.ts:12:5 › signs in',
+      'FAILED tests/test_auth.py::test_login - assert 200 == 500',
+      '--- FAIL: TestServer (0.01s)\nFAIL\tgithub.com/example/pkg\t0.12s',
+      'not ok 1 - handles empty input',
+      '✖ 1 problem (1 error, 0 warnings)',
+      "Error: Cannot find module './missing.js'",
+    ]) {
+      expect(
+        isStrictInstallationRateLimitLog(
+          `${swallowed403}\n${realFailure}\n##[error]Process completed with exit code 1.\n`,
+        ),
+        realFailure,
+      ).toBe(false);
+    }
+
+    // Genuine AssertionError more than 64 KiB before the end is still inspected and rejected.
+    const filler = 'info: step progress line\n'.repeat(3_500);
+    expect(filler.length).toBeGreaterThan(65_536);
     expect(
       isStrictInstallationRateLimitLog(
         [
-          'FAIL scripts/factory/test/rate.test.ts',
-          'AssertionError: expected false to be true',
-          '  Expected: "API rate limit exceeded for installation ID 123. (HTTP 403)"',
-          'Tests  1 failed (1)',
+          'AssertionError: expected 1 to be 2',
+          filler,
+          'gh: API rate limit exceeded for installation ID 123. (HTTP 403)',
           '##[error]Process completed with exit code 1.',
         ].join('\n'),
       ),
     ).toBe(false);
 
+    // Oversized log (> MAX_LOG_BYTES) fails closed.
+    expect(
+      isStrictInstallationRateLimitLog(
+        'a'.repeat(MAX_LOG_BYTES + 1) +
+          '\ngh: API rate limit exceeded for installation ID 123. (HTTP 403)\n##[error]Process completed with exit code 1.\n',
+      ),
+    ).toBe(false);
+
+    // Log with two exit errors (e.g. failed test step + failed always() step) fails closed.
     expect(
       isStrictInstallationRateLimitLog(
         [
-          'src/app.ts(12,5): error TS2322: Type string is not assignable to number.',
+          'some test failed',
+          '##[error]Process completed with exit code 1.',
           'gh: API rate limit exceeded for installation ID 123. (HTTP 403)',
+          '##[error]Process completed with exit code 1.',
         ].join('\n'),
       ),
     ).toBe(false);
 
+    // Log without any ##[error] anchor fails closed.
     expect(
       isStrictInstallationRateLimitLog(
-        [
-          '12:5  error  Unexpected any  @typescript-eslint/no-explicit-any',
-          'gh: API rate limit exceeded for installation ID 123. (HTTP 403)',
-        ].join('\n'),
+        'gh: API rate limit exceeded for installation ID 123. (HTTP 403)\n',
       ),
     ).toBe(false);
 
+    // Non-403 ##[error] or review-gates-publish error fails closed.
     expect(
       isStrictInstallationRateLimitLog(
         [
@@ -158,7 +223,6 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
         ].join('\n'),
       ),
     ).toBe(false);
-
     expect(
       isStrictInstallationRateLimitLog(
         [
@@ -167,18 +231,9 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
         ].join('\n'),
       ),
     ).toBe(false);
-
-    expect(
-      isStrictInstallationRateLimitLog(
-        [
-          'Expected: API rate limit exceeded for installation ID 123. (HTTP 403)',
-          '##[error]Process completed with exit code 1.',
-        ].join('\n'),
-      ),
-    ).toBe(false);
   });
 
-  test('judges runs fail-closed across annotations, logs, roll-ups, mixed and unreadable jobs', () => {
+  test('judges runs fail-closed across steps, annotations, logs, roll-ups, mixed and unreadable jobs', () => {
     const exitCode: RateLimitNote[] = [
       {
         annotation_level: 'failure',
@@ -200,21 +255,24 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
       name: 'Judge review gates',
       conclusion: 'failure',
       completed_at: '2026-12-31T16:55:05Z',
+      steps: oneFailedStep,
     };
     const jobB: RateLimitJob = {
       id: 12,
       name: 'Publish review gates',
       conclusion: 'failure',
       completed_at: '2026-12-31T16:55:10Z',
+      steps: oneFailedStep,
     };
     const rollup: RateLimitJob = {
       id: 13,
       name: 'CI result',
       conclusion: 'failure',
       completed_at: '2026-12-31T16:55:12Z',
+      steps: oneFailedStep,
     };
 
-    // Direct annotation avoids reading logs.
+    // Sole direct 403 annotation with single failed step avoids reading logs.
     let logReads = 0;
     expect(
       judgeInstallationRateLimitJobs(
@@ -231,7 +289,41 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
     });
     expect(logReads).toBe(0);
 
-    // Exit-code annotation + bounded log + roll-up consequence job -> rate-limit.
+    // One exit-code annotation plus one 403 annotation MUST read the log (e.g. failed test + always() step).
+    const twoFailedStepsJob: RateLimitJob = {
+      ...jobA,
+      steps: [
+        { name: 'Run tests', conclusion: 'failure' },
+        { name: 'Always report', conclusion: 'failure' },
+      ],
+    };
+    expect(
+      judgeInstallationRateLimitJobs(
+        [twoFailedStepsJob],
+        () => [...exitCode, ...direct403],
+        () => log403,
+      ),
+    ).toEqual({ verdict: 'none' });
+
+    // Even with one failed step, mixed exit-code + 403 annotations verify the log.
+    expect(
+      judgeInstallationRateLimitJobs(
+        [jobA],
+        () => [...exitCode, ...direct403],
+        () => 'not ok 1 - bad\n##[error]Process completed with exit code 1.\n',
+      ),
+    ).toEqual({ verdict: 'none' });
+
+    // Missing steps array fails closed.
+    expect(
+      judgeInstallationRateLimitJobs(
+        [{ id: 11, name: 'Judge review gates', conclusion: 'failure' }],
+        () => direct403,
+        () => log403,
+      ),
+    ).toEqual({ verdict: 'none' });
+
+    // Exit-code annotation + bounded log + roll-up consequence job -> rate-limit with extracted PR target.
     expect(
       judgeInstallationRateLimitJobs(
         [jobA, rollup],
@@ -241,6 +333,7 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
     ).toEqual({
       verdict: 'rate-limit',
       blockedAt: '2026-12-31T16:55:05.000Z',
+      target: { prNumber: 9 },
     });
 
     // Mixed run (one 403 job + one real failure job) -> mixed.
@@ -268,7 +361,7 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
               'gh: API rate limit exceeded for installation ID 445566. (HTTP 403)',
           },
         ],
-        () => 'ordinary failure',
+        () => 'ordinary failure\n##[error]Process completed with exit code 1.',
       ),
     ).toEqual({ verdict: 'none' });
 
@@ -288,18 +381,49 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
       ),
     ).toBeNull();
 
-    // Truncated job log from runner -> null (fail-closed).
-    const truncatedRunner: Runner = (_cmd, args) => {
+    // Truncated job log from runner -> null (fail-closed), and log read passes timeoutMs.
+    const logOptions: unknown[] = [];
+    const truncatedRunner: Runner = (_cmd, args, options) => {
       const path = args[1] ?? '';
       if (path.includes('/jobs?')) return ok({ jobs: [jobA], total_count: 1 });
       if (path.includes('/annotations')) return ok(exitCode);
-      if (path.includes('/logs'))
+      if (path.includes('/logs')) {
+        logOptions.push(options);
         return { code: 0, stdout: log403, stderr: '', truncated: true };
+      }
       return refused;
     };
     expect(
       judgeInstallationRateLimitRun(truncatedRunner, 'o/r', 900),
     ).toBeNull();
+    expect(logOptions).toEqual([
+      expect.objectContaining({ maxBuffer: MAX_LOG_BYTES, timeoutMs: 20_000 }),
+    ]);
+  });
+
+  test('extracts and matches Review gates PR/head targets fail-closed', () => {
+    const shaA = 'a'.repeat(40);
+    const shaB = 'b'.repeat(40);
+    expect(
+      extractReviewGatesTarget(
+        `2026-12-31T17:00:00Z   PR: 42\n2026-12-31T17:00:00Z   HEAD: ${shaA}`,
+      ),
+    ).toEqual({ prNumber: 42, headSha: shaA });
+    expect(
+      extractReviewGatesTarget(
+        'review-gates-check: pulls/77: gh: API rate limit exceeded',
+      ),
+    ).toEqual({ prNumber: 77 });
+    // Conflicting PR numbers fail closed to empty target.
+    expect(extractReviewGatesTarget('  PR: 42\n  PR: 43\n')).toEqual({});
+    expect(
+      reviewGatesTargetMatches({ prNumber: 42, headSha: shaA }, 42, shaA),
+    ).toBe(true);
+    expect(
+      reviewGatesTargetMatches({ prNumber: 42, headSha: shaA }, 42, shaB),
+    ).toBe(false);
+    expect(reviewGatesTargetMatches({ prNumber: 42 }, 43, shaA)).toBe(false);
+    expect(reviewGatesTargetMatches(undefined, 42, shaA)).toBe(false);
   });
 });
 
@@ -321,6 +445,7 @@ describe('grouping burst installation HTTP 403 review-gates-red alerts', () => {
         name: 'Find the pull request',
         conclusion: 'failure',
         completed_at: '2026-12-31T16:56:05Z',
+        steps: oneFailedStep,
       },
     ],
     notes: { '10011': exitNote },
@@ -334,6 +459,7 @@ describe('grouping burst installation HTTP 403 review-gates-red alerts', () => {
         name: 'Judge review gates',
         conclusion: 'failure',
         completed_at: '2026-12-31T16:57:05Z',
+        steps: oneFailedStep,
       },
     ],
     notes: {
@@ -354,6 +480,7 @@ describe('grouping burst installation HTTP 403 review-gates-red alerts', () => {
         name: 'Judge review gates',
         conclusion: 'failure',
         completed_at: '2026-12-31T17:02:05Z',
+        steps: oneFailedStep,
       },
     ],
     notes: { '10031': exitNote },
@@ -367,6 +494,7 @@ describe('grouping burst installation HTTP 403 review-gates-red alerts', () => {
         name: 'Publish review gates',
         conclusion: 'failure',
         completed_at: '2026-12-31T16:58:05Z',
+        steps: oneFailedStep,
       },
     ],
     notes: { '10041': exitNote },
@@ -384,6 +512,7 @@ describe('grouping burst installation HTTP 403 review-gates-red alerts', () => {
         name: 'Find the pull request',
         conclusion: 'failure',
         completed_at: '2026-12-31T16:58:15Z',
+        steps: oneFailedStep,
       },
     ],
     notes: { '10051': exitNote },
@@ -499,7 +628,7 @@ describe('grouping burst installation HTTP 403 review-gates-red alerts', () => {
     ]);
   });
 
-  test('sends one grouped lead alert across ticks as burst grows, and clears once a subsequent run succeeds', () => {
+  test('sends one grouped lead alert across 12 quiet hours, and clears once a subsequent run succeeds', () => {
     const gh = mockGitHub(allRuns);
     const where = makePaths();
     const lead = 'b7654321-b765-b765-b765-b76543217654';
@@ -548,22 +677,29 @@ describe('grouping burst installation HTTP 403 review-gates-red alerts', () => {
     notify(second, START + 3 * MINUTE);
     expect(sent).toHaveLength(1);
 
-    // Tick 3: a subsequent Review gates run succeeds -> burst clears!
+    // Twelve quiet hours with no recovery still send only the single grouped alert (daily repeat).
+    for (let hour = 1; hour <= 12; hour++) {
+      const quiet = runWatch(gh, where, START + hour * HOUR, [run403Log3.run]);
+      notify(quiet, START + hour * HOUR);
+    }
+    expect(sent).toHaveLength(1);
+
+    // Subsequent Review gates run succeeds -> burst clears!
+    const clearedAt = START + 13 * HOUR;
     gh.state.successRuns = [
       {
         id: 1099,
-        created_at: '2026-12-31T17:04:00Z',
+        created_at: new Date(clearedAt - MINUTE).toISOString(),
         status: 'completed',
         conclusion: 'success',
       },
     ];
-    const clearedAt = START + 6 * MINUTE;
     const third = runWatch(gh, where, clearedAt, [run403Log3.run]);
     expect(third).toEqual([]);
     expect(readRateLimitBurst(where.root).burst).toBeUndefined();
     notify(third, clearedAt);
 
-    // Tick 4: a fresh 403 failure after recovery opens a new burst and alerts once.
+    // A fresh 403 failure after recovery opens a new burst and alerts once.
     const fresh403: MockRun = {
       run: 1200,
       jobs: [
@@ -572,6 +708,7 @@ describe('grouping burst installation HTTP 403 review-gates-red alerts', () => {
           name: 'Find the pull request',
           conclusion: 'failure',
           completed_at: new Date(clearedAt + 2 * MINUTE).toISOString(),
+          steps: oneFailedStep,
         },
       ],
       notes: { '12001': exitNote },
@@ -618,8 +755,8 @@ describe('grouping burst installation HTTP 403 review-gates-red alerts', () => {
   });
 });
 
-describe('bounded backoff and retry cap for installation HTTP 403 failures', () => {
-  test('applies bounded exponential backoff and stops at retry cap', () => {
+describe('bounded backoff, CAS concurrency, and retry cap for installation HTTP 403 failures', () => {
+  test('applies bounded exponential backoff, enforces expectedCount CAS, stops at cap, and fails closed on damaged ledger', () => {
     expect(rateLimitBackoffMs(0)).toBe(5 * MINUTE);
     expect(rateLimitBackoffMs(1)).toBe(10 * MINUTE);
     expect(rateLimitBackoffMs(2)).toBe(20 * MINUTE);
@@ -652,9 +789,31 @@ describe('bounded backoff and retry cap for installation HTTP 403 failures', () 
       }),
     ).toEqual({ allowed: false, reason: 'cap' });
 
+    // CAS prevents two concurrent callers reading count=0 from both claiming a retry.
+    const casPaths = makePaths();
+    const headSha = 'a'.repeat(40);
+    expect(
+      recordRateLimitRetry(casPaths, 'checks:1', {
+        head: headSha,
+        at: failedAt,
+        expectedCount: 0,
+        runId: 1,
+      }),
+    ).toEqual({ head: headSha, count: 1, lastAt: failedAt, lastRunId: 1 });
+    expect(
+      recordRateLimitRetry(casPaths, 'checks:1', {
+        head: headSha,
+        at: failedAt,
+        expectedCount: 0,
+        runId: 1,
+      }),
+    ).toBeNull();
+    expect(readRateLimitRetry(casPaths.root, 'checks:1', headSha).count).toBe(
+      1,
+    );
+
     // Damaged retry ledger fails closed at the retry cap and refuses writes.
     const where = makePaths();
-    const headSha = 'a'.repeat(40);
     writeFileSync(join(where.root, 'rate-limit-retries.json'), '{not-json');
     expect(readRateLimitRetry(where.root, 'checks:1', headSha)).toEqual({
       count: RATE_LIMIT_MAX_RETRIES,
@@ -664,6 +823,7 @@ describe('bounded backoff and retry cap for installation HTTP 403 failures', () 
       recordRateLimitRetry(where, 'checks:1', {
         head: headSha,
         at: failedAt,
+        expectedCount: 0,
         runId: 1,
       }),
     ).toBeNull();

@@ -11,9 +11,16 @@ export function jobLog(
   repository: string,
   id: number,
   maxBuffer?: number,
+  timeoutMs?: number,
 ): RunResult {
   const path = `repos/${repository}/actions/jobs/${id}/logs`;
-  const options = maxBuffer === undefined ? undefined : { maxBuffer };
+  const options =
+    maxBuffer === undefined && timeoutMs === undefined
+      ? undefined
+      : {
+          ...(maxBuffer === undefined ? {} : { maxBuffer }),
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        };
   const answer = run('gh', ['api', path, ALLOW_ESCAPES], options);
   const refused =
     answer.code !== 0 &&

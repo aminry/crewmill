@@ -1,8 +1,9 @@
 // GitHub installation HTTP 403 API rate limit detection, burst alert grouping
 // for Review gates runs, and bounded backoff retry tracking.
 // Matches the fail-closed pattern in actions-budget.ts: any non-403 failure,
-// mixed failure, unreadable job/annotation/log, or unavailable state leaves the
-// normal per-run alert in place and refuses automatic retries.
+// mixed failure, multiple failed steps, unreadable/truncated log, or
+// unavailable state leaves the normal per-run alert in place and refuses
+// automatic retries.
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isNoVerdict, isRollUp } from './ci-jobs.ts';
@@ -15,10 +16,10 @@ export const RATE_LIMIT_KIND = 'review-gates-rate-limit';
 export const RATE_LIMIT_HINT =
   'GitHub Actions GITHUB_TOKEN hit the installation HTTP 403 rate limit across Review gates runs; per-run review-gates-red alerts are held until a subsequent Review gates run succeeds.';
 
-/** Bounded read cap for job logs when annotations only hold an exit-code wrapper. */
+/** Bounded read cap for job logs (logs over this limit fail closed). */
 export const MAX_LOG_BYTES = 1024 * 1024;
-/** Bounded tail window inspected inside a job log. */
-export const MAX_LOG_TAIL_CHARS = 65_536;
+/** Timeout for each bounded job log API read. */
+export const LOG_TIMEOUT_MS = 20_000;
 /** Maximum failed jobs inspected per run (matches actions-budget.ts). */
 export const RATE_LIMIT_NOTE_READS = 40;
 
@@ -50,6 +51,11 @@ export interface RateLimitNote {
   message?: string;
 }
 
+export interface ReviewGatesTarget {
+  prNumber?: number;
+  headSha?: string;
+}
+
 /**
  * `rate-limit`: every non-consequence failed job failed strictly because of a
  * GitHub installation API rate limit (HTTP 403). `mixed`: some failed job hit
@@ -62,6 +68,8 @@ export interface RateLimitJudgement {
   verdict: RateLimitVerdict;
   /** Latest timestamp of a 403-failed job in this run, when GitHub gave one. */
   blockedAt?: string;
+  /** Pull request / head reliably identified from the run's failed job logs. */
+  target?: ReviewGatesTarget;
 }
 
 const FAILED = new Set(['failure', 'timed_out', 'startup_failure']);
@@ -75,8 +83,13 @@ const LOG_TIMESTAMP =
 const HAS_HTTP_403 =
   /(?:\bHTTP(?:\/[\d.]+)?\s+403\b|\b403\s+Forbidden\b|"status"\s*:\s*"?403"?|\bstatus(?:Code)?\s*[:=]\s*403\b|\(403\))/i;
 const NON_403_HTTP = /\bHTTP(?:\/[\d.]+)?\s+(?!403\b)[1-5]\d{2}\b/i;
+const USER_RATE_LIMIT = /\b(?:for user ID \d+|user rate limit)\b/i;
 const PRIMARY_INSTALLATION_LIMIT =
   /\bAPI rate limit exceeded for installation ID \d+\b/i;
+// review-gates-check.ts truncates gh stderr to 160 chars, cutting off "(HTTP 403)"
+// on GitHub's full secondary rate-limit sentence.
+const REVIEW_GATES_SECONDARY_LIMIT =
+  /^review-gates-check:\s+\S+:\s+gh:\s+You have exceeded a secondary rate limit\./i;
 const SECONDARY_OR_API_LIMIT =
   /\b(?:you have exceeded a secondary rate limit|secondary rate limit|API rate limit exceeded|installation\b[^.\r\n]{0,60}\brate[- ]limit|rate[- ]limit\b[^.\r\n]{0,60}\binstallation)\b/i;
 
@@ -85,7 +98,7 @@ const REAL_FAILURE_PATTERNS: readonly RegExp[] = [
   /^FAIL\s+\S/,
   /^\s*(?:Test Files|Tests)\s+\d+\s+failed\b/,
   /^Tests:\s+\d+\s+failed\b/,
-  /^\s*[×✕✗]\s/,
+  /^\s*[×✕✗✖]\s/,
   /\bAssertionError\b/,
   /\berror TS\d{4,5}:/,
   /^\s*\d+:\d+\s+error\s+/,
@@ -96,38 +109,40 @@ const REAL_FAILURE_PATTERNS: readonly RegExp[] = [
 const TEST_DIFF_OR_TRACE =
   /^\s*(?:Expected|Received|[-+]\s|expect\(|at\s+\S+:\d+)/;
 
+/** Trailing JSON/HTTP metadata or group markers that can follow the rate-limit line before exit. */
+const TRAILING_METADATA =
+  /^(?:##\[(?:endgroup|group|debug)\]|[\s{}[\],]+$|"documentation_url"\s*:|"status"\s*:\s*"?403"?\s*,?$|status(?:Code)?\s*[:=]\s*403\b)/i;
+
 const cleanLine = (line: string) =>
   line.slice(0, 2048).replace(ANSI, '').trim().replace(LOG_TIMESTAMP, '');
 
 /**
  * Whether a single error line or annotation strictly names a GitHub
- * installation API rate limit (HTTP 403).
+ * installation API rate limit (HTTP 403). Rejects user-ID rate limits and
+ * non-403 HTTP errors.
  */
 export function isInstallationRateLimitText(text: string): boolean {
   const clean = cleanLine(text);
   if (!clean) return false;
+  if (USER_RATE_LIMIT.test(clean)) return false;
   if (NON_403_HTTP.test(clean) && !HAS_HTTP_403.test(clean)) return false;
   return (
     PRIMARY_INSTALLATION_LIMIT.test(clean) ||
+    REVIEW_GATES_SECONDARY_LIMIT.test(clean) ||
     (SECONDARY_OR_API_LIMIT.test(clean) && HAS_HTTP_403.test(clean))
   );
 }
 
 /**
  * Whether a bounded job log shows strictly a GitHub installation HTTP 403 rate
- * limit, with no conflicting real test, lint, typecheck, or review-gate error.
+ * limit. Requires positive evidence: the rate-limit error must be the failing
+ * step's own error (either the sole `##[error]` line or the last substantive
+ * output line immediately before the sole `##[error]` exit error), with no
+ * oversized/cut log and no conflicting failure diagnostics anywhere in the log.
  */
 export function isStrictInstallationRateLimitLog(log: string): boolean {
-  if (!log) return false;
-  const tail =
-    log.length > MAX_LOG_TAIL_CHARS ? log.slice(-MAX_LOG_TAIL_CHARS) : log;
-  const rawLines = tail.split(/\r?\n/);
-  if (
-    log.length > MAX_LOG_TAIL_CHARS &&
-    log.at(-MAX_LOG_TAIL_CHARS - 1) !== '\n'
-  )
-    rawLines.shift();
-  const lines = rawLines.map(cleanLine);
+  if (!log || log.length > MAX_LOG_BYTES) return false;
+  const lines = log.split(/\r?\n/).map(cleanLine);
 
   const hasAdjacent403 = (index: number): boolean => {
     const start = Math.max(0, index - 5);
@@ -139,7 +154,20 @@ export function isStrictInstallationRateLimitLog(log: string): boolean {
     return false;
   };
 
-  let matched = false;
+  const isRateLimitLine = (index: number, body: string): boolean => {
+    if (!body || TEST_DIFF_OR_TRACE.test(body)) return false;
+    if (isInstallationRateLimitText(body)) return true;
+    return (
+      SECONDARY_OR_API_LIMIT.test(body) &&
+      !USER_RATE_LIMIT.test(body) &&
+      !NON_403_HTTP.test(body) &&
+      hasAdjacent403(index)
+    );
+  };
+
+  const exitErrorIndices: number[] = [];
+  const directRateLimitErrorIndices: number[] = [];
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (!line) continue;
@@ -148,41 +176,137 @@ export function isStrictInstallationRateLimitLog(log: string): boolean {
       ? line.slice('##[error]'.length).trim()
       : line;
 
-    // Disqualify any real test, lint, typecheck, or style failure.
+    // Disqualify any real test, lint, typecheck, or style failure anywhere in the log.
     if (REAL_FAILURE_PATTERNS.some((pattern) => pattern.test(body)))
       return false;
 
-    // A review-gates script error that is NOT an installation 403 rate limit
-    // is a genuine failure (e.g. invalid args, base moved, non-403 HTTP error).
+    // A review-gates script error that is not an installation 403 rate limit is
+    // a genuine failure (e.g. invalid args, base moved, non-403 HTTP error).
     if (
       /^review-gates-(?:check|publish):\s/i.test(body) &&
       !isInstallationRateLimitText(body)
     )
       return false;
 
-    const lineMatchesRateLimit =
-      !TEST_DIFF_OR_TRACE.test(body) &&
-      (isInstallationRateLimitText(body) ||
-        (SECONDARY_OR_API_LIMIT.test(body) &&
-          !NON_403_HTTP.test(body) &&
-          hasAdjacent403(i)));
-
-    if (lineMatchesRateLimit) {
-      matched = true;
-      continue;
+    if (!isErrorAnnotation) continue;
+    if (!body) return false;
+    if (isRateLimitLine(i, body)) {
+      directRateLimitErrorIndices.push(i);
+    } else if (EXIT_CODE_NOTE.test(body) || COMMAND_EXIT_WRAPPER.test(body)) {
+      exitErrorIndices.push(i);
+    } else {
+      // Any other ##[error] line disqualifies the job (fail-closed).
+      return false;
     }
+  }
 
-    // Any ##[error] line other than a rate-limit error or generic exit wrapper
-    // disqualifies the job (fail-closed).
+  // Must have a failing-step ##[error] anchor; more than one exit error means
+  // multiple steps failed.
+  if (exitErrorIndices.length > 1) return false;
+  if (exitErrorIndices.length === 0 && directRateLimitErrorIndices.length === 0)
+    return false;
+
+  // Case 1: Action emitted ##[error] with the rate-limit text directly (with
+  // optional trailing exit-code wrapper after it, never an earlier exit error).
+  if (directRateLimitErrorIndices.length > 0) {
     if (
-      isErrorAnnotation &&
-      body &&
-      !EXIT_CODE_NOTE.test(body) &&
-      !COMMAND_EXIT_WRAPPER.test(body)
+      exitErrorIndices.length === 1 &&
+      exitErrorIndices[0]! < directRateLimitErrorIndices[0]!
     )
       return false;
+    return true;
   }
-  return matched;
+
+  // Case 2: Standard run step exited with ##[error]Process completed with exit
+  // code N. Positive evidence: the last substantive output line before the exit
+  // error must itself be the installation HTTP 403 rate-limit error.
+  const exitIndex = exitErrorIndices[0]!;
+  for (let i = exitIndex - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (
+      !line ||
+      TRAILING_METADATA.test(line) ||
+      COMMAND_EXIT_WRAPPER.test(line) ||
+      EXIT_CODE_NOTE.test(line)
+    )
+      continue;
+    return isRateLimitLine(i, line);
+  }
+  return false;
+}
+
+/**
+ * Extract the pull request number and/or head SHA reliably identified by a
+ * Review gates job log (or annotation). Returns an empty object when none can
+ * be identified or when conflicting IDs appear (fail-closed).
+ */
+export function extractReviewGatesTarget(text: string): ReviewGatesTarget {
+  const prs = new Set<number>();
+  const shas = new Set<string>();
+  const addPr = (raw: string | undefined) => {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n) && n > 0) prs.add(n);
+  };
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = cleanLine(rawLine);
+    if (!line) continue;
+    const body = line.startsWith('##[error]')
+      ? line.slice('##[error]'.length).trim()
+      : line;
+    const envPr = /^(?:PR|NUMBER):\s+([1-9]\d{0,8})$/.exec(body);
+    if (envPr) addPr(envPr[1]);
+    const checkPr =
+      /^review-gates-check:\s+(?:pulls|issues)\/([1-9]\d{0,8})(?:\/|:)/.exec(
+        body,
+      );
+    if (checkPr) addPr(checkPr[1]);
+    const publishPr =
+      /^review-gates-publish:.*\bpull request ([1-9]\d{0,8})\b/.exec(body);
+    if (publishPr) addPr(publishPr[1]);
+    const envSha = /^(?:HEAD_SHA|HEAD):\s+([0-9a-f]{40})$/.exec(body);
+    if (envSha) shas.add(envSha[1]!);
+  }
+  if (prs.size > 1 || shas.size > 1) return {};
+  const [prNumber] = prs;
+  const [headSha] = shas;
+  return {
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(headSha !== undefined ? { headSha } : {}),
+  };
+}
+
+function mergeTargets(
+  targets: readonly ReviewGatesTarget[],
+): ReviewGatesTarget | undefined {
+  const prs = new Set<number>();
+  const shas = new Set<string>();
+  for (const target of targets) {
+    if (target.prNumber !== undefined) prs.add(target.prNumber);
+    if (target.headSha !== undefined) shas.add(target.headSha);
+  }
+  if (prs.size > 1 || shas.size > 1) return undefined;
+  const [prNumber] = prs;
+  const [headSha] = shas;
+  if (prNumber === undefined && headSha === undefined) return undefined;
+  return {
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(headSha !== undefined ? { headSha } : {}),
+  };
+}
+
+/** Whether a Review gates run's extracted target reliably matches `(pr, head)`. */
+export function reviewGatesTargetMatches(
+  target: ReviewGatesTarget | undefined,
+  pr: number,
+  head: string,
+): boolean {
+  if (!target) return false;
+  if (target.prNumber !== undefined) {
+    if (target.prNumber !== pr) return false;
+    return target.headSha === undefined || target.headSha === head;
+  }
+  if (target.headSha !== undefined) return target.headSha === head;
+  return false;
 }
 
 const after = (time: unknown, than: string | undefined): boolean =>
@@ -197,6 +321,20 @@ export const failedRateLimitJobs = (jobs: readonly RateLimitJob[]) =>
       typeof job.name === 'string' &&
       !isNoVerdict(job.name),
   );
+
+function hasExactlyOneFailedStep(job: RateLimitJob): boolean {
+  if (!Array.isArray(job.steps)) return false;
+  let failed = 0;
+  for (const step of job.steps) {
+    if (
+      step !== null &&
+      typeof step === 'object' &&
+      FAILED.has(String((step as { conclusion?: unknown }).conclusion ?? ''))
+    )
+      failed++;
+  }
+  return failed === 1;
+}
 
 /**
  * Pure fail-closed judgement of a run from its latest jobs, failure
@@ -214,6 +352,7 @@ export function judgeInstallationRateLimitJobs(
   let matched = 0;
   let other = 0;
   let blockedAt: string | undefined;
+  const targets: ReviewGatesTarget[] = [];
 
   const recordBlockedAt = (job: RateLimitJob) => {
     const time = Date.parse(job.completed_at ?? job.started_at ?? '');
@@ -229,6 +368,12 @@ export function judgeInstallationRateLimitJobs(
       .filter((note) => note.annotation_level === 'failure')
       .map((note) => (typeof note.message === 'string' ? note.message : ''));
 
+    for (const message of errors) {
+      const target = extractReviewGatesTarget(message);
+      if (target.prNumber !== undefined || target.headSha !== undefined)
+        targets.push(target);
+    }
+
     const allAllowedNotes = errors.every(
       (message) =>
         isInstallationRateLimitText(message) || EXIT_CODE_NOTE.test(message),
@@ -237,19 +382,34 @@ export function judgeInstallationRateLimitJobs(
       if (!consequence(job.name)) other++;
       continue;
     }
-    if (errors.some(isInstallationRateLimitText)) {
+
+    // Consequence / roll-up jobs with only a generic exit-code annotation do
+    // not count as independent failures when another job failed on 403.
+    if (consequence(job.name) && !errors.some(isInstallationRateLimitText))
+      continue;
+
+    // Require exactly one failed step on every non-consequence job so a failed
+    // test step followed by a rate-limited always() step never counts as 403.
+    if (!hasExactlyOneFailedStep(job)) {
+      other++;
+      continue;
+    }
+
+    // Only trust annotations without reading the log when every failure
+    // annotation is directly an installation 403 error (no exit-code wrapper
+    // from another step or shell command).
+    if (errors.length > 0 && errors.every(isInstallationRateLimitText)) {
       matched++;
       recordBlockedAt(job);
       continue;
     }
-    // Consequence / roll-up jobs with only a generic exit-code annotation do
-    // not count as independent failures when another job failed on 403.
-    if (consequence(job.name)) continue;
 
-    // Annotations had no explicit failure text (only exit-code wrapper or
-    // empty): inspect the bounded job log fail-closed.
+    // Inspect the bounded job log fail-closed.
     const log = logOf(job);
     if (log === null) return null;
+    const logTarget = extractReviewGatesTarget(log);
+    if (logTarget.prNumber !== undefined || logTarget.headSha !== undefined)
+      targets.push(logTarget);
     if (isStrictInstallationRateLimitLog(log)) {
       matched++;
       recordBlockedAt(job);
@@ -258,9 +418,11 @@ export function judgeInstallationRateLimitJobs(
     }
   }
 
+  const target = mergeTargets(targets);
   return {
     verdict: !matched ? 'none' : other ? 'mixed' : 'rate-limit',
     ...(blockedAt ? { blockedAt } : {}),
+    ...(target ? { target } : {}),
   };
 }
 
@@ -318,11 +480,16 @@ function fetchJobNotes(
   }
 }
 
-/** Bounded job log; null when unreadable or truncated. */
+/** Bounded job log with explicit timeout; null when unreadable, oversized, or truncated. */
 function fetchJobLog(run: Runner, repo: string, job: number): string | null {
   if (!Number.isSafeInteger(job) || job <= 0) return null;
-  const answer = jobLog(run, repo, job, MAX_LOG_BYTES);
-  if (answer.code !== 0 || answer.truncated) return null;
+  const answer = jobLog(run, repo, job, MAX_LOG_BYTES, LOG_TIMEOUT_MS);
+  if (
+    answer.code !== 0 ||
+    answer.truncated ||
+    answer.stdout.length > MAX_LOG_BYTES
+  )
+    return null;
   return answer.stdout;
 }
 
@@ -366,6 +533,8 @@ export interface RateLimitBurst {
 interface JudgedEntry extends RateLimitJudgement {
   at: number;
   jobs: number[];
+  /** Whether target extraction from logs has already been attempted. */
+  targetChecked?: boolean;
 }
 
 export interface RateLimitState {
@@ -398,9 +567,14 @@ function saveRateLimitBurst(root: string, state: RateLimitState) {
   renameSync(file + '.new', file);
 }
 
-const judgedOf = ({ verdict, blockedAt }: JudgedEntry): RateLimitJudgement => ({
+const judgedOf = ({
+  verdict,
+  blockedAt,
+  target,
+}: JudgedEntry): RateLimitJudgement => ({
   verdict,
   ...(blockedAt ? { blockedAt } : {}),
+  ...(target ? { target } : {}),
 });
 
 const isFreshBlock = (
@@ -457,12 +631,15 @@ function guarded<T>(deps: RateLimitDeps, fallback: T, body: () => T): T {
 /**
  * Cached judgement of one Review gates run. GitHub reads run outside the state
  * lock; a lock or storage error returns null so the per-run alert goes out.
+ * When `requireTarget` is true, also reads failed job logs if needed to tie the
+ * run reliably to its pull request number or head SHA.
  */
 export function judgeReviewGatesRateLimit(
   deps: RateLimitDeps,
   id: number,
-  observe = true,
+  options: { observe?: boolean; requireTarget?: boolean } = {},
 ): RateLimitJudgement | null {
+  const { observe = true, requireTarget = false } = options;
   if (!Number.isSafeInteger(id) || id <= 0) return null;
   return guarded(deps, null, () => {
     ensureRoot(deps.paths);
@@ -472,7 +649,12 @@ export function judgeReviewGatesRateLimit(
       lock,
       () => readRateLimitBurst(deps.paths.root).runs[String(id)],
     );
-    if (kept && at - kept.at < JUDGED_MS && at >= kept.at) {
+    if (
+      kept &&
+      at - kept.at < JUDGED_MS &&
+      at >= kept.at &&
+      (!requireTarget || kept.target !== undefined || kept.targetChecked)
+    ) {
       if (observe && kept.verdict === 'rate-limit') {
         withLock(lock, () => {
           const state = readRateLimitBurst(deps.paths.root);
@@ -502,13 +684,42 @@ export function judgeReviewGatesRateLimit(
         );
     if (!judgement) return null;
 
+    let target = judgement.target;
+    let targetChecked = target !== undefined;
+    if (requireTarget && !target && failed.length > 0 && failed.length <= 5) {
+      const extracted: ReviewGatesTarget[] = [];
+      let allReadable = true;
+      for (const jobId of failed) {
+        const log = fetchJobLog(deps.run, deps.repo, jobId);
+        if (log === null) {
+          allReadable = false;
+          continue;
+        }
+        const found = extractReviewGatesTarget(log);
+        if (found.prNumber !== undefined || found.headSha !== undefined)
+          extracted.push(found);
+      }
+      target = mergeTargets(extracted);
+      targetChecked = allReadable || target !== undefined;
+    }
+    const finalJudgement: RateLimitJudgement = {
+      verdict: judgement.verdict,
+      ...(judgement.blockedAt ? { blockedAt: judgement.blockedAt } : {}),
+      ...(target ? { target } : {}),
+    };
+
     withLock(lock, () => {
       const state = readRateLimitBurst(deps.paths.root);
-      state.runs[String(id)] = { ...judgement, at, jobs: failed };
-      if (observe) observeBurst(state, judgement, deps.now, id);
+      state.runs[String(id)] = {
+        ...finalJudgement,
+        at,
+        jobs: failed,
+        ...(targetChecked ? { targetChecked: true } : {}),
+      };
+      if (observe) observeBurst(state, finalJudgement, deps.now, id);
       saveRateLimitBurst(deps.paths.root, state);
     });
-    return judgement;
+    return finalJudgement;
   });
 }
 
@@ -761,14 +972,16 @@ export function readRateLimitRetry(
 }
 
 /**
- * Record one installation HTTP 403 retry for `(key, head)`. Resets the count
- * when `head` changes. Returns null if the retry ledger is unreadable or
- * cannot be written.
+ * Atomically record one installation HTTP 403 retry for `(key, head)` using
+ * compare-and-swap on `expectedCount`, so concurrent callers (such as
+ * `request-checks` and `pr-mover`) cannot both claim the same retry slot.
+ * Resets the count when `head` changes. Returns null if the retry ledger is
+ * unreadable, unwritable, already at the cap, or `expectedCount` is stale.
  */
 export function recordRateLimitRetry(
   paths: Paths,
   key: string,
-  input: { head: string; at: string; runId?: number },
+  input: { head: string; at: string; expectedCount: number; runId?: number },
 ): RateLimitRetryEntry | null {
   try {
     ensureRoot(paths);
@@ -776,10 +989,15 @@ export function recordRateLimitRetry(
       const { book, unreadable } = readRetryBook(paths.root);
       if (unreadable) return null;
       const prior = book[key];
-      const count = prior && prior.head === input.head ? prior.count + 1 : 1;
+      const currentCount = prior && prior.head === input.head ? prior.count : 0;
+      if (
+        currentCount !== input.expectedCount ||
+        currentCount >= RATE_LIMIT_MAX_RETRIES
+      )
+        return null;
       const next: RateLimitRetryEntry = {
         head: input.head,
-        count,
+        count: currentCount + 1,
         lastAt: input.at,
         ...(input.runId !== undefined &&
         Number.isSafeInteger(input.runId) &&

@@ -69,6 +69,7 @@ import {
   rateLimitRetryGate,
   readRateLimitRetry,
   recordRateLimitRetry,
+  reviewGatesTargetMatches,
 } from './installation-rate-limit.ts';
 import { LockBusyError, withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
@@ -296,6 +297,8 @@ export interface MoverRecord {
   failureAt?: string;
   /** Last check for an installation HTTP 403 retry on requested checks. */
   rateLimitChecksAt?: string;
+  /** Cached non-403/403 judgement for the last requested-checks failed run. */
+  rateLimitChecksRun?: { id: number; rateLimit: boolean };
   /** Last check for an installation HTTP 403 retry on Review gates. */
   rateLimitGateAt?: string;
   /** Why the factory leaves this head alone (its base, say). */
@@ -434,6 +437,18 @@ function readRecord(number: string, raw: unknown): MoverRecord | undefined {
   if (isoTime(entry.failureAt)) record.failureAt = entry.failureAt;
   if (isoTime(entry.rateLimitChecksAt))
     record.rateLimitChecksAt = entry.rateLimitChecksAt;
+  const rlRun = entry.rateLimitChecksRun as Record<string, unknown> | undefined;
+  if (
+    rlRun &&
+    typeof rlRun.id === 'number' &&
+    Number.isSafeInteger(rlRun.id) &&
+    rlRun.id > 0 &&
+    typeof rlRun.rateLimit === 'boolean'
+  )
+    record.rateLimitChecksRun = {
+      id: rlRun.id,
+      rateLimit: rlRun.rateLimit,
+    };
   if (isoTime(entry.rateLimitGateAt))
     record.rateLimitGateAt = entry.rateLimitGateAt;
   if (isoTime(entry.bodyAt)) record.bodyAt = entry.bodyAt;
@@ -975,8 +990,8 @@ function pass(deps: MoverDeps): string[] {
     created_at?: unknown;
     updated_at?: unknown;
   };
-  // Recent Review gates workflow runs, read at most once a pass when a PR is
-  // blocked on a missing gate.
+  // Recent failed Review gates workflow runs, filtered by status=failure so
+  // skipped runs (one per comment) do not push failed runs off the page.
   let gateWorkflowRuns: GateWorkflowRun[] | null | undefined;
   const recentGateWorkflowRuns = (): GateWorkflowRun[] | null => {
     if (gateWorkflowRuns !== undefined) return gateWorkflowRuns;
@@ -984,7 +999,7 @@ function pass(deps: MoverDeps): string[] {
       'gh',
       [
         'api',
-        `repos/${PRODUCT_REPO}/actions/workflows/${encodeURIComponent(PRODUCT.workflows.reviewGates)}/runs?per_page=10`,
+        `repos/${PRODUCT_REPO}/actions/workflows/${encodeURIComponent(PRODUCT.workflows.reviewGates)}/runs?status=failure&per_page=50`,
       ],
       { timeoutMs: 20_000 },
     );
@@ -2062,7 +2077,17 @@ function pass(deps: MoverDeps): string[] {
           ? inspected.live.runId
           : undefined;
       if (runId === undefined) return;
+      if (
+        record.rateLimitChecksRun?.id === runId &&
+        !record.rateLimitChecksRun.rateLimit
+      )
+        return;
       const judged = judgeInstallationRateLimitRun(run, PRODUCT_REPO, runId);
+      if (judged !== null)
+        record.rateLimitChecksRun = {
+          id: runId,
+          rateLimit: judged.verdict === 'rate-limit',
+        };
       if (judged?.verdict !== 'rate-limit') return;
       const gate = rateLimitRetryGate({
         count: priorCount,
@@ -2097,6 +2122,7 @@ function pass(deps: MoverDeps): string[] {
         !recordRateLimitRetry(deps.paths, `checks:${number}`, {
           head,
           at,
+          expectedCount: sharedRetry.count,
           runId,
         })
       )
@@ -2172,17 +2198,23 @@ function pass(deps: MoverDeps): string[] {
         { timeoutMs: 20_000 },
       );
       if (checkReply.code !== 0) return;
-      let existingGateCheck: boolean;
+      type GateCheckRun = {
+        id?: unknown;
+        name?: unknown;
+        head_sha?: unknown;
+        status?: unknown;
+        conclusion?: unknown;
+        started_at?: unknown;
+        completed_at?: unknown;
+        app?: { id?: unknown };
+      };
+      let matchingChecks: GateCheckRun[];
       try {
         const parsed = JSON.parse(checkReply.stdout) as {
-          check_runs?: {
-            name?: unknown;
-            head_sha?: unknown;
-            app?: { id?: unknown };
-          }[];
+          check_runs?: GateCheckRun[];
         };
         if (!Array.isArray(parsed.check_runs)) return;
-        existingGateCheck = parsed.check_runs.some(
+        matchingChecks = parsed.check_runs.filter(
           (check) =>
             check.name === PRODUCT.reviewGates.name &&
             check.head_sha === head &&
@@ -2192,9 +2224,29 @@ function pass(deps: MoverDeps): string[] {
       } catch {
         return;
       }
-      // If Review gates already published a check run (success, genuine
-      // failure, or running) on this head, never treat it as a 403 outage.
-      if (existingGateCheck) return;
+      // If a Review gates check run is still running or already succeeded on
+      // this head, nothing is needed.
+      if (
+        matchingChecks.some(
+          (check) =>
+            check.status !== 'completed' || check.conclusion === 'success',
+        )
+      )
+        return;
+      // Record the latest completed failing check run's completion time so a
+      // genuine review-gate failure newer than or equal to the 403 run is
+      // never retried, while a 403 re-judge strictly newer than an older
+      // failing check (e.g. before a verdict arrived) can still retry.
+      let latestCheckCompletedMs = -Infinity;
+      for (const check of matchingChecks) {
+        const completed = Date.parse(
+          String(check.completed_at ?? check.started_at ?? ''),
+        );
+        // Fail closed if an existing check has no readable completion time.
+        if (!Number.isFinite(completed)) return;
+        if (completed > latestCheckCompletedMs)
+          latestCheckCompletedMs = completed;
+      }
       const workflowRuns = recentGateWorkflowRuns();
       if (!workflowRuns) return;
       const headAtMs =
@@ -2209,7 +2261,7 @@ function pass(deps: MoverDeps): string[] {
         'timed_out',
         'startup_failure',
       ]);
-      const latestFailed = workflowRuns
+      const candidates = workflowRuns
         .filter((item) => {
           if (
             typeof item.id !== 'number' ||
@@ -2227,29 +2279,49 @@ function pass(deps: MoverDeps): string[] {
           (a, b) =>
             Date.parse(String(b.updated_at ?? b.created_at ?? '')) -
             Date.parse(String(a.updated_at ?? a.created_at ?? '')),
-        )[0];
-      if (!latestFailed) return;
-      const runId = latestFailed.id as number;
-      const judged = judgeReviewGatesRateLimit(
-        {
-          paths: deps.paths,
-          run,
-          repo: PRODUCT_REPO,
-          workflow: PRODUCT.workflows.reviewGates,
-          now: deps.now,
-          out: deps.out,
-        },
-        runId,
-        false,
-      );
-      if (judged?.verdict !== 'rate-limit') return;
+        )
+        .slice(0, 10);
+      // Match the newest failed Review gates run that reliably belongs to THIS
+      // pull request (from its job log/target). Ignore runs belonging to other
+      // pull requests or runs whose pull request cannot be identified.
+      let matchedRun: GateWorkflowRun | undefined;
+      let matchedJudged:
+        ReturnType<typeof judgeReviewGatesRateLimit> | undefined;
+      for (const item of candidates) {
+        const candidateId = item.id as number;
+        const judged = judgeReviewGatesRateLimit(
+          {
+            paths: deps.paths,
+            run,
+            repo: PRODUCT_REPO,
+            workflow: PRODUCT.workflows.reviewGates,
+            now: deps.now,
+            out: deps.out,
+          },
+          candidateId,
+          { observe: false, requireTarget: true },
+        );
+        if (!judged || !reviewGatesTargetMatches(judged.target, pr, head))
+          continue;
+        matchedRun = item;
+        matchedJudged = judged;
+        break;
+      }
+      if (!matchedRun || matchedJudged?.verdict !== 'rate-limit') return;
+      const runId = matchedRun.id as number;
       const failedAt =
-        judged.blockedAt ??
-        (typeof latestFailed.updated_at === 'string'
-          ? latestFailed.updated_at
-          : typeof latestFailed.created_at === 'string'
-            ? latestFailed.created_at
+        matchedJudged.blockedAt ??
+        (typeof matchedRun.updated_at === 'string'
+          ? matchedRun.updated_at
+          : typeof matchedRun.created_at === 'string'
+            ? matchedRun.created_at
             : undefined);
+      const failedAtMs = Date.parse(failedAt ?? '');
+      if (
+        latestCheckCompletedMs !== -Infinity &&
+        (!Number.isFinite(failedAtMs) || latestCheckCompletedMs >= failedAtMs)
+      )
+        return;
       const gate = rateLimitRetryGate({
         count: priorCount,
         lastAt,
@@ -2279,6 +2351,7 @@ function pass(deps: MoverDeps): string[] {
         !recordRateLimitRetry(deps.paths, `gate:${number}`, {
           head,
           at,
+          expectedCount: sharedRetry.count,
           runId,
         })
       )

@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { rosterPath } from '../seat-state.ts';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { withLock } from '../lock.ts';
 import {
   checkRequestFacts,
   checksWait,
@@ -1790,7 +1791,9 @@ test('retries requested checks after bounded backoff up to the retry cap on inst
         ],
       });
     if (path.includes('/status')) return ok({ statuses: [] });
-    if (path.includes(`/actions/runs/${runId}/jobs?`))
+    if (path.includes(`/actions/runs/${runId}/jobs?`)) {
+      // Verify job/annotation/log reads happen outside the event-log writer lock.
+      withLock(paths.lock, () => {}, { timeoutMs: 0 });
       return ok({
         total_count: 1,
         jobs: [
@@ -1799,17 +1802,22 @@ test('retries requested checks after bounded backoff up to the retry cap on inst
             name: 'Heavy suite',
             conclusion: 'failure',
             completed_at: failedAt,
+            steps: [{ name: 'Run heavy suite', conclusion: 'failure' }],
           },
         ],
       });
-    if (path.includes('/check-runs/910/annotations'))
+    }
+    if (path.includes('/check-runs/910/annotations')) {
+      withLock(paths.lock, () => {}, { timeoutMs: 0 });
       return ok([
         {
           annotation_level: 'failure',
           message: 'Process completed with exit code 1.',
         },
       ]);
+    }
     if (path.includes('/actions/jobs/910/logs')) {
+      withLock(paths.lock, () => {}, { timeoutMs: 0 });
       if (failureMode === 'unreadable')
         return { code: 1, stdout: '', stderr: 'HTTP 502' };
       return ok(

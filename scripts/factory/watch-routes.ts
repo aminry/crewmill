@@ -167,7 +167,7 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // GitHub installation HTTP 403 rate limits failing multiple Review gates runs
   // at once: one grouped alert holding per-run review-gates-red alerts until a
   // subsequent Review gates run succeeds (installation-rate-limit.ts).
-  'review-gates-rate-limit': { to: 'lead', everyMin: 60 },
+  'review-gates-rate-limit': { to: 'lead', everyMin: 24 * 60 },
   // The account's Actions budget or artifact quota stops runs:
   // one incident for every run it fails, which holds their own alerts
   // (actions-budget.ts); again daily while it lasts.
