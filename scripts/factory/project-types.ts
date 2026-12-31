@@ -376,6 +376,8 @@ export interface RoutingSettings {
   reserved: Record<string, string[]>;
   /** Accounts a builder starts on only when every other account is ruled out by a hard rule. */
   builderLastResort: readonly string[];
+  builderRanking?: 'projected' | 'weeklyRemaining';
+  builderFallbackOrder?: readonly string[];
 }
 
 /**

@@ -1184,6 +1184,163 @@ describe('replaying 2026-12-16 14:00-19:00Z', () => {
   });
 });
 
+describe('fresh builder credit policy', () => {
+  const routes = { 'backend-a': [OPUS, SOL, NEON], reviewer: [OPUS, SOL] };
+  const policy = {
+    ...routePolicy(),
+    preferred: ['claude'],
+    builderRanking: 'weeklyRemaining' as const,
+    bandPct: 3,
+    builderLastResort: [],
+    reserved: {},
+  };
+  const usage = [
+    weekly('claude', 85),
+    weekly('codex', 60),
+    weekly('antigravity-gemini', 75),
+  ];
+
+  test('compares live shares even when every projection exceeds 100% and dwell is active', () => {
+    const r = router({
+      routes,
+      usage,
+      policy,
+      state: held('backend-a', 'claude', at(-1)),
+    });
+    const choice = started(r.builderRoute('backend-a'));
+    expect(choice.account).toBe('codex');
+    expect(choice.reason).toContain('weeklyRemaining');
+    expect(choice.reason).toContain('claude 15%');
+    expect(choice.reason).toContain('codex 40%');
+    expect(choice.reason).toContain('antigravity-gemini 25%');
+    expect(r.route('reviewer')).toEqual(
+      router({ routes, usage }).route('reviewer'),
+    );
+  });
+
+  test('an unreadable ordinary account still precedes an ordered reserve', () => {
+    const r = router({
+      routes,
+      policy: { ...policy, builderFallbackOrder: ['antigravity', 'codex'] },
+      usage: [weekly('codex', 0), weekly('antigravity-gemini', 5)],
+    });
+    expect(r.builderRoute('backend-a')?.entry).toEqual(OPUS);
+  });
+
+  test('an old reading with a future reset is unknown for weekly ranking', () => {
+    const r = router({
+      routes,
+      policy,
+      usage: [
+        weekly('claude', 5, at(-3 * 24 * 60)),
+        weekly('codex', 70),
+        weekly('antigravity-gemini', 80),
+      ],
+    });
+    const choice = started(r.builderRoute('backend-a'));
+    expect(choice.account).toBe('codex');
+    expect(choice.reason).toContain('claude unknown');
+  });
+
+  test('a replacement keeps the fallback closed while an ordinary account is available', () => {
+    const r = router({
+      routes,
+      policy: { ...policy, builderFallbackOrder: ['claude'] },
+      usage: [weekly('claude', 10), weekly('antigravity-gemini', 10)],
+    });
+    expect(r.replacement('backend-a', at(300), 'codex')).toMatchObject({
+      entry: NEON,
+    });
+    expect(r.replacement('reviewer', at(300), 'codex')).toMatchObject({
+      entry: OPUS,
+    });
+  });
+
+  test('debits earlier starts this tick while reporting the observed shares', () => {
+    const roles = ['backend-a', 'backend-b', 'backend-c'];
+    const r = router({
+      routes: Object.fromEntries(
+        roles.map((role) => [role, routes['backend-a']]),
+      ),
+      policy,
+      usage: [
+        weekly('claude', 50),
+        weekly('codex', 50),
+        weekly('antigravity-gemini', 50),
+      ],
+    });
+    const choices = roles.map((role) => {
+      const choice = started(r.builderRoute(role));
+      r.started(role, choice, 'collector:recycle');
+      expect(choice.reason).toContain('claude 50%');
+      return choice.account;
+    });
+    expect(choices).toEqual(['claude', 'codex', 'antigravity-gemini']);
+  });
+
+  test('keeps the held account inside the band, even after dwell', () => {
+    const r = router({
+      routes,
+      policy,
+      usage: [...usage, weekly('claude', 63)],
+      state: held('backend-a', 'claude', at(-120)),
+    });
+    expect(r.builderRoute('backend-a')?.entry).toEqual(OPUS);
+  });
+
+  test('puts missing readings and per-use Gemini behind a readable subscription', () => {
+    const api = { ...NEON, provider: 'gemini' };
+    const input = { routes: { 'backend-a': [api, OPUS, SOL] }, policy };
+    const choice = started(
+      router({ ...input, usage: [weekly('codex', 99)] }).builderRoute(
+        'backend-a',
+      ),
+    );
+    expect(choice.entry).toEqual(SOL);
+    expect(choice.reason).toContain('claude unknown');
+    expect(choice.reason).toContain('gemini per use');
+    expect(router(input).builderRoute('backend-a')?.entry).toEqual(api);
+  });
+
+  test.each(['projected', 'weeklyRemaining'] as const)(
+    'opens ordered fallbacks only after hard limits with %s',
+    (builderRanking) => {
+      const input = {
+        routes,
+        policy: {
+          ...policy,
+          builderRanking,
+          builderFallbackOrder: ['antigravity', 'codex'],
+        },
+      };
+      const start = (limits: Reading[]) =>
+        started(
+          router({ ...input, usage: [...usage, ...limits] }).builderRoute(
+            'backend-a',
+          ),
+        );
+      expect(start([]).account).toBe('claude');
+      const blocked = fiveHour('claude', 100);
+      const first = start([blocked]);
+      expect(first.account).toBe('antigravity-gemini');
+      expect(first.reason).toContain('ordered fallback');
+      expect(
+        start([blocked, fiveHour('antigravity-gemini', 100)]).account,
+      ).toBe('codex');
+      expect(
+        outcomeRoute(
+          first,
+          [],
+          '1',
+          { role: 'backend', size: 'M', paths: [] },
+          NOW,
+          { mode: 'on', providers: { antigravity: { ceilingPct: 0 } } },
+        ),
+      ).toEqual(first);
+    },
+  );
+});
+
 describe('a builder last resort (owner, 2026-12-22: Claude last for builders)', () => {
   const routes: Routes = {
     'backend-a': [SOL, NEON, OPUS],

@@ -70,6 +70,8 @@ export function routingSettings(usage: ProjectFile['usage']): RoutingSettings {
     boostHours: 48,
     reserved: usage.reserved ?? {},
     builderLastResort: [],
+    builderRanking: 'projected',
+    builderFallbackOrder: [],
     ...usage.routingPolicy,
     targetPct: usage.routingPolicy?.targetPct ?? usage.weeklyPct,
     secondSessionMarginPct:
