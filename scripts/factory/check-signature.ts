@@ -4,13 +4,68 @@ export const digest = (value: string) =>
 
 // Only a fixed vocabulary and a digest leave this boundary, even for step
 // names. An exit status alone cannot distinguish unrelated errors.
-export function signature(step: string, lines: string[]) {
-  for (const raw of lines.slice(0, 100)) {
+export interface Diagnostic {
+  message: string;
+  path?: string;
+  title?: string;
+}
+
+// The annotation path is relative to the checkout. Hosted runner workspaces
+// repeat the repository name. Unknown absolute roots cannot establish a file.
+function relative(file: string | undefined) {
+  if (typeof file !== 'string') return;
+  const path = file
+    .slice(0, 1024)
+    .replaceAll('\\', '/')
+    .replace(
+      /^(?:file:\/\/)?(?:[a-z]:)?\/(?:.*\/)?(?:_work|work|a)\/([^/]+)\/\1\//i,
+      '',
+    )
+    .replace(/^\.\//, '')
+    .replace(/[:(]\d+(?:[:,]\d+)?\)?$/, '');
+  if (
+    !path ||
+    path === '.github' ||
+    /^(?:[a-z]:|\/|~\/)|(?:^|\/)(?:\.\.?|_temp)(?:\/|$)/i.test(path)
+  )
+    return;
+  return path;
+}
+function stable(text: string) {
+  return text
+    .replace(/\b\d{4}-\d\d-\d\d[T ][\d:.+-]+Z?|\b\d\d:\d\d:\d\d(?:\.\d+)?/g, '')
+    .replace(/(?:[A-Za-z]:)?[^\s:/\\]*[/\\][^\s:]*/g, '<path>')
+    .replace(/\b(?:[a-f0-9]{7,64}|[a-f0-9-]{36})\b/gi, '#')
+    .replace(
+      /(?:\b(?:id|run|job|line|column|pid)[ :=#-]*\d+|:\d+(?::\d+)?|#\d+)/gi,
+      '#',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+export function signature(step: string, lines: (string | Diagnostic)[]) {
+  let fallback: string | undefined;
+  for (const item of lines.slice(0, 100)) {
+    const raw = typeof item === 'string' ? item : item?.message;
     if (typeof raw !== 'string') continue;
     const line = raw
       .slice(0, 1024)
       .replace(/\p{Cc}\[[\d;]*m/gu, '')
+      .trim()
+      .replace(
+        /^(?:\d{4}-\d\d-\d\d[T ][\d:.+-]+Z?\s+|\d\d:\d\d:\d\d(?:\.\d+)?\s+)?(?:##\[error\])?/i,
+        '',
+      )
       .trim();
+    if (
+      /^(?:error:?\s*)?(?:\S+\s+){0,10}(?:failed|exited|finished|completed)(?: with| returning)? (?:an? )?(?:exit )?(?:code|status)[: ]*-?\d+(?:[.!]|:.*)?$/i.test(
+        line,
+      ) &&
+      /^(?:error:?\s*)?(?:(?:ELIFECYCLE|the)\s+)?(?:command|process|docker|script|step|job|operation|action|run)\b/i.test(
+        line,
+      )
+    )
+      continue;
     const kind = /out of memory|heap limit|oomkilled/i.test(line)
       ? 'out-of-memory'
       : /no space left on device|enospc|disk full/i.test(line)
@@ -23,29 +78,40 @@ export function signature(step: string, lines: string[]) {
     // Discard wrapper diagnostics before normalizing executable paths.
     // The command and its exit status give no cause for a shared failure.
     if (
-      /^(?:##\[error\])?(?:error:?\s*)?(?:(?:ELIFECYCLE|the)\s+)?(?:process(?: ['"].*?['"])?|command|script|step|operation|job|action|run) (?:completed|failed|finished|exited|was terminated)(?: with| returning)? (?:an? )?(?:exit )?(?:code|status)[: ]*-?\d+(?:[.!]|:.*)?$/i.test(
-        line.replace(/^.*?##\[error\]/i, ''),
+      /^(?:error:?\s*)?(?:(?:ELIFECYCLE|the)\s+)?(?:docker )?(?:process(?: ['"].*?['"])?|command|script|step|operation|job|action|run)(?: (?:'[^']*'|"[^"]*"|\S+))? (?:completed|failed|finished|exited|was terminated)(?: with| returning)? (?:an? )?(?:exit )?(?:code|status)[: ]*-?\d+(?:[.!]|:.*)?$/i.test(
+        line,
       ) ||
-      /^(?:##\[error\])?(?:the )?(?:operation|job|run|workflow|step) (?:was |is )?cancel(?:l)?ed[.!]?$/i.test(
+      /^(?:the )?(?:operation|job|run|workflow|step) (?:was |is )?cancel(?:l)?ed[.!]?$/i.test(
         line,
       )
     )
       continue;
     if (kind) return kind + '-' + digest(step.slice(0, 160));
-    const normalized = line
-      .replace(/^(?:[0-9T:.Z-]+ )?##\[error\]/i, '')
-      .replace(
-        /\b\d{4}-\d\d-\d\d[T ][\d:.+-]+Z?|\b\d\d:\d\d:\d\d(?:\.\d+)?/g,
-        '',
+    const note = typeof item === 'string' ? undefined : item;
+    const file =
+      relative(note?.path) ??
+      relative(
+        /(?:^|\s)([^\s()]+\.[a-z][\w.-]{0,15})(?:[:(]\d+|[\s)]|$)/i.exec(
+          line,
+        )?.[1],
+      );
+    // Capture explicit test names without treating a generic message or an
+    // error number as a title. Locations never enter storage in plaintext.
+    const named =
+      note?.title ??
+      /\b(?:test|spec|case)\s+(?:name:\s*)?['"]([^'"]{1,256})['"]/i.exec(
+        line,
+      )?.[1];
+    const title =
+      typeof named === 'string' &&
+      !/^(?:error|failure|failed|warning|test failed|[a-z]{1,6}\d+)$/i.test(
+        named.trim(),
       )
-      .replace(/(?:[A-Za-z]:)?[^\s:/\\]*[/\\][^\s:]*/g, '<path>')
-      .replace(/\b(?:[a-f0-9]{7,64}|[a-f0-9-]{36})\b/gi, '#')
-      .replace(
-        /(?:\b(?:id|run|job|line|column|pid)[ :=#-]*\d+|:\d+(?::\d+)?|#\d+)/gi,
-        '#',
-      )
-      .replace(/\s+/g, ' ')
-      .trim();
+        ? stable(named.slice(0, 256))
+        : undefined;
+    if (!file && !title) continue;
+    const code = /\b[A-Z]{1,6}\d{3,6}\b/.exec(line)?.[0];
+    const normalized = stable(line);
     if (
       !normalized ||
       /^(?:error:?\s*)?(?:(?:process|command) )?(?:completed |failed |exited )?(?:with )?(?:exit )?(?:code|status)[: ]*\d+[.!]?$/i.test(
@@ -57,9 +123,11 @@ export function signature(step: string, lines: string[]) {
     )
       continue;
     if (/[a-z]{3}/i.test(normalized))
-      return (
-        'error-' + digest(JSON.stringify([step.slice(0, 160), normalized]))
-      );
+      fallback ??=
+        'error-' +
+        digest(
+          JSON.stringify([step.slice(0, 160), file, title, code, normalized]),
+        );
   }
-  return undefined;
+  return fallback;
 }

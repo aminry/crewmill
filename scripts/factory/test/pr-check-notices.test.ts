@@ -263,6 +263,7 @@ function fixture() {
         path: `.github/workflows/${event.workflow}`,
         status: event.status,
         conclusion: event.conclusion,
+        created_at: new Date(Date.now() - 120000).toISOString(),
         run_attempt: event.attempt,
         event: 'pull_request',
         head_sha: event.runHead,

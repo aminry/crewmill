@@ -512,9 +512,7 @@ function prView(key: string, subject: Subject): PrView {
   return {
     key,
     n: subject.id,
-    title:
-      (fields.checks_held ? 'Checks held - ' : '') +
-      (subject.title ?? `PR ${subject.id}`),
+    title: subject.title ?? `PR ${subject.id}`,
     role: subject.role ?? '',
     state: subject.state ?? 'draft',
     since: subject.since,

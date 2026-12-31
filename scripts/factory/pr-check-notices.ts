@@ -19,7 +19,6 @@ import {
   mayHaveHitItsLimit,
 } from './ci-jobs.ts';
 import { observeFailure, maintainFaults } from './shared-checks.ts';
-import { resumeChecks } from './check-request.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import { readTierCache } from './review-tier-cache.ts';
@@ -170,7 +169,6 @@ interface WorkflowRun {
   id: number;
   path?: string;
   created_at?: string;
-  run_started_at?: string;
   run_attempt: number;
   event: string;
   head_sha: string;
@@ -182,6 +180,7 @@ interface WorkflowRun {
 }
 
 interface Job {
+  run_id?: number;
   id?: number;
   name: string;
   status: string;
@@ -1432,6 +1431,8 @@ export function prCheckNotices(deps: Deps): boolean {
           );
         }
       }
+      const owners = new Map<number, string>();
+      const successes: { id: number; name: string; at: number }[] = [];
       const open = new Set(
         pulls.map((pull) => `${config.repo}#${pull.number}`),
       );
@@ -1484,6 +1485,7 @@ export function prCheckNotices(deps: Deps): boolean {
           Boolean(config.isQueueDraft?.(pull.headRefName))
         )
           continue;
+        owners.set(pull.number, owner);
         const subject = `${config.repo}#${pull.number}`;
         const delivered = deliveries[subject];
         const previous =
@@ -1654,6 +1656,17 @@ export function prCheckNotices(deps: Deps): boolean {
                 check.workflow,
                 true,
               );
+          for (const job of notice?.jobs ?? []) {
+            const at = Date.parse(job.completed_at ?? '');
+            if (
+              job.id &&
+              validId(job.id) &&
+              job.conclusion === 'success' &&
+              at <= now &&
+              at > now - 86400000
+            )
+              successes.push({ id: job.id, name: job.name, at });
+          }
           const label = byChecks ? requiredChecksLabel : config.label;
           // Keep only this head's listed runs, so the record stays bounded.
           const listed = workflowRuns.runs
@@ -1670,7 +1683,7 @@ export function prCheckNotices(deps: Deps): boolean {
           const askAgain = unfinished && unfinished !== check.unfinished;
           if (
             !notice &&
-            !check.evidence &&
+            (!check.evidence || observations >= 3) &&
             !askAgain &&
             !inspectConflict &&
             !retry?.cancelNoticePending
@@ -1903,7 +1916,8 @@ export function prCheckNotices(deps: Deps): boolean {
                 ? {
                     id,
                     name: failed,
-                    runStart: run?.run_started_at ?? run?.created_at,
+                    // A rerun keeps the triggering commit and creation time.
+                    runStart: run?.created_at,
                     failures:
                       check.evidence?.id === id ? check.evidence.failures : 0,
                   }
@@ -1949,14 +1963,20 @@ export function prCheckNotices(deps: Deps): boolean {
                           .slice(-65536)
                           .split('\n')
                           .filter((line) =>
-                            /##\[error\]|fatal error:|out of memory|enospc|runner lost communication|no space left on device/i.test(
+                            /##\[error\]|\bFAIL\s|\b[A-Z]{1,6}\d{3,6}\b|fatal error:|out of memory|heap limit|oomkilled|enospc|disk full|runner lost communication|lost communication with the (?:hosted )?runner|no space left on device/i.test(
                               line,
                             ),
                           )
                           .slice(-20);
                       },
                       branch,
-                      runStart: candidate.runStart,
+                      runStart:
+                        candidate.runStart ??
+                        (validId(proof.run_id ?? 0)
+                          ? api<{ created_at?: string }>(
+                              'actions/runs/' + proof.run_id,
+                            ).created_at
+                          : undefined),
                       job: proof,
                       now,
                     });
@@ -2167,12 +2187,13 @@ export function prCheckNotices(deps: Deps): boolean {
       if (deps.paths) {
         try {
           maintainFaults({
+            owners,
+            successes,
             branch,
             root: deps.paths.root,
             repo: config.repo,
             now,
             api,
-            settings: project ? settings : null,
             lead: (message) => deps.notifyLead?.(message) === true,
             tell,
           });
@@ -2182,13 +2203,6 @@ export function prCheckNotices(deps: Deps): boolean {
           );
         }
       }
-      // A failed fix lookup or lead delivery must not strand other releases.
-      if (project && settings && deps.paths)
-        try {
-          resumeChecks(deps.paths, deps.run, api, settings, now, tell);
-        } catch {
-          deps.out('pr-check-notices: could not resume a held request');
-        }
       // The contract runs' results on each factory head, from the
       // installation's own state (issue 190).
       if (config.repo === FACTORY.repo && deps.contracts)

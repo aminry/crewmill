@@ -335,28 +335,28 @@ Until the requested checks passed, `crewmill review` refuses a builder's request
 ### Shared check failures
 
 The notice pass looks back 24 hours for the same failed job, step and normalized diagnostic on different owners' pull requests against one base revision.
+Named resource failures and runner disconnects can match across files.
+Other errors need a repository-relative file or test title.
+The digest includes that location and the diagnostic or error code, omitting runner paths, temporary names, line numbers, times and IDs.
 It ignores a bare exit code, incomplete evidence, shared commits and overlapping paths.
 It reports the job, signature, affected pulls and job minutes once to the lead and tells their owners.
-The watcher looks up the default branch tip at the workflow start time because GitHub can retain an older base revision in the pull request response.
+The watcher looks up the default branch tip at the workflow creation time, including on retries because GitHub can retain an older base revision in the pull request response.
 A landing starts a fresh comparison for new faults.
-An already open match keeps its original alert, expiry and fix exemption when the base moves.
-
-With `checks.request.holdSharedFailures: true` the command saves a request for the affected batch and shows the hold in status and the dashboard.
-The default is notification only.
-An unmarked hold expires after two hours and alerts the lead.
-The lead runs `crewmill-task shared-check <id> pr:N` to exempt the fix and wait for its merge, or `crewmill-task shared-check <id> dismiss` to release a false match.
-The notice pass starts at most one eligible request per pass through the usual label or dispatch route.
-An owner whose head lacks the landed fix hears to merge the base before asking again.
-Holds do not alter check results or queue eligibility.
+An open match keeps its alert and marked fix across revisions.
+The alert includes the number of successful jobs with the same name observed since the first failure.
+The lead runs `crewmill-task shared-check <id> pr:N` to mark a fix or `crewmill-task shared-check <id> dismiss` to dismiss the diagnosis.
+After the fix merges into the default branch, the watcher tells the current owners of affected open pulls once to merge that branch.
+A separate 24-hour record rejects late evidence across base changes after a merge or dismissal.
+Check requests continue through their ordinary route.
 
 The detector examines up to three failed jobs per pass.
 The delivery record carries the job identity to the next pass if the budget runs out and permits at most three attempts after API read errors, independent of the ordinary owner notice.
-Each reads at most the Actions job, one annotation page, one bounded log, one commit at run start, one changed-file page and one commit page.
+Each reads at most the Actions job, one annotation page, one bounded log, one commit at run creation, one changed-file page and one commit page.
+A check identified by job ID may need one workflow run read for its creation time.
 A missing or incomplete list, a log without a diagnostic or an unreadable API response leaves that observation out.
-The lead hears once if a marked fix cannot be read, while other releases continue.
-A request waits for each fix that landed during its hold, including fixes for later faults in the same requested suite.
-The watcher also reads up to three marked fixes per repository and one held pull request with up to four comparisons before starting a request.
-It uses the existing notice lock to serialize releases and stores signatures and hashed file names privately in the installation home.
+The lead hears once if a marked fix cannot be read, while the watcher continues checking other fixes.
+The watcher also reads up to three marked fixes per repository.
+It uses the existing notice lock to serialize notices and stores signatures and hashed file names privately in the installation home.
 
 ### Wait for the pull request checks
 

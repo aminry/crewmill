@@ -187,12 +187,6 @@ function position(
       };
     if (changes || pr.state === 'changes')
       return { lane: 'In review', reason: 'Changes requested', since: at };
-    if (fields.checks_held)
-      return {
-        lane: 'In review',
-        reason: 'Checks held for shared failure',
-        since: at,
-      };
     if (
       ['queued', 'in-train'].includes(pr.state ?? '') ||
       labels.includes('queued') ||

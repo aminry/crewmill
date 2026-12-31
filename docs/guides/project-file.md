@@ -122,7 +122,6 @@ checks:
   request:
     kind: label # or dispatch, with workflow: <file> in place of label
     label: run-heavy-checks
-    holdSharedFailures: false # true saves a request while the suite has a shared failure
     checks: [Heavy suite] # the check runs a request starts
     alsoRequired: [Draft checks] # cheap-stage checks that must still run on the requested head
     graceSeconds: 120 # how long those may take to appear (default 120)
@@ -134,8 +133,6 @@ checks:
 The session that owns the pull request (its builder, or a lead on its own pull request) runs `crewmill-task request-checks pr:<N>` once per review round, after its local checks, with everything committed and pushed.
 With `kind: label` the command removes the label if it is on and adds it again, so each new head gets a `labeled` event; the project's workflow runs the heavy jobs only on that event for that label, and a `synchronize` runs only the cheap stage.
 With `kind: dispatch` it dispatches the named workflow on the head branch with the inputs `sha` and `pr`.
-[Shared failures](../../scripts/factory/README.md#shared-check-failures) alert the lead by default.
-With `holdSharedFailures: true`, a repeated failure of one of the requested checks pauses the entire label or dispatch request, with an automatic two-hour limit until the lead names a fix.
 The command records the head it asked for in the factory's state and refuses a head already requested, unless a check never ran on it past the grace, when it asks again.
 It then waits up to `graceSeconds` for every `alsoRequired` and requested check to have a run on that head (a skipped or cancelled run does not count), and says which are missing if one never runs, or that it could not read them.
 

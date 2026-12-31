@@ -1,16 +1,12 @@
-// The notice pass owns detection and release. The task command consults the
-// same private file while recording the owner's request under the log lock.
-import { digest, signature } from './check-signature.ts';
+import { digest, signature, type Diagnostic } from './check-signature.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { withLock } from './lock.ts';
 import { writePrivate } from './seat-state.ts';
-import type { CheckRequestSettings } from './project-types.ts';
 
 // Treat every landing as a possible change to a transitive check input.
 // Only complete one-page listings can prove two patches independent.
 const day = 86400000;
-const holdMs = 2 * 3600000;
 const sha = /^[a-f0-9]{40}$/;
 interface Sample {
   pr: number;
@@ -31,17 +27,31 @@ interface Fault {
   opened?: number;
   fix?: number;
   dismissed?: boolean;
-  expired?: boolean;
-  landed?: string;
-  landedAt?: number;
+  landed?: number;
+  updated?: string[];
   unreadable?: number;
   lastRead?: number;
   told?: boolean;
-  warned?: boolean;
   builders?: string[];
 }
+// Small independent replay guards survive sample and proof collection.
+// The key deliberately excludes the base, since in-flight jobs can span
+// several base revisions before their evidence reaches the watch.
+interface Closure {
+  until: number;
+  through?: number;
+}
+const faultKey = (repo: string, check: string, key: string) =>
+  digest(JSON.stringify([repo, check, key]));
+function close(book: Book, f: Fault, now: number, through?: number) {
+  (book.closed ??= {})[faultKey(f.repo, f.check, f.key)] = {
+    until: now + day,
+    through,
+  };
+}
 interface Book {
-  cursor?: number;
+  passes?: Record<string, Record<string, number>>;
+  closed?: Record<string, Closure>;
   faults: Record<string, Fault>;
 }
 const file = (root: string) => join(root, 'shared-checks.json');
@@ -69,32 +79,8 @@ function unrelated(a: Sample, b: Sample) {
     !a.commits.some((commit) => b.commits.includes(commit))
   );
 }
-function active(f: Fault, now: number) {
-  return (
-    !!f.opened &&
-    !f.dismissed &&
-    !f.landed &&
-    !f.expired &&
-    (!!f.fix || now < f.opened + holdMs)
-  );
-}
-export function heldFor(
-  root: string,
-  repo: string,
-  pr: number,
-  settings: CheckRequestSettings,
-  now: number,
-) {
-  if (!settings.holdSharedFailures) return [];
-  return Object.entries(read(root).faults)
-    .filter(
-      ([, f]) =>
-        f.repo === repo &&
-        active(f, now) &&
-        f.fix !== pr &&
-        settings.checks.includes(f.check),
-    )
-    .map(([id]) => id);
+function active(f: Fault) {
+  return !!f.opened && !f.dismissed && !f.landed;
 }
 export function decideFault(
   root: string,
@@ -106,13 +92,17 @@ export function decideFault(
     const fault = book.faults[id];
     if (
       !fault ||
-      !active(fault, now) ||
+      !active(fault) ||
       (fix !== null && (!Number.isSafeInteger(fix) || fix < 1))
     )
       return false;
     delete fault.unreadable;
-    if (fix === null) fault.dismissed = true;
-    else fault.fix = fix;
+    if (fix === null) {
+      close(book, fault, now);
+      fault.dismissed = true;
+      fault.samples = [];
+      delete fault.builders;
+    } else fault.fix = fix;
     return true;
   });
 }
@@ -150,7 +140,7 @@ export function observeFailure(
       (s) => s.conclusion === 'cancelled' || s.conclusion === null,
     )?.name;
   const at = Date.parse(job.started_at ?? '');
-  const started = Date.parse(input.runStart ?? job.started_at ?? '');
+  const started = Date.parse(input.runStart ?? '');
   if (
     !step ||
     !job.id ||
@@ -161,14 +151,21 @@ export function observeFailure(
     !(at > now - day && at <= now)
   )
     return;
-  const notes = api<{ annotation_level: string; message: string }[]>(
+  const notes = api<(Diagnostic & { annotation_level: string })[]>(
     'check-runs/' + job.id + '/annotations?per_page=100',
   );
   const key = signature(
     step,
-    notes.filter((n) => n.annotation_level === 'failure').map((n) => n.message),
+    notes.filter((n) => n.annotation_level === 'failure'),
   );
-  const evidence = key ?? signature(step, input.log?.(job.id) ?? []);
+  // A package manager can annotate only its wrapper. Prefer the
+  // named cause in the bounded log over an unclassified annotation.
+  const fromLog =
+    !key || key.startsWith('error-')
+      ? signature(step, input.log?.(job.id) ?? [])
+      : undefined;
+  const evidence =
+    fromLog && !fromLog.startsWith('error-') ? fromLog : (key ?? fromLog);
   if (!evidence) return;
   // The PR payload can keep an old base after a landing. Use the same
   // default-branch history at run start for the watcher and the replay.
@@ -221,14 +218,22 @@ export function observeFailure(
   // transitive inputs outside the directories that name the failed job.
   const id = digest(JSON.stringify([repo, base, job.name, evidence]));
   change(root, (book) => {
+    const key = faultKey(repo, job.name, evidence);
+    const closed = book.closed?.[key];
+    if (
+      closed &&
+      closed.until > now &&
+      (closed.through === undefined || started <= closed.through)
+    )
+      return;
     // A new base starts a new comparison, but cannot revoke an open
-    // incident's fix exemption or redeliver its alert.
+    // incident's fix marker or redeliver its alert.
     const ongoing = Object.values(book.faults).find(
       (f) =>
         f.repo === repo &&
         f.check === job.name &&
         f.key === evidence &&
-        active(f, now),
+        active(f),
     );
     const fault =
       ongoing ??
@@ -238,7 +243,7 @@ export function observeFailure(
         key: evidence,
         samples: [],
       });
-    if (fault.landed || fault.dismissed || fault.expired) return;
+    if (fault.landed || fault.dismissed) return;
     if (fault.samples.some((s) => s.job === sample.job)) return;
     fault.samples = fault.samples.filter((s) => s.at > now - day).slice(-99);
     if (!fault.opened && fault.samples.some((s) => unrelated(s, sample)))
@@ -253,16 +258,35 @@ export interface SharedPass {
   repo: string;
   api: ReadGitHub;
   now: number;
-  settings: CheckRequestSettings | null;
+  owners?: ReadonlyMap<number, string>;
+  successes?: { id: number; name: string; at: number }[];
   lead: (text: string) => boolean;
   tell: (owner: string, text: string) => boolean;
 }
 export function maintainFaults(pass: SharedPass) {
-  const { root, repo, now, settings, lead, tell, api } = pass;
-  const all = Object.entries(read(root).faults);
-  const marked = all.filter(
-    ([, f]) => f.repo === repo && f.fix && active(f, now),
+  const { root, repo, now, lead, tell, api } = pass;
+  // Count only successes already visible to the watcher. Job IDs
+  // deduplicate retries of a delivery without a second GitHub query.
+  const successes = pass.successes ?? [];
+  if (successes.length)
+    change(root, (b) => {
+      const seen = ((b.passes ??= {})[repo] ??= {});
+      for (const job of successes)
+        seen[digest(job.name) + ':' + job.id] = job.at;
+      for (const [key, at] of Object.entries(seen))
+        if (at <= now - day) delete seen[key];
+    });
+  const book = read(root);
+  const closed = Object.entries(book.closed ?? {}).filter(
+    ([, c]) => c.until <= now,
   );
+  if (closed.length)
+    change(root, (b) => {
+      for (const [id] of closed)
+        if (b.closed?.[id] && b.closed[id].until <= now) delete b.closed[id];
+    });
+  const all = Object.entries(book.faults);
+  const marked = all.filter(([, f]) => f.repo === repo && f.fix && active(f));
   // Rotate using actual attempts. A two-minute interval must work even
   // with four fixes, one of which returns 404 indefinitely.
   const due = new Set(
@@ -277,17 +301,59 @@ export function maintainFaults(pass: SharedPass) {
     });
   for (const [id, f] of all) {
     if (f.repo !== repo) continue;
-    // Keep landed SHAs for requests delayed by another marked fault.
-    if (f.landed) continue;
-    if (!f.opened || f.dismissed || f.expired) {
-      if (f.samples.every((s) => s.at <= now - day) && (!f.expired || f.warned))
+    if (f.landed) {
+      const owners = new Map<string, Set<number>>();
+      for (const { pr } of f.samples) {
+        const owner = pass.owners?.get(pr);
+        if (!owner || pr === f.fix) continue;
+        const pulls = owners.get(owner) ?? new Set<number>();
+        pulls.add(pr);
+        owners.set(owner, pulls);
+      }
+      for (const [owner, pulls] of owners) {
+        if (f.updated?.includes(owner)) continue;
+        if (
+          tell(
+            owner,
+            'Shared failure ' +
+              id +
+              ' in ' +
+              repo +
+              ' was fixed by pr:' +
+              f.fix +
+              '. Merge ' +
+              pass.branch +
+              ' into ' +
+              [...pulls].map((pr) => 'pr:' + pr).join(', ') +
+              '.',
+          )
+        ) {
+          change(root, (b) => {
+            (b.faults[id]!.updated ??= []).push(owner);
+          });
+        }
+      }
+      if (
+        [...owners.keys()].every((owner) => f.updated?.includes(owner)) ||
+        now - f.landed >= day
+      )
         change(root, (b) => {
           delete b.faults[id];
         });
       continue;
     }
-    const held =
-      settings?.holdSharedFailures && settings.checks.includes(f.check);
+    if (!f.opened || f.dismissed) {
+      if (f.samples.every((s) => s.at <= now - day))
+        change(root, (b) => {
+          delete b.faults[id];
+        });
+      continue;
+    }
+    const first = Math.min(...f.samples.map((s) => s.at));
+    const prefix = digest(f.check) + ':';
+    const passed = Object.entries(book.passes?.[repo] ?? {}).filter(
+      ([key, at]) => key.startsWith(prefix) && at >= first,
+    ).length;
     const prs = [...new Set(f.samples.map((s) => 'pr:' + s.pr))].join(', ');
     const minutes = Math.ceil(
       f.samples.reduce((total, s) => total + s.minutes, 0),
@@ -310,13 +376,13 @@ export function maintainFaults(pass: SharedPass) {
           ' (' +
           minutes +
           (minutes === 1 ? ' job minute). ' : ' job minutes). ') +
-          (held
-            ? 'Mark the fix with crewmill-task shared-check ' +
-              id +
-              ' pr:N or dismiss with crewmill-task shared-check ' +
-              id +
-              ' dismiss.'
-            : 'Requests are unaffected.'),
+          passed +
+          (passed === 1 ? ' observed pass' : ' observed passes') +
+          ' since the first failure. Mark the fix with crewmill-task shared-check ' +
+          id +
+          ' pr:N or dismiss with crewmill-task shared-check ' +
+          id +
+          ' dismiss.',
       )
     )
       change(root, (b) => {
@@ -337,23 +403,13 @@ export function maintainFaults(pass: SharedPass) {
           (b.faults[id]!.builders ??= []).push(owner);
         });
     }
-    if (!f.fix && !active(f, now)) {
-      const warned =
-        !held ||
-        lead(summary + ' expired after two hours. Held requests can start.');
-      change(root, (b) => {
-        const current = b.faults[id]!;
-        if (!current.fix && warned) {
-          current.expired = true;
-          current.warned = true;
-        }
-      });
-    } else if (f.fix && due.has(id)) {
+    if (f.fix && due.has(id)) {
       let fix;
       try {
         fix = api<{
           state?: string;
           merged: boolean;
+          merged_at?: string;
           merge_commit_sha: string;
           base: { ref: string };
         }>('pulls/' + f.fix);
@@ -364,7 +420,7 @@ export function maintainFaults(pass: SharedPass) {
             summary +
               ' cannot read pr:' +
               f.fix +
-              '. Verify its number, mark a different fix or dismiss the hold.',
+              '. Verify its number, mark a different fix or dismiss the fault.',
           )
         )
           change(root, (b) => {
@@ -385,7 +441,7 @@ export function maintainFaults(pass: SharedPass) {
             summary +
               ' fix ' +
               reason +
-              '. Choose a fix for the default branch or dismiss the hold.',
+              '. Choose a fix for the default branch or dismiss the fault.',
           )
         )
           change(root, (b) => {
@@ -402,71 +458,16 @@ export function maintainFaults(pass: SharedPass) {
         change(root, (b) => {
           const current = b.faults[id]!;
           if (current.fix === f.fix) {
-            current.landed = fix.merge_commit_sha;
-            current.landedAt = now;
-            current.samples = [];
-            delete current.builders;
+            const mergedOn = Date.parse(fix.merged_at ?? '');
+            close(
+              b,
+              current,
+              now,
+              Number.isFinite(mergedOn) && mergedOn <= now ? mergedOn : now,
+            );
+            current.landed = now;
           }
         });
     }
   }
-}
-// A later fault can open and land while an earlier fix still holds a PR.
-// Keep its compact proof until the last intersecting intent has drained.
-export interface HeldRequest {
-  ids: string[];
-  since: number;
-  head: string;
-  owner: string;
-  by: string;
-  retryAt?: unknown;
-}
-export function releasePlan(
-  root: string,
-  repo: string,
-  requests: { pr: number; held: HeldRequest }[],
-  settings: CheckRequestSettings,
-  now: number,
-) {
-  const { faults, cursor } = read(root);
-  const referenced = new Set<string>();
-  const queue = requests
-    .map(({ pr, held }) => {
-      const fixes = new Set<string>();
-      let blocked = false;
-      for (const [id, f] of Object.entries(faults)) {
-        if (f.repo !== repo || f.fix === pr) continue;
-        if (
-          f.landed &&
-          (held.ids.includes(id) ||
-            ((f.landedAt ?? 0) >= held.since &&
-              settings.checks.includes(f.check)))
-        ) {
-          referenced.add(id);
-          fixes.add(f.landed);
-        }
-        if (
-          settings.holdSharedFailures &&
-          settings.checks.includes(f.check) &&
-          active(f, now)
-        )
-          blocked = true;
-      }
-      return { pr, held, blocked, fixes: [...fixes] };
-    })
-    .filter((p) => !p.blocked)
-    .sort((a, b) => a.pr - b.pr);
-  const unused = Object.entries(faults).filter(
-    ([id, f]) => f.repo === repo && f.landed && !referenced.has(id),
-  );
-  // Advance after the actual candidate, independent of the watch interval.
-  // A missing owner or an inaccessible head cannot starve the next PR.
-  const chosen = queue.find((p) => p.pr > (cursor ?? 0)) ?? queue[0];
-  if (unused.length || queue.length > 1)
-    change(root, (book) => {
-      for (const [id, f] of unused)
-        if (book.faults[id]?.landed === f.landed) delete book.faults[id];
-      if (chosen) book.cursor = chosen.pr;
-    });
-  return chosen;
 }

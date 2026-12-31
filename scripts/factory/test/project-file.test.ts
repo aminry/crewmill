@@ -2044,7 +2044,6 @@ test('loads a label check request with its required checks', () => {
       checks: ['Heavy suite'],
       alsoRequired: ['Draft checks'],
       graceSeconds: 60,
-      holdSharedFailures: true,
       sourcePaths: [{ source: '^(?:apps|packages)/.+\\.tsx?$', flags: '' }],
     },
   };

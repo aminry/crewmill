@@ -2542,41 +2542,6 @@ describe('a landing that deletes or renames source files', () => {
     expect(asked()).toEqual({});
   });
 
-  test('a shared fault defers a base recheck, warns when overdue, and retries after dismissal or for the fix', () => {
-    for (const exempt of [false, true]) {
-      const { world, history, queue, paths, notice } = recheck();
-      history.land(landedAt, moveCart);
-      const opted = { ...settings, holdSharedFailures: true };
-      const atMs = Date.parse(at);
-      const file = join(paths.root, 'shared-checks.json');
-      const book = {
-        faults: {
-          a: {
-            repo: PRODUCT.repo,
-            check: settings.checks[0],
-            opened: atMs - 1,
-            samples: [],
-            fix: 7,
-            dismissed: false,
-          },
-        },
-      };
-      writeFileSync(file, JSON.stringify(book));
-      queue(at, opted);
-      expect(world.writes).toEqual([]);
-      queue(new Date(atMs + 1800001).toISOString(), opted);
-      expect(notice).toHaveBeenCalledWith(
-        null,
-        expect.stringContaining('30 minutes: checks held for shared failure'),
-      );
-      if (exempt) book.faults.a.fix = world.pull.number;
-      else book.faults.a.dismissed = true;
-      writeFileSync(file, JSON.stringify(book));
-      queue(new Date(atMs + 1860000).toISOString(), opted);
-      expect(world.writes).toEqual([labelled]);
-    }
-  });
-
   test('an ask GitHub refuses is logged, not recorded, and made again on the next pass', () => {
     const { world, history, queue, out, asked } = recheck();
     history.land(landedAt, moveCart);

@@ -145,6 +145,7 @@ function fixture(settings: CheckRequestSettings | null = label) {
           id: one.id,
           path: '.github/workflows/draft-checks.yml',
           created_at: began,
+          run_started_at: new Date(Date.parse(began) + 45000).toISOString(),
           run_attempt: one.attempt ?? 1,
           event: one.event ?? 'pull_request',
           status: one.status ?? 'completed',
@@ -982,6 +983,7 @@ test('a requested workflow job outside the built-in list uses the base at run st
   const paths = w.evidenceRoot();
   mkdirSync(paths.root, { recursive: true });
   const red = requested(73, 'failure');
+  red.attempt = 2;
   red.jobs = [
     {
       ...job('Heavy suite', 'failure'),

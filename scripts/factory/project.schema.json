@@ -1516,7 +1516,6 @@
               "minimum": 0,
               "maximum": 3600
             },
-            "holdSharedFailures": { "type": "boolean" },
             "sourcePaths": {
               "description": "The project's source files: a landing on the base that deletes or renames one asks the requested checks again on each approved head they last passed on before it, before it is queued. Absent: no such re-check.",
               "type": "array",

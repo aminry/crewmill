@@ -753,8 +753,6 @@ export interface CheckRequestSettings {
   alsoRequired?: string[];
   /** How long after a request the `alsoRequired` checks may take to appear (default 120). */
   graceSeconds?: number;
-  /** Save requests for a known shared failure until the lead releases them. Defaults to false. */
-  holdSharedFailures?: boolean;
   /**
    * The project's source files: a landing on the base that deletes or renames
    * one asks `checks` again on each approved head they last passed on before

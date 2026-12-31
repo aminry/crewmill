@@ -4,7 +4,6 @@ import { rosterPath } from '../seat-state.ts';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
-  resumeChecks,
   checkRequestFacts,
   checksWait,
   missingRequired,
@@ -21,10 +20,8 @@ import { current, record } from '../state.ts';
 import { run as task } from '../task-main.ts';
 
 import {
-  releasePlan,
   observeFailure,
   maintainFaults,
-  heldFor,
   decideFault,
   type ReadGitHub,
 } from '../shared-checks.ts';
@@ -1245,11 +1242,10 @@ test('a failed prerequisite before a light success links the failed run on retry
 });
 
 const when = Date.parse('2026-12-23T08:00:00.000Z');
-const heavy = { ...label, holdSharedFailures: true };
 const oom =
   'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory';
-function scenario(retry = false) {
-  const world = retry ? staleMissingHead() : fixture();
+function scenario() {
+  const world = fixture();
   const leads: string[] = [];
   const builders: string[] = [];
   const { root } = world.paths;
@@ -1263,10 +1259,12 @@ function scenario(retry = false) {
     owner = 'seat' + pr,
     tip = base,
     landedAt = when - 50000,
+    note?: { path?: string; title?: string },
+    created = when - 30000,
   ) {
     const api: ReadGitHub = <T>(url: string) => {
       if (url.startsWith('check-runs/'))
-        return [{ annotation_level: 'failure', message }] as T;
+        return [{ annotation_level: 'failure', message, ...note }] as T;
       if (url.startsWith('commits?sha='))
         return [
           {
@@ -1283,29 +1281,30 @@ function scenario(retry = false) {
       owner,
       head: String(pr).repeat(40),
       branch: PRODUCT.base,
-      now: when,
+      runStart: new Date(created).toISOString(),
+      now: Math.max(when, created + 30000),
       job: {
         name: 'Heavy suite',
         id: pr,
         conclusion: 'failure',
         steps: [{ name: 'Compile', conclusion: 'failure' }],
-        started_at: new Date(when - 30000).toISOString(),
+        started_at: new Date(created).toISOString(),
         completed_at: new Date(when).toISOString(),
       },
     });
   }
-  const pass = (
-    now = when,
-    merged = false,
-    settings: CheckRequestSettings | null = heavy,
-    broken = 0,
-  ) =>
+  const pass = (now = when, merged = false, broken = 0, open = [1, 2]) =>
     maintainFaults({
       branch: PRODUCT.base,
+      owners: new Map(open.map((pr) => [pr, 'seat' + pr])),
+      successes: [
+        { id: 8, name: 'Heavy suite', at: when - 500 },
+        { id: 8, name: 'Heavy suite', at: when - 500 },
+        { id: 7, name: 'Other', at: when - 500 },
+      ],
       root,
       repo,
       now,
-      settings,
       api: <T>(url: string) => {
         if (url === 'pulls/' + broken) throw new Error('unreadable');
         return {
@@ -1317,37 +1316,17 @@ function scenario(retry = false) {
       lead: (m) => !!leads.push(m),
       tell: (_, m) => !!builders.push(m),
     });
-  const holds = (pr = 4601, at = when) => heldFor(root, repo, pr, heavy, at);
-  const release = (contains = true) => {
-    const run: Runner = (_, args) => {
-      world.calls.push(args);
-      if (args.includes('repos/' + repo + '/pulls/4601'))
-        return ok({
-          number: 4601,
-          state: 'open',
-          body:
-            '<!-- factory-owner: ' +
-            session +
-            ' -->\n<!-- factory-owner-role: ' +
-            role +
-            ' -->',
-          head: {
-            sha: head,
-            ref: role + '/issue-4566',
-            repo: { full_name: repo },
-          },
-          labels: [],
-        });
-      return ok([]);
-    };
-    resumeChecks(
-      world.paths,
-      run,
-      <T>() => ({ status: contains ? 'ahead' : 'diverged' }) as T,
-      heavy,
-      when + 999,
-      (_, text) => !!builders.push(text),
-    );
+  const faults = () =>
+    JSON.parse(readFileSync(join(root, 'shared-checks.json'), 'utf8')).faults;
+  const ids = () => {
+    const state = faults() as Record<
+      string,
+      { opened?: number; dismissed?: boolean; landed?: number }
+    >;
+    return Object.keys(state).filter((id) => {
+      const f = state[id]!;
+      return f.opened && !f.dismissed && !f.landed;
+    });
   };
   return {
     ...world,
@@ -1355,14 +1334,13 @@ function scenario(retry = false) {
     leads,
     builders,
     pass,
-    holds,
-    release,
-    decide: (fix: number | null, id = holds()[0]!) =>
+    ids,
+    faults,
+    decide: (fix: number | null, id = ids()[0]!) =>
       decideFault(root, id, fix, when),
   };
 }
-
-test('independent heap failures alert once and save a third request without asking GitHub', () => {
+test('independent heap failures alert once with distinct observed passes and leave requests alone', () => {
   const w = scenario();
   w.fail(1);
   w.fail(2);
@@ -1370,17 +1348,34 @@ test('independent heap failures alert once and save a third request without aski
   w.pass();
   expect(w.leads).toHaveLength(1);
   expect(w.leads[0]).toContain('1 job minute');
+  expect(w.leads[0]).toContain('1 observed pass since');
   expect(w.leads[0]).not.toContain(oom);
   expect(w.builders).toHaveLength(2);
-  expect(w.ask(heavy)).toBe(0);
-  expect(w.out.join(' ')).toContain('held');
-  expect(writes(w.calls)).toEqual([]);
-  const fields = current(w.paths).subjects['pr:4601']!.fields;
-  expect(fields.checks_held).toBeTruthy();
-  expect(fields.checks_requested_head).toBeUndefined();
-  expect(w.decide(4601)).toBe(true);
-  expect(w.ask(heavy)).toBe(0);
+  expect(w.ask(label)).toBe(0);
   expect(writes(w.calls)).toHaveLength(1);
+  expect(w.decide(3)).toBe(true);
+  w.pass(when + 100, true);
+  w.pass(when + 200);
+  w.pass(when + 300);
+  expect(w.builders.filter((m) => m.includes('Merge'))).toHaveLength(2);
+  expect(w.builders.at(-1)).toContain('pr:3');
+  expect(w.builders.at(-1)).toContain(PRODUCT.base);
+
+  expect(w.leads).toHaveLength(1);
+});
+test('the landed fix reaches only owners of affected open pulls', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  expect(w.decide(4)).toBe(true);
+  w.pass(when + 100, true);
+  w.pass(when + 200, false, 0, [1, 3]);
+  w.pass(when + 300, false, 0, [1, 3]);
+  const notes = w.builders.filter((m) => m.includes('Merge'));
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toContain('pr:1');
+  expect(notes[0]).not.toContain('pr:2');
 });
 test.each(['different', 'stack', 'file', 'owner', 'exit', 'empty'])(
   'no shared fault for %s',
@@ -1402,47 +1397,19 @@ test.each(['different', 'stack', 'file', 'owner', 'exit', 'empty'])(
     );
     w.pass();
     expect(w.leads).toEqual([]);
-    expect(w.holds()).toEqual([]);
+    expect(w.ids()).toEqual([]);
   },
 );
-test.each(['dismiss', 'expire', 'land', 'behind'])('release on %s', (mode) => {
+test('a shared failure leaves the usual request writer available', () => {
   const w = scenario();
   w.fail(1);
   w.fail(2);
   w.pass();
-  expect(w.ask(heavy)).toBe(0);
-  if (mode === 'dismiss') expect(w.decide(null)).toBe(true);
-  else if (mode === 'expire') {
-    w.pass(when + 7200001);
-    expect(w.leads).toHaveLength(2);
-  } else {
-    expect(w.decide(3)).toBe(true);
-    expect(w.holds(3)).toEqual([]);
-    expect(w.holds()).toHaveLength(1);
-    w.pass(when + 500, true);
-  }
-  expect(w.holds()).toEqual([]);
-  w.release(mode !== 'behind');
-  w.release();
-  expect(writes(w.calls)).toHaveLength(mode === 'behind' ? 0 : 1);
-  if (mode === 'behind') expect(w.builders.at(-1)).toContain('Merge');
-  expect(current(w.paths).subjects['pr:4601']!.fields.checks_held).toBeFalsy();
-});
-test('a project without request settings still hears the diagnosis', () => {
-  const w = scenario();
-  w.fail(1);
-  w.fail(2);
-  w.pass(when, false, null);
   expect(w.leads).toHaveLength(1);
   expect(w.ask()).toBe(0);
   expect(writes(w.calls)).toHaveLength(1);
 });
-test('default is alert only and missing diagnostic data cannot open a hold', () => {
-  const w = scenario();
-  w.fail(1);
-  w.fail(2);
-  w.pass();
-  expect(heldFor(w.paths.root, PRODUCT.repo, 4601, label, when)).toEqual([]);
+test('a bare exit status supplies no diagnostic', () => {
   expect(signature('build', [])).toBeUndefined();
   expect(signature('build', ['exit code 137'])).toBeUndefined();
   expect(signature('build', ['No space left on device'])).not.toEqual(
@@ -1455,14 +1422,19 @@ test('default is alert only and missing diagnostic data cannot open a hold', () 
     signature('build', ['##[error]Process completed with exit code 1.']),
   ).toBeUndefined();
 });
-test('normalize locations and revisions without erasing distinct errors', () => {
-  expect(
+test('normalize workspace prefixes and revisions but retain the relative file', () => {
+  const left = signature('test', [
+    '12:34:12 /home/runner/work/app/app/src/cart.js:11:9 Error: invalid format 89abcdef',
+  ]);
+  expect(left).toBeDefined();
+  expect(left).toEqual(
     signature('test', [
-      '12:34:12 /tmp/a.js:11:9 Error: invalid format 89abcdef',
+      '01:01:01 /Users/runner/work/app/app/src/cart.js:14:9 Error: invalid format 01234567',
     ]),
-  ).toEqual(
+  );
+  expect(left).not.toEqual(
     signature('test', [
-      '01:01:01 /repo/b.js:14:9 Error: invalid format 01234567',
+      '01:01:01 /Users/runner/work/app/app/src/tax.js:14:9 Error: invalid format 01234567',
     ]),
   );
   expect(
@@ -1471,12 +1443,12 @@ test('normalize locations and revisions without erasing distinct errors', () => 
   expect(signature('test', ['ENOSPC'])).toMatch(/^disk-full/);
 });
 
-test('a builder cannot exempt a fix or dismiss a shared failure', () => {
+test('a builder cannot mark a fix or dismiss a shared failure', () => {
   const w = scenario();
   w.fail(1);
   w.fail(2);
   w.pass();
-  const id = w.holds()[0]!;
+  const id = w.ids()[0]!;
   const errors: string[] = [];
   writeFileSync(
     rosterPath(w.paths.root),
@@ -1505,23 +1477,23 @@ test('a builder cannot exempt a fix or dismiss a shared failure', () => {
       env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
     }),
   ).toBe(2);
-  expect(w.holds()).toHaveLength(1);
+  expect(w.faults()[id].fix).toBeUndefined();
   expect(
     task(['shared-check', id, 'pr:7'], {
       ...common,
       env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
     }),
   ).toBe(2);
-  expect(w.holds(7)).toHaveLength(1);
+  expect(w.faults()[id].fix).toBeUndefined();
   expect(errors.join(' ')).toContain('Only the current lead');
   expect(task(['shared-check', id, 'pr:7'], { ...common, env: leader })).toBe(
     0,
   );
-  expect(w.holds(7)).toEqual([]);
+  expect(w.faults()[id].fix).toBe(7);
   expect(
     task(['shared-check', id, 'dismiss'], { ...common, env: leader }),
   ).toBe(0);
-  expect(w.holds()).toEqual([]);
+  expect(w.ids()).toEqual([]);
 });
 test('a landing splits the history even for the same failure', () => {
   const w = scenario();
@@ -1529,7 +1501,7 @@ test('a landing splits the history even for the same failure', () => {
   w.fail(2, oom, undefined, undefined, undefined, 'c'.repeat(40));
   w.fail(3, oom, undefined, undefined, undefined, 'b'.repeat(40), when - 10000);
   w.pass();
-  expect(w.holds()).toEqual([]);
+  expect(w.ids()).toEqual([]);
   expect(w.leads).toEqual([]);
 });
 
@@ -1542,100 +1514,131 @@ test.each([
   expect(signature('Run', [line])).toBeUndefined();
   expect(signature('Run', [line, 'Out of memory'])).toMatch(/^out-of-memory/);
 });
-test('held pulls do not consume the release slot ahead of an eligible request', () => {
+test('a marked fault keeps its identity across a landing', () => {
   const w = scenario();
   w.fail(1);
   w.fail(2);
   w.pass();
-  expect(w.ask(heavy)).toBe(0);
-  expect(w.decide(4601)).toBe(true);
-  expect(
-    releasePlan(
-      w.paths.root,
-      PRODUCT.repo,
-      [8, 4601].map((pr) => ({
-        pr,
-        held: {
-          ids: [],
-          since: when,
-          head,
-          owner: session,
-          by: role + ':88f005b3',
-        },
-      })),
-      heavy,
-      when,
-    )?.pr,
-  ).toBe(4601);
-});
-test('a marked fault survives a landing without opening another hold on its fix', () => {
-  const w = scenario();
-  w.fail(1);
-  w.fail(2);
-  w.pass();
-  const ids = w.holds();
+  const ids = w.ids();
   expect(w.decide(7)).toBe(true);
   for (const pr of [3, 4])
     w.fail(pr, oom, undefined, undefined, undefined, 'c'.repeat(40));
   w.pass();
   expect(w.leads).toHaveLength(1);
-  expect(w.holds()).toEqual(ids);
-  expect(w.holds(7)).toEqual([]);
-});
-test('a held retry of a previously requested but missing check resumes exactly once', () => {
-  const w = scenario(true);
-  w.fail(1);
-  w.fail(2);
-  w.pass();
-  expect(w.ask(heavy)).toBe(0);
-  expect(w.out.at(-1)).toContain('held');
-  expect(w.decide(null)).toBe(true);
-  w.release();
-  w.release();
-  expect(writes(w.calls)).toHaveLength(1);
-});
-test('a later shared fault landing during a hold adds its own required merge proof', () => {
-  const w = scenario();
-  w.fail(1);
-  w.fail(2);
-  w.pass();
-  const earlier = w.holds()[0]!;
-  expect(w.ask(heavy)).toBe(0);
-  w.fail(3, 'no space left on device');
-  w.fail(4, 'no space left on device');
-  w.pass();
-  expect(w.holds()).toHaveLength(2);
-  const later = w.holds().find((id) => id !== earlier)!;
-  expect(w.decide(7, later)).toBe(true);
-  w.pass(when + 200, true);
-  expect(w.decide(null, earlier)).toBe(true);
-  w.release(false);
-  expect(writes(w.calls)).toEqual([]);
-  expect(w.builders.at(-1)).toContain('Merge');
-  w.release();
-  expect(
-    releasePlan(w.paths.root, PRODUCT.repo, [], heavy, when + 999),
-  ).toBeUndefined();
-  expect(
-    readFileSync(join(w.paths.root, 'shared-checks.json'), 'utf8'),
-  ).not.toContain(later);
+  expect(w.ids()).toEqual(ids);
 });
 test('an unreadable marked fix warns once and does not prevent a dismissal', () => {
   const w = scenario();
   w.fail(1);
   w.fail(2);
   w.pass();
-  const fault = w.holds()[0]!;
+  const fault = w.ids()[0]!;
   expect(w.decide(4601)).toBe(true);
   w.fail(3, 'no space left on device');
   w.fail(4, 'no space left on device');
-  w.pass(when + 10, false, heavy, 4601);
-  expect(w.ask(heavy)).toBe(0);
-  expect(w.decide(null)).toBe(true);
-  w.pass(when + 20, false, heavy, 4601);
+  w.pass(when + 10, false, 4601);
+  const other = w.ids().find((id) => id !== fault)!;
+  expect(w.decide(null, other)).toBe(true);
+  w.pass(when + 20, false, 4601);
   expect(
     w.leads.filter((m) => m.includes(fault) && m.includes('cannot read')),
   ).toHaveLength(1);
-  w.release();
-  expect(writes(w.calls)).toHaveLength(1);
+});
+
+test.each(['landed', 'other base', 'dismissed'])(
+  'late evidence on %s cannot recreate a closed fault',
+  (mode) => {
+    const w = scenario();
+    w.fail(1);
+    w.fail(2);
+    w.pass();
+    expect(w.decide(mode === 'dismissed' ? null : 7)).toBe(true);
+    w.pass(when + 1000, mode !== 'dismissed');
+    for (const pr of [3, 4])
+      w.fail(
+        pr,
+        oom,
+        undefined,
+        undefined,
+        undefined,
+        mode === 'landed' ? undefined : 'f'.repeat(40),
+      );
+    w.pass(when + 1100);
+    expect(w.leads).toHaveLength(1);
+    expect(w.ids()).toEqual([]);
+  },
+);
+test('a new post-merge run on a new base can expose a regression', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  w.decide(7);
+  w.pass(when + 1000, true);
+  for (const pr of [3, 4])
+    w.fail(
+      pr,
+      oom,
+      undefined,
+      undefined,
+      undefined,
+      'e'.repeat(40),
+      when + 1100,
+      undefined,
+      when + 1200,
+    );
+  w.pass(when + 30000);
+  expect(w.leads).toHaveLength(2);
+});
+test.each([
+  '2026-12-30T07:08:09.000Z ##[error]The operation was canceled.',
+  '##[error] ELIFECYCLE  Command failed with exit code 1.',
+  'Command "pnpm" exited with code 1',
+  'Docker run failed with exit code 1',
+])('a wrapper alone cannot open a fault: %s', (line) => {
+  expect(signature('Run', [line])).toBeUndefined();
+  expect(
+    signature('Run', [
+      { title: 'build suite', path: 'ci/build.ts', message: line },
+    ]),
+  ).toBeUndefined();
+  expect(signature('Run', [line, oom])).toMatch(/^out-of-memory/);
+  expect(
+    signature('Run', [{ message: line, path: 'ci/test.ts', title: 'Compile' }]),
+  ).toBeUndefined();
+});
+test('unnamed errors need a matching source or title, all held privately', () => {
+  const fail = (where: string) => signature('test', ['FAIL ' + where]);
+  expect(fail('src/a.test.ts')).toBeDefined();
+  expect(fail('src/a.test.ts')).not.toBe(fail('src/b.test.ts'));
+  const ts = (path: string) =>
+    signature('compile', [
+      { path, message: 'TS2322: number cannot be assigned' },
+    ]);
+  expect(ts('src/a.ts')).toBeDefined();
+  expect(ts('src/a.ts')).not.toBe(ts('src/b.ts'));
+  const timeout = (title: string) =>
+    signature('test', [{ title, message: 'Test timed out in 5000ms.' }]);
+  expect(timeout('checkout')).toBeDefined();
+  expect(timeout('checkout')).not.toBe(timeout('invoice'));
+  expect(signature('test', ['Test timed out in 5000ms.'])).toBeUndefined();
+  expect(
+    signature('test', ['error TS2322: incompatible types']),
+  ).toBeUndefined();
+  const w = scenario();
+  for (const pr of [1, 2])
+    w.fail(
+      pr,
+      'Test timed out in 5000ms.',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { path: 'src/order.test.ts', title: 'creates an invoice' },
+    );
+  w.pass();
+  expect(w.ids()).toHaveLength(1);
+  expect(w.leads[0]).not.toContain('invoice');
+  expect(w.leads[0]).not.toContain('.ts');
 });

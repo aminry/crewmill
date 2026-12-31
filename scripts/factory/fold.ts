@@ -830,9 +830,7 @@ export function applyEvent(
         // a pull request.
         const owner = subject.fields.owner;
         if (
-          (key === 'checks_held' ||
-            key === 'checks_requested_head' ||
-            key === 'checks_requested_at') &&
+          (key === 'checks_requested_head' || key === 'checks_requested_at') &&
           (kind !== 'pr' ||
             writer.type !== 'agent' ||
             !(

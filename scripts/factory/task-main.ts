@@ -1084,11 +1084,7 @@ export function run(argv: string[], io: Io): number {
         )
       )
         throw new Usage('No active shared failure with that id');
-      io.out(
-        'Updated shared failure ' +
-          first +
-          '. The check notice pass will resume eligible requests.',
-      );
+      io.out('Updated shared failure ' + first + '.');
       return 0;
     }
     if (verb === 'request-checks') {
