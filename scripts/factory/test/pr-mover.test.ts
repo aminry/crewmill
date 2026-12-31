@@ -4390,4 +4390,264 @@ describe('automatic retry after backoff on installation HTTP 403 rate limits', (
       ).toEqual([]);
     },
   );
+
+  test('retry-gate base guard rejects a non-landing base when only retry-gate is due', () => {
+    const startIso = new Date(clock).toISOString();
+    const failedAt = new Date(clock + MINUTE).toISOString();
+    const dispatches: string[] = [];
+    const runner: Runner = (_command, args) => {
+      const path = args.find((one) => one.startsWith('repos/')) ?? '';
+      if (path.includes(`/commits/${HEAD}/check-runs?check_name=`))
+        return {
+          code: 0,
+          stdout: JSON.stringify({ check_runs: [] }),
+          stderr: '',
+        };
+      if (
+        path.includes(
+          `/actions/workflows/${PRODUCT.workflows.reviewGates}/runs?`,
+        )
+      )
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            workflow_runs: [
+              {
+                id: 750,
+                status: 'completed',
+                conclusion: 'failure',
+                created_at: failedAt,
+                updated_at: failedAt,
+              },
+            ],
+          }),
+          stderr: '',
+        };
+      if (path.includes('/actions/runs/750/jobs?'))
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            total_count: 1,
+            jobs: [
+              {
+                id: 7501,
+                name: 'Judge review gates',
+                conclusion: 'failure',
+                completed_at: failedAt,
+                steps: oneFailedStep,
+              },
+            ],
+          }),
+          stderr: '',
+        };
+      if (path.includes('/annotations'))
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            {
+              annotation_level: 'failure',
+              message: 'Process completed with exit code 1.',
+            },
+          ]),
+          stderr: '',
+        };
+      if (path.includes('/actions/jobs/7501/logs'))
+        return {
+          code: 0,
+          stdout:
+            '  PR: 5\nreview-gates-check: pulls/5: gh: API rate limit exceeded for installation ID 998877. (HTTP 403)\n##[error]Process completed with exit code 1.\n',
+          stderr: '',
+        };
+      if (args.includes('POST') && path.endsWith('/dispatches')) {
+        dispatches.push(args.join(' '));
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.bases.set(5, 'feature/other');
+    seed({
+      number: 5,
+      draft: false,
+      state: 'review',
+      fields: {
+        headAt: startIso,
+        queueBlockers: ['gate'],
+        headReviews: [
+          {
+            head: HEAD,
+            reviewer: 'G5',
+            word: 'APPROVE',
+            at: startIso,
+            id: 1,
+          },
+        ],
+        g5Head: HEAD,
+        g5Verdict: 'APPROVE',
+      },
+    });
+    clock = Date.parse(failedAt) + 10 * MINUTE;
+    prMoverPass({ ...t.deps(), run: runner, checkRequest: null });
+    expect(t.reads).toContain('read 5');
+    expect(dispatches).toEqual([]);
+    expect(
+      record(5)?.actions.filter((one) => one.kind === 'retry-gate'),
+    ).toEqual([]);
+  });
+
+  test('retry-gate reaches a PR past 10 newer other-PR failures across passes via cached judgements, and fails closed on a newer unreadable run', () => {
+    const startIso = new Date(clock).toISOString();
+    const dispatches: string[] = [];
+    const jobReads: number[] = [];
+    let gateRuns: { id: number; at: string; log: string | null }[] = [];
+
+    const makeRun = (): Runner => (_command, args) => {
+      const path = args.find((one) => one.startsWith('repos/')) ?? '';
+      if (path.includes(`/commits/${HEAD}/check-runs?check_name=`))
+        return {
+          code: 0,
+          stdout: JSON.stringify({ check_runs: [] }),
+          stderr: '',
+        };
+      if (
+        path.includes(
+          `/actions/workflows/${PRODUCT.workflows.reviewGates}/runs?`,
+        )
+      )
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            workflow_runs: gateRuns.map((one) => ({
+              id: one.id,
+              status: 'completed',
+              conclusion: 'failure',
+              created_at: one.at,
+              updated_at: one.at,
+            })),
+          }),
+          stderr: '',
+        };
+      const jobsMatch = /actions\/runs\/(\d+)\/jobs\?/.exec(path);
+      if (jobsMatch) {
+        const runId = Number(jobsMatch[1]);
+        jobReads.push(runId);
+        const found = gateRuns.find((one) => one.id === runId);
+        if (!found || found.log === null)
+          return { code: 1, stdout: '', stderr: 'HTTP 502' };
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            total_count: 1,
+            jobs: [
+              {
+                id: found.id * 10 + 1,
+                name: 'Judge review gates',
+                conclusion: 'failure',
+                completed_at: found.at,
+                steps: oneFailedStep,
+              },
+            ],
+          }),
+          stderr: '',
+        };
+      }
+      if (path.includes('/annotations'))
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            {
+              annotation_level: 'failure',
+              message: 'Process completed with exit code 1.',
+            },
+          ]),
+          stderr: '',
+        };
+      const logMatch = /actions\/jobs\/(\d+)\/logs$/.exec(path);
+      if (logMatch) {
+        const runId = Math.floor(Number(logMatch[1]) / 10);
+        const found = gateRuns.find((one) => one.id === runId);
+        if (!found || found.log === null)
+          return { code: 1, stdout: '', stderr: 'HTTP 502' };
+        return { code: 0, stdout: found.log, stderr: '' };
+      }
+      if (args.includes('POST') && path.endsWith('/dispatches')) {
+        dispatches.push(args.join(' '));
+        return { code: 0, stdout: '{}', stderr: '' };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    seed({
+      number: 5,
+      draft: false,
+      state: 'review',
+      fields: {
+        headAt: startIso,
+        queueBlockers: ['gate'],
+        headReviews: [
+          {
+            head: HEAD,
+            reviewer: 'G5',
+            word: 'APPROVE',
+            at: startIso,
+            id: 1,
+          },
+        ],
+        g5Head: HEAD,
+        g5Verdict: 'APPROVE',
+      },
+    });
+    const runPass = () =>
+      prMoverPass({ ...t.deps(), run: makeRun(), checkRequest: null });
+    const rate403Log = (prNum: number) =>
+      `  PR: ${prNum}\nreview-gates-check: pulls/${prNum}: gh: API rate limit exceeded for installation ID 998877. (HTTP 403)\n##[error]Process completed with exit code 1.\n`;
+
+    // 1. Newest run is unreadable (HTTP 502) while an older run is PR #5's 403 ->
+    //    must stop fail-closed and NOT dispatch on the older run.
+    gateRuns = [
+      { id: 951, at: new Date(clock + 2 * MINUTE).toISOString(), log: null },
+      {
+        id: 950,
+        at: new Date(clock + 1 * MINUTE).toISOString(),
+        log: rate403Log(5),
+      },
+    ];
+    clock += 10 * MINUTE;
+    runPass();
+    expect(dispatches).toEqual([]);
+    expect(jobReads).toEqual([951]);
+
+    // 2. 12 newer failed runs of other PRs ahead of PR #5's 403 run:
+    //    Pass 1 judges and caches the first 10 uncached runs; Pass 2 reuses the
+    //    cache for those 10, judges the remaining 3, and dispatches PR #5.
+    jobReads.length = 0;
+    const baseAt = clock + MINUTE;
+    gateRuns = [
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        id: 980 - idx,
+        at: new Date(baseAt + (13 - idx) * 1000).toISOString(),
+        log: rate403Log(100 + idx),
+      })),
+      {
+        id: 960,
+        at: new Date(baseAt).toISOString(),
+        log: rate403Log(5),
+      },
+    ];
+    clock = baseAt + 6 * MINUTE;
+    runPass();
+    expect(dispatches).toEqual([]);
+    expect(jobReads).toHaveLength(10);
+
+    jobReads.length = 0;
+    clock += 5 * MINUTE;
+    runPass();
+    expect(jobReads).toEqual([970, 969, 960]);
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]).toContain('inputs[pr]=5');
+  });
 });

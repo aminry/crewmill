@@ -82,19 +82,37 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
         '\u001b[31mHTTP 403: API rate limit exceeded\u001b[0m',
       ),
     ).toBe(true);
-    // Real review-gates-check.ts 160-char stderr slice cuts off "(HTTP 403)" to "(HT".
+    // Real review-gates-check.ts 160-char stderr slice cuts off "(HTTP 403)" on
+    // both secondary and primary-without-ID installation rate-limit messages.
     const fullSecondaryStderr =
       'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. If you reach out to GitHub Support for help, please include id (HTTP 403)';
     const truncatedSecondary =
       'review-gates-check: pulls/42: ' + fullSecondaryStderr.slice(0, 160);
     expect(truncatedSecondary.endsWith('(HT')).toBe(true);
     expect(isInstallationRateLimitText(truncatedSecondary)).toBe(true);
+
+    const fullPrimaryNoIdStderr =
+      'gh: API rate limit exceeded for installation. If you reach out to GitHub Support for help, please include the request ID ABCD:1234:5678:9ABC:6789ABCD and timestamp 2026-12-31 17:00:00 UTC. (HTTP 403)';
+    const truncatedPrimaryNoId =
+      'review-gates-check: pulls/42: ' + fullPrimaryNoIdStderr.slice(0, 160);
+    expect(truncatedPrimaryNoId).not.toContain('403');
+    expect(isInstallationRateLimitText(truncatedPrimaryNoId)).toBe(true);
+    expect(
+      isInstallationRateLimitText(
+        'API rate limit exceeded for installation. If you reach out to GitHub Support for help.',
+      ),
+    ).toBe(true);
   });
 
   test('rejects user-ID rate limits, permission 403s, non-403 HTTP errors, and ordinary error text', () => {
     expect(
       isInstallationRateLimitText(
         'API rate limit exceeded for user ID 1. (HTTP 403)',
+      ),
+    ).toBe(false);
+    expect(
+      isInstallationRateLimitText(
+        'API rate limit exceeded for user. (HTTP 403)',
       ),
     ).toBe(false);
     expect(
@@ -152,11 +170,35 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
     expect(isStrictInstallationRateLimitLog(truncatedJudgeSecondaryLog)).toBe(
       true,
     );
+
+    const truncatedJudgePrimaryNoIdLog = [
+      '2026-12-31T16:55:01.100Z   PR: 42',
+      '2026-12-31T16:55:01.500Z review-gates-check: pulls/42: ' +
+        'gh: API rate limit exceeded for installation. If you reach out to GitHub Support for help, please include the request ID ABCD:1234:5678:9ABC:6789ABCD and timestamp 2026-12-31 17:00:00 UTC. (HTTP 403)'.slice(
+          0,
+          160,
+        ),
+      '2026-12-31T16:55:01.510Z ##[error]Process completed with exit code 1.',
+    ].join('\n');
+    expect(isStrictInstallationRateLimitLog(truncatedJudgePrimaryNoIdLog)).toBe(
+      true,
+    );
+
+    // Direct ##[error] 403 immediately before ##[error]Process completed with exit code 1.
+    // (and zero-failure summaries) still pass.
+    const directBeforeExitLog = [
+      '2026-12-31T16:55:00.500Z   0 failed',
+      '2026-12-31T16:55:01.500Z ##[error]gh: API rate limit exceeded for installation ID 445566. (HTTP 403)',
+      '2026-12-31T16:55:01.510Z ##[error]Process completed with exit code 1.',
+    ].join('\n');
+    expect(isStrictInstallationRateLimitLog(directBeforeExitLog)).toBe(true);
   });
 
-  test('rejects swallowed 403 warnings followed by any real failure, early errors beyond 64 KiB, oversized logs, and multi-step failures', () => {
+  test('rejects swallowed 403 warnings or earlier ##[error] 403 followed by any real failure, real failures before trailing 403, oversized logs, and multi-step failures', () => {
     const swallowed403 =
       '2026-12-31T16:55:00Z warning: gh: API rate limit exceeded for installation ID 123. (HTTP 403)';
+    const earlierDirect403 =
+      '2026-12-31T16:55:00Z ##[error]gh: API rate limit exceeded for installation ID 123. (HTTP 403)';
     for (const realFailure of [
       '  1 failed\n    [chromium] › login.spec.ts:12:5 › signs in',
       'FAILED tests/test_auth.py::test_login - assert 200 == 500',
@@ -164,14 +206,50 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
       'not ok 1 - handles empty input',
       '✖ 1 problem (1 error, 0 warnings)',
       "Error: Cannot find module './missing.js'",
+      'error: build failed',
     ]) {
       expect(
         isStrictInstallationRateLimitLog(
           `${swallowed403}\n${realFailure}\n##[error]Process completed with exit code 1.\n`,
         ),
-        realFailure,
+        `swallowed403 before ${realFailure}`,
+      ).toBe(false);
+      // Earlier continue-on-error ##[error] 403 followed by a genuine failure
+      // and then ##[error]Process completed with exit code 1. must fail closed.
+      expect(
+        isStrictInstallationRateLimitLog(
+          `${earlierDirect403}\n${realFailure}\n##[error]Process completed with exit code 1.\n`,
+        ),
+        `earlier ##[error] 403 before ${realFailure}`,
       ).toBe(false);
     }
+
+    // Genuine runner failures (Playwright, pytest, Go, TAP) followed by a
+    // swallowed 403 as the last line before exit must fail closed.
+    for (const runnerFailure of [
+      '  1 failed\n    [chromium] › login.spec.ts:12:5 › signs in',
+      'FAILED tests/test_auth.py::test_login - assert 200 == 500',
+      '--- FAIL: TestServer (0.01s)',
+      'not ok 1 - handles empty input',
+    ]) {
+      expect(
+        isStrictInstallationRateLimitLog(
+          `${runnerFailure}\ngh: API rate limit exceeded for installation ID 123. (HTTP 403)\n##[error]Process completed with exit code 1.\n`,
+        ),
+        `runnerFailure before trailing 403: ${runnerFailure}`,
+      ).toBe(false);
+    }
+
+    // Stepping backward must not cross a ##[group] step boundary into an earlier ##[error] 403.
+    expect(
+      isStrictInstallationRateLimitLog(
+        [
+          earlierDirect403,
+          '##[group]Run build',
+          '##[error]Process completed with exit code 1.',
+        ].join('\n'),
+      ),
+    ).toBe(false);
 
     // Genuine AssertionError more than 64 KiB before the end is still inspected and rejected.
     const filler = 'info: step progress line\n'.repeat(3_500);
@@ -305,14 +383,27 @@ describe('strict detection of GitHub installation HTTP 403 rate limits', () => {
       ),
     ).toEqual({ verdict: 'none' });
 
-    // Even with one failed step, mixed exit-code + 403 annotations verify the log.
-    expect(
-      judgeInstallationRateLimitJobs(
-        [jobA],
-        () => [...exitCode, ...direct403],
-        () => 'not ok 1 - bad\n##[error]Process completed with exit code 1.\n',
-      ),
-    ).toEqual({ verdict: 'none' });
+    // Even with one failed step and both exit-code + 403 annotations, an
+    // earlier ##[error] 403 followed by any genuine failure and an exit error
+    // returns verdict: 'none'.
+    for (const realFailure of [
+      '  1 failed\n    [chromium] › login.spec.ts:12:5 › signs in',
+      'FAILED tests/test_auth.py::test_login - assert 200 == 500',
+      '--- FAIL: TestServer (0.01s)',
+      'not ok 1 - handles empty input',
+      "Error: Cannot find module './missing.js'",
+      'error: build failed',
+    ]) {
+      expect(
+        judgeInstallationRateLimitJobs(
+          [jobA],
+          () => [...direct403, ...exitCode],
+          () =>
+            `##[error]gh: API rate limit exceeded for installation ID 445566. (HTTP 403)\n${realFailure}\n##[error]Process completed with exit code 1.\n`,
+        ),
+        realFailure,
+      ).toEqual({ verdict: 'none' });
+    }
 
     // Missing steps array fails closed.
     expect(

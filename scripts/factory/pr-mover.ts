@@ -63,6 +63,7 @@ import { builderBranch, slotCanTake } from './claims.ts';
 import { pendingFoldIns } from './fold-in-hold.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import {
+  cachedReviewGatesRateLimit,
   judgeInstallationRateLimitRun,
   judgeReviewGatesRateLimit,
   RATE_LIMIT_MAX_RETRIES,
@@ -70,6 +71,7 @@ import {
   readRateLimitRetry,
   recordRateLimitRetry,
   reviewGatesTargetMatches,
+  type RateLimitJudgement,
 } from './installation-rate-limit.ts';
 import { LockBusyError, withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
@@ -992,6 +994,8 @@ function pass(deps: MoverDeps): string[] {
   };
   // Recent failed Review gates workflow runs, filtered by status=failure so
   // skipped runs (one per comment) do not push failed runs off the page.
+  const MAX_UNCACHED_GATE_JUDGES = 10;
+  let uncachedGateJudges = 0;
   let gateWorkflowRuns: GateWorkflowRun[] | null | undefined;
   const recentGateWorkflowRuns = (): GateWorkflowRun[] | null => {
     if (gateWorkflowRuns !== undefined) return gateWorkflowRuns;
@@ -2279,30 +2283,40 @@ function pass(deps: MoverDeps): string[] {
           (a, b) =>
             Date.parse(String(b.updated_at ?? b.created_at ?? '')) -
             Date.parse(String(a.updated_at ?? a.created_at ?? '')),
-        )
-        .slice(0, 10);
+        );
       // Match the newest failed Review gates run that reliably belongs to THIS
-      // pull request (from its job log/target). Ignore runs belonging to other
-      // pull requests or runs whose pull request cannot be identified.
+      // pull request (from its job log/target). Cached judgements are free;
+      // cap only uncached GitHub judgements per pass so bursts larger than 10
+      // runs are still reached across passes. Stop for this pass if a newer
+      // run is unreadable (fail-closed) or the uncached pass budget is reached.
       let matchedRun: GateWorkflowRun | undefined;
-      let matchedJudged:
-        ReturnType<typeof judgeReviewGatesRateLimit> | undefined;
+      let matchedJudged: RateLimitJudgement | undefined;
       for (const item of candidates) {
         const candidateId = item.id as number;
-        const judged = judgeReviewGatesRateLimit(
-          {
-            paths: deps.paths,
-            run,
-            repo: PRODUCT_REPO,
-            workflow: PRODUCT.workflows.reviewGates,
-            now: deps.now,
-            out: deps.out,
-          },
-          candidateId,
-          { observe: false, requireTarget: true },
-        );
-        if (!judged || !reviewGatesTargetMatches(judged.target, pr, head))
-          continue;
+        let judged: RateLimitJudgement | null | undefined =
+          cachedReviewGatesRateLimit(
+            { paths: deps.paths, now: deps.now },
+            candidateId,
+            { requireTarget: true },
+          );
+        if (judged === undefined) {
+          if (uncachedGateJudges >= MAX_UNCACHED_GATE_JUDGES) return;
+          uncachedGateJudges += 1;
+          judged = judgeReviewGatesRateLimit(
+            {
+              paths: deps.paths,
+              run,
+              repo: PRODUCT_REPO,
+              workflow: PRODUCT.workflows.reviewGates,
+              now: deps.now,
+              out: deps.out,
+            },
+            candidateId,
+            { observe: false, requireTarget: true },
+          );
+        }
+        if (!judged) return;
+        if (!reviewGatesTargetMatches(judged.target, pr, head)) continue;
         matchedRun = item;
         matchedJudged = judged;
         break;

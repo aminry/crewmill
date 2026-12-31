@@ -83,9 +83,9 @@ const LOG_TIMESTAMP =
 const HAS_HTTP_403 =
   /(?:\bHTTP(?:\/[\d.]+)?\s+403\b|\b403\s+Forbidden\b|"status"\s*:\s*"?403"?|\bstatus(?:Code)?\s*[:=]\s*403\b|\(403\))/i;
 const NON_403_HTTP = /\bHTTP(?:\/[\d.]+)?\s+(?!403\b)[1-5]\d{2}\b/i;
-const USER_RATE_LIMIT = /\b(?:for user ID \d+|user rate limit)\b/i;
+const USER_RATE_LIMIT = /\b(?:for user(?:\s+ID\s+\d+)?|user rate limit)\b/i;
 const PRIMARY_INSTALLATION_LIMIT =
-  /\bAPI rate limit exceeded for installation ID \d+\b/i;
+  /\bAPI rate limit exceeded for installation(?:\s+ID\s+\d+)?\b/i;
 // review-gates-check.ts truncates gh stderr to 160 chars, cutting off "(HTTP 403)"
 // on GitHub's full secondary rate-limit sentence.
 const REVIEW_GATES_SECONDARY_LIMIT =
@@ -96,8 +96,13 @@ const SECONDARY_OR_API_LIMIT =
 /** Log lines that prove a genuine test, lint, typecheck, or build failure. */
 const REAL_FAILURE_PATTERNS: readonly RegExp[] = [
   /^FAIL\s+\S/,
-  /^\s*(?:Test Files|Tests)\s+\d+\s+failed\b/,
-  /^Tests:\s+\d+\s+failed\b/,
+  /^\s*(?:Test Files|Tests)\s+[1-9]\d*\s+failed\b/,
+  /^Tests:\s+[1-9]\d*\s+failed\b/,
+  /^\s*[1-9]\d*\s+failed\b/,
+  /^FAILED\s+\S/,
+  /^=+\s+[1-9]\d*\s+failed\b/,
+  /^---\s+FAIL:\s+\S/,
+  /^not ok(?:\s+\d+\b|\s+-\s)/,
   /^\s*[×✕✗✖]\s/,
   /\bAssertionError\b/,
   /\berror TS\d{4,5}:/,
@@ -111,7 +116,7 @@ const TEST_DIFF_OR_TRACE =
 
 /** Trailing JSON/HTTP metadata or group markers that can follow the rate-limit line before exit. */
 const TRAILING_METADATA =
-  /^(?:##\[(?:endgroup|group|debug)\]|[\s{}[\],]+$|"documentation_url"\s*:|"status"\s*:\s*"?403"?\s*,?$|status(?:Code)?\s*[:=]\s*403\b)/i;
+  /^(?:##\[(?:endgroup|debug)\]|[\s{}[\],]+$|"documentation_url"\s*:|"status"\s*:\s*"?403"?\s*,?$|status(?:Code)?\s*[:=]\s*403\b)/i;
 
 const cleanLine = (line: string) =>
   line.slice(0, 2048).replace(ANSI, '').trim().replace(LOG_TIMESTAMP, '');
@@ -206,23 +211,23 @@ export function isStrictInstallationRateLimitLog(log: string): boolean {
   if (exitErrorIndices.length === 0 && directRateLimitErrorIndices.length === 0)
     return false;
 
-  // Case 1: Action emitted ##[error] with the rate-limit text directly (with
-  // optional trailing exit-code wrapper after it, never an earlier exit error).
-  if (directRateLimitErrorIndices.length > 0) {
-    if (
-      exitErrorIndices.length === 1 &&
-      exitErrorIndices[0]! < directRateLimitErrorIndices[0]!
-    )
-      return false;
-    return true;
-  }
+  // Case 1: Action emitted ##[error] with the rate-limit text directly and no
+  // shell exit-code error occurred.
+  if (exitErrorIndices.length === 0) return true;
 
   // Case 2: Standard run step exited with ##[error]Process completed with exit
-  // code N. Positive evidence: the last substantive output line before the exit
-  // error must itself be the installation HTTP 403 rate-limit error.
+  // code N (including when an earlier step also emitted a ##[error] rate
+  // limit). Positive evidence: the last substantive output line immediately
+  // before the exit error must itself be the installation HTTP 403 rate-limit
+  // error.
   const exitIndex = exitErrorIndices[0]!;
+  if (directRateLimitErrorIndices.some((idx) => idx > exitIndex)) return false;
   for (let i = exitIndex - 1; i >= 0; i--) {
-    const line = lines[i]!;
+    const raw = lines[i]!;
+    if (!raw) continue;
+    const line = raw.startsWith('##[error]')
+      ? raw.slice('##[error]'.length).trim()
+      : raw;
     if (
       !line ||
       TRAILING_METADATA.test(line) ||
@@ -577,6 +582,32 @@ const judgedOf = ({
   ...(target ? { target } : {}),
 });
 
+const isFreshJudgedEntry = (
+  kept: JudgedEntry,
+  at: number,
+  requireTarget: boolean,
+): boolean =>
+  at - kept.at < JUDGED_MS &&
+  at >= kept.at &&
+  (!requireTarget || kept.target !== undefined || kept.targetChecked === true);
+
+/**
+ * Read a still-fresh cached judgement for one Review gates run without calling
+ * GitHub. Returns undefined on a cache miss, expiry, or missing target check.
+ */
+export function cachedReviewGatesRateLimit(
+  deps: Pick<RateLimitDeps, 'paths' | 'now'>,
+  id: number,
+  options: { requireTarget?: boolean } = {},
+): RateLimitJudgement | undefined {
+  if (!Number.isSafeInteger(id) || id <= 0) return undefined;
+  const at = deps.now.getTime();
+  const kept = readRateLimitBurst(deps.paths.root).runs[String(id)];
+  return kept && isFreshJudgedEntry(kept, at, options.requireTarget ?? false)
+    ? judgedOf(kept)
+    : undefined;
+}
+
 const isFreshBlock = (
   state: RateLimitState,
   judgement: RateLimitJudgement,
@@ -649,12 +680,7 @@ export function judgeReviewGatesRateLimit(
       lock,
       () => readRateLimitBurst(deps.paths.root).runs[String(id)],
     );
-    if (
-      kept &&
-      at - kept.at < JUDGED_MS &&
-      at >= kept.at &&
-      (!requireTarget || kept.target !== undefined || kept.targetChecked)
-    ) {
+    if (kept && isFreshJudgedEntry(kept, at, requireTarget)) {
       if (observe && kept.verdict === 'rate-limit') {
         withLock(lock, () => {
           const state = readRateLimitBurst(deps.paths.root);
