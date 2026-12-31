@@ -20,6 +20,7 @@ import {
   ReviewChanges,
 } from '../sweep-reviews.ts';
 import { walk } from '../scratch-tree.ts';
+import { metadataProblem } from '../checkout-state.ts';
 import { retiredFolder } from '../review-cleanup.ts';
 import { inspectFolders } from '../runner-folders.ts';
 import * as reviewInspection from '../runner-review.ts';
@@ -4938,4 +4939,578 @@ test('a targeted proof needs a unique host and comment, posted verdict, archive 
       )('review-' + id, undefined, { host: 'runner-1' }),
     ).toBe('unavailable');
   }
+});
+
+function confirmedRunner(
+  fallback: Runner,
+  confirmed: ReadonlySet<string>,
+): Runner {
+  const meter = { remaining: 4500, limit: 5000 };
+  return (cmd, args, opts) => {
+    if (cmd !== 'gh') return fallback(cmd, args, opts);
+    if (args[1] === 'rate_limit')
+      return {
+        code: 0,
+        stdout: JSON.stringify({ resources: { core: meter, graphql: meter } }),
+        stderr: '',
+      };
+    const oids = [
+      ...args.at(-1)!.matchAll(/object\(oid:"([a-f0-9]{40})"\)/g),
+    ].map((m) => m[1]!);
+    const data = Object.fromEntries(
+      oids.map((oid, i) => [
+        'r' + i,
+        {
+          id: 'repo1',
+          nameWithOwner: PRODUCT_REPO,
+          object: confirmed.has(oid) ? { oid } : null,
+        },
+      ]),
+    );
+    return { code: 0, stdout: JSON.stringify({ data }), stderr: '' };
+  };
+}
+
+function initReviewRepo(dir: string, options?: { ignorePackages?: boolean }) {
+  mkdirSync(dir, { recursive: true });
+  const git = reviewGit(dir);
+  git('init', '-q', '-b', 'main');
+  git('remote', 'add', 'origin', 'https://github.com/' + PRODUCT_REPO + '.git');
+  writeFileSync(join(dir, 'README.md'), 'published\n');
+  if (options?.ignorePackages)
+    writeFileSync(join(dir, '.gitignore'), 'node_modules/\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  const base = git('rev-parse', 'HEAD');
+  return { git, base };
+}
+
+test('hourly rotation removes confirmed folders before bounded download pruning and rotates prune cursor', () => {
+  const { t, rows, add } = reviewBacklog();
+  const kept = Array.from({ length: 6 }, add);
+  const removable = Array.from({ length: 6 }, add);
+  for (const folder of kept) {
+    const code = join(folder, 'code');
+    initReviewRepo(code, { ignorePackages: true });
+    const packages = join(code, 'node_modules');
+    mkdirSync(packages, { recursive: true });
+    writeFileSync(join(packages, 'pkg.js'), 'disposable');
+  }
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  t.world.now += HOUR;
+  let now = t.world.now;
+  let removableAliveAtFirstPrune: number | undefined;
+  using clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const originalInspect = reviewInspection.inspectReview;
+  const prunedDirs = new Set<string>();
+  using inspectSpy = vi
+    .spyOn(reviewInspection, 'inspectReview')
+    .mockImplementation((...args) => {
+      if (
+        args[2] === 'dependencies' &&
+        removableAliveAtFirstPrune === undefined
+      )
+        removableAliveAtFirstPrune = removable.filter(existsSync).length;
+      const result = originalInspect(...args);
+      if (args[2] === 'dependencies' && !prunedDirs.has(args[1])) {
+        prunedDirs.add(args[1]);
+        // Simulate ~65 s spent per kept folder after the cheap probe returns
+        // so the 4-minute prune share of a 24-minute pass caps pruning after
+        // a subset without starving rotation.
+        now += 65_000;
+      }
+      return result;
+    });
+  t.pass('on', { run: t.run });
+  expect(clock).toHaveBeenCalled();
+  expect(inspectSpy).toHaveBeenCalled();
+  expect(
+    removable.every((path) => !existsSync(path)),
+    t.out.join(' '),
+  ).toBe(true);
+  expect(removableAliveAtFirstPrune).toBe(0);
+  expect(t.out).toContain('hourly review rotation: 12 of 12 folders advanced');
+  const remainingAfterPass1 = kept.filter((path) =>
+    existsSync(join(path, 'code', 'node_modules')),
+  );
+  expect(remainingAfterPass1.length).toBeGreaterThan(0);
+  expect(remainingAfterPass1.length).toBeLessThan(kept.length);
+  const pruneCursor = join(t.home, 'scratch-review-prune-cursor');
+  expect(existsSync(pruneCursor)).toBe(true);
+  // The next hourly pass resumes pruning past the prune cursor and finishes.
+  t.world.now += HOUR;
+  now = t.world.now;
+  prunedDirs.clear();
+  t.pass('on', { run: t.run });
+  expect(
+    kept.filter((path) => existsSync(join(path, 'code', 'node_modules'))),
+  ).toHaveLength(0);
+});
+
+test('kept checkouts that cannot be pruned skip full inspection and process checks', () => {
+  const { t, rows, add } = reviewBacklog();
+  const broken = add();
+  mkdirSync(join(broken, 'code', 'node_modules'), { recursive: true });
+  writeFileSync(join(broken, 'code', '.git'), 'invalid');
+  writeFileSync(join(broken, 'code', 'node_modules', 'dep'), 'keep');
+
+  const noIndex = add();
+  initReviewRepo(join(noIndex, 'code'), { ignorePackages: true });
+  unlinkSync(join(noIndex, 'code', '.git', 'index'));
+  mkdirSync(join(noIndex, 'code', 'node_modules'), { recursive: true });
+  writeFileSync(join(noIndex, 'code', 'node_modules', 'dep'), 'keep');
+
+  const unignored = add();
+  initReviewRepo(join(unignored, 'code'));
+  mkdirSync(join(unignored, 'code', 'node_modules'), { recursive: true });
+  writeFileSync(join(unignored, 'code', 'node_modules', 'dep'), 'keep');
+
+  const tracked = add();
+  const { git: trackedGit } = initReviewRepo(join(tracked, 'code'), {
+    ignorePackages: true,
+  });
+  mkdirSync(join(tracked, 'code', 'node_modules'), { recursive: true });
+  writeFileSync(join(tracked, 'code', 'node_modules', 'dep'), 'tracked');
+  trackedGit('add', '-f', 'node_modules/dep');
+  trackedGit('commit', '-qm', 'track dep');
+
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  let psCalls = 0;
+  let lsofCalls = 0;
+  const run: Runner = (cmd, args, opts) => {
+    if (cmd === 'ps') psCalls++;
+    if (cmd === 'lsof') lsofCalls++;
+    return t.run(cmd, args, opts);
+  };
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+  // Only the sweep snapshot and the hourly shortlist should inspect processes.
+  expect(psCalls).toBe(2);
+  expect(lsofCalls).toBe(2);
+  for (const folder of [broken, noIndex, unignored, tracked])
+    expect(existsSync(join(folder, 'code', 'node_modules', 'dep'))).toBe(true);
+});
+
+test('a kept folder consuming the entire prune slice still advances the prune cursor', () => {
+  const { t, rows, add } = reviewBacklog();
+  const first = add();
+  const second = add();
+  for (const folder of [first, second]) {
+    const code = join(folder, 'code');
+    initReviewRepo(code, { ignorePackages: true });
+    mkdirSync(join(code, 'node_modules'), { recursive: true });
+    writeFileSync(join(code, 'node_modules', 'dep'), 'disposable');
+  }
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  t.world.now += HOUR;
+  let now = t.world.now;
+  using clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  let psCalls = 0;
+  const run: Runner = (cmd, args, opts) => {
+    if (cmd === 'ps' && ++psCalls === 3) {
+      // Exhaust the 4-minute prune share while inspecting the first kept folder.
+      now += 5 * 60_000;
+    }
+    return t.run(cmd, args, opts);
+  };
+  t.pass('on', { run });
+  expect(clock).toHaveBeenCalled();
+  expect(
+    readFileSync(join(t.home, 'scratch-review-prune-cursor'), 'utf8'),
+  ).toBe(basename(first));
+  expect(existsSync(join(first, 'code', 'node_modules'))).toBe(true);
+  expect(existsSync(join(second, 'code', 'node_modules'))).toBe(true);
+  // Next pass starts at the second folder rather than looping on the first.
+  t.world.now += HOUR;
+  now = t.world.now;
+  psCalls = 0;
+  t.pass('on', { run: t.run });
+  expect(existsSync(join(second, 'code', 'node_modules'))).toBe(false);
+  expect(existsSync(join(first, 'code', 'node_modules'))).toBe(false);
+});
+
+test('a slow rotation reserves its prune share so kept folders still lose downloads', () => {
+  const { t, rows, add } = reviewBacklog();
+  const kept = Array.from({ length: 12 }, add);
+  for (const folder of kept) {
+    const code = join(folder, 'code');
+    initReviewRepo(code, { ignorePackages: true });
+    mkdirSync(join(code, 'node_modules'), { recursive: true });
+    writeFileSync(join(code, 'node_modules', 'dep.js'), 'disposable');
+  }
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  t.world.now += HOUR;
+  let now = t.world.now;
+  using clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const originalInspect = reviewInspection.inspectReview;
+  using inspectSpy = vi
+    .spyOn(reviewInspection, 'inspectReview')
+    .mockImplementation((...args) => {
+      const result = originalInspect(...args);
+      // Simulate a slow shortlist where each kept folder takes 2.5 minutes so
+      // 12 folders (30 minutes) would exceed the 24-minute pass budget if the
+      // prune share were not reserved once prunable folders are collected.
+      if (args[4] === true) now += 150_000;
+      return result;
+    });
+  t.pass('on', { run: t.run });
+  expect(clock).toHaveBeenCalled();
+  expect(inspectSpy).toHaveBeenCalled();
+  const pruned = kept.filter(
+    (path) => !existsSync(join(path, 'code', 'node_modules')),
+  );
+  expect(pruned.length, t.out.join(' ')).toBeGreaterThan(0);
+  expect(pruned.length, t.out.join(' ')).toBeLessThan(kept.length);
+});
+
+test.each(['hourly', 'immediate'])(
+  'self-contained linked worktrees inside a finished review are removed on %s cleanup',
+  (kind) => {
+    const { t, rows, add } = reviewBacklog();
+    const sibling = add();
+    const nested = add();
+    const nestedInLinked = add();
+    const nestedInSecondClone = add();
+    const emptied = add();
+    const relativeWt = add();
+    const confirmed = new Set<string>();
+
+    // 1. Sibling detached + branch worktrees inside the same review folder.
+    const { git: sibGit, base: sibBase } = initReviewRepo(
+      join(sibling, 'source'),
+    );
+    writeFileSync(join(sibling, 'source', 'README.md'), 'head change\n');
+    sibGit('commit', '-am', 'head');
+    const sibHead = sibGit('rev-parse', 'HEAD');
+    sibGit('worktree', 'add', '-q', '--detach', join(sibling, 'head'), sibBase);
+    sibGit(
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'review-branch',
+      join(sibling, 'branch-wt'),
+      sibHead,
+    );
+    confirmed.add(sibBase);
+    confirmed.add(sibHead);
+
+    // 2. Linked worktree nested inside the main checkout.
+    const { git: nestGit, base: nestBase } = initReviewRepo(
+      join(nested, 'source'),
+    );
+    nestGit(
+      'worktree',
+      'add',
+      '-q',
+      '--detach',
+      join(nested, 'source', 'wt-head'),
+      nestBase,
+    );
+    confirmed.add(nestBase);
+
+    // 3. Linked worktree nested inside another linked worktree.
+    const { git: linkedNestGit, base: linkedNestBase } = initReviewRepo(
+      join(nestedInLinked, 'source'),
+    );
+    linkedNestGit(
+      'worktree',
+      'add',
+      '-q',
+      '--detach',
+      join(nestedInLinked, 'head'),
+      linkedNestBase,
+    );
+    linkedNestGit(
+      'worktree',
+      'add',
+      '-q',
+      '--detach',
+      join(nestedInLinked, 'head', 'inner'),
+      linkedNestBase,
+    );
+    confirmed.add(linkedNestBase);
+
+    // 4. Linked worktree nested inside a second independent clone.
+    const { git: srcGit, base: srcBase } = initReviewRepo(
+      join(nestedInSecondClone, 'source'),
+    );
+    const { base: otherBase } = initReviewRepo(
+      join(nestedInSecondClone, 'other'),
+    );
+    srcGit(
+      'worktree',
+      'add',
+      '-q',
+      '--detach',
+      join(nestedInSecondClone, 'other', 'wt-from-source'),
+      srcBase,
+    );
+    confirmed.add(srcBase);
+    confirmed.add(otherBase);
+
+    // 5. Empty .git/worktrees directory left behind after pruning worktrees.
+    const { base: empBase } = initReviewRepo(join(emptied, 'source'));
+    mkdirSync(join(emptied, 'source', '.git', 'worktrees'), {
+      recursive: true,
+    });
+    expect(existsSync(join(emptied, 'source', '.git', 'worktrees'))).toBe(true);
+    confirmed.add(empBase);
+
+    // 6. Relative gitdir paths on both sides.
+    const { git: relGit, base: relBase } = initReviewRepo(
+      join(relativeWt, 'source'),
+    );
+    relGit(
+      'worktree',
+      'add',
+      '-q',
+      '--detach',
+      join(relativeWt, 'rel'),
+      relBase,
+    );
+    writeFileSync(
+      join(relativeWt, 'rel', '.git'),
+      'gitdir: ../source/.git/worktrees/rel\n',
+    );
+    writeFileSync(
+      join(relativeWt, 'source', '.git', 'worktrees', 'rel', 'gitdir'),
+      '../../../../rel/.git\n',
+    );
+    confirmed.add(relBase);
+
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    const run = confirmedRunner(t.run, confirmed);
+    t.world.now += HOUR;
+    afterReviewSetup(t.world.now, () => {
+      if (kind === 'hourly') {
+        t.pass('on', { run });
+      } else {
+        for (const row of rows) {
+          retiredFolder(
+            {
+              home: t.home,
+              root: t.root,
+              active: [],
+              cwd: t.base,
+              check: {
+                uid: process.getuid!(),
+                home: join(t.base, 'user-home'),
+              },
+              authorize: () => true,
+              run,
+              out: (line) => t.out.push(line),
+              repositories: new Set([PRODUCT_REPO.toLowerCase()]),
+            },
+            row as Parameters<typeof retiredFolder>[1],
+          );
+        }
+      }
+    });
+    for (const folder of [
+      sibling,
+      nested,
+      nestedInLinked,
+      nestedInSecondClone,
+      emptied,
+      relativeWt,
+    ])
+      expect(existsSync(folder), t.out.join(' ')).toBe(false);
+  },
+);
+
+test.each<[string, string]>([
+  ['dirty tracked file', 'unsaved files, stash or uncertain state'],
+  ['staged change', 'unsaved files, stash or uncertain state'],
+  ['skip-worktree', 'unsaved files, stash or uncertain state'],
+  ['unconfirmed head commit', 'unconfirmed commit'],
+  ['unconfirmed reflog commit', 'unconfirmed commit'],
+  ['external worktree', 'linked worktree or unfinished git operation'],
+  ['external main repo', 'linked or unreadable checkout'],
+  ['symlink gitfile', 'link or special file in review'],
+  ['symlink escaping gitdir', 'linked worktree or unfinished git operation'],
+  ['worktree MERGE_HEAD', 'linked worktree or unfinished git operation'],
+  ['worktree REBASE_HEAD', 'linked worktree or unfinished git operation'],
+  ['worktree rebase-merge', 'linked worktree or unfinished git operation'],
+  ['worktree index.lock', 'linked worktree or unfinished git operation'],
+  ['worktree HEAD.lock', 'linked worktree or unfinished git operation'],
+  ['worktree locked', 'linked worktree or unfinished git operation'],
+  ['worktree config.worktree', 'linked worktree or unfinished git operation'],
+  ['main REBASE_HEAD', 'linked worktree or unfinished git operation'],
+  ['alternates', 'linked worktree or unfinished git operation'],
+  ['dangling alternates symlink', 'link or special file in review'],
+  ['grafts', 'linked worktree or unfinished git operation'],
+  ['deleted worktree target', 'linked worktree or unfinished git operation'],
+  ['bad commondir', 'linked worktree or unfinished git operation'],
+  ['mismatched gitdir', 'linked worktree or unfinished git operation'],
+])('linked worktree safety refuses %s', (kind, expectedReason) => {
+  const { t, rows, add } = reviewBacklog();
+  const folder = add();
+  const source = join(folder, 'source');
+  const head = join(folder, 'head');
+  const { git, base } = initReviewRepo(source);
+  git('worktree', 'add', '-q', '--detach', head, base);
+  const wtGit = reviewGit(head);
+  const wtAdmin = join(source, '.git', 'worktrees', 'head');
+  const confirmed = new Set<string>([base]);
+
+  if (kind === 'dirty tracked file')
+    writeFileSync(join(head, 'README.md'), 'unsaved edit\n');
+  else if (kind === 'staged change') {
+    writeFileSync(join(head, 'staged.txt'), 'staged\n');
+    wtGit('add', 'staged.txt');
+  } else if (kind === 'skip-worktree')
+    wtGit('update-index', '--skip-worktree', 'README.md');
+  else if (kind === 'unconfirmed head commit')
+    wtGit('commit', '--allow-empty', '-qm', 'private worktree commit');
+  else if (kind === 'unconfirmed reflog commit') {
+    wtGit('commit', '--allow-empty', '-qm', 'reset worktree commit');
+    wtGit('reset', '-q', '--hard', 'HEAD~1');
+    expect(wtGit('rev-parse', 'HEAD')).toBe(base);
+  } else if (kind === 'external worktree') {
+    const outside = join(t.base, 'outside-wt');
+    git('worktree', 'add', '-q', '--detach', outside, base);
+  } else if (kind === 'external main repo') {
+    const outsideRepo = join(t.base, 'outside-main');
+    const { git: extGit, base: extBase } = initReviewRepo(outsideRepo);
+    confirmed.add(extBase);
+    extGit(
+      'worktree',
+      'add',
+      '-q',
+      '--detach',
+      join(folder, 'ext-wt'),
+      extBase,
+    );
+  } else if (kind === 'symlink gitfile') {
+    const realGitFile = join(folder, 'saved-gitfile');
+    renameSync(join(head, '.git'), realGitFile);
+    symlinkSync(realGitFile, join(head, '.git'));
+  } else if (kind === 'symlink escaping gitdir') {
+    const outside = join(t.base, 'escaped-wt');
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(folder, 'escape-link'));
+    writeFileSync(join(outside, '.git'), 'gitdir: ' + wtAdmin + '\n');
+    writeFileSync(
+      join(wtAdmin, 'gitdir'),
+      join(folder, 'escape-link', '.git') + '\n',
+    );
+  } else if (kind === 'worktree MERGE_HEAD')
+    writeFileSync(join(wtAdmin, 'MERGE_HEAD'), base + '\n');
+  else if (kind === 'worktree REBASE_HEAD')
+    writeFileSync(join(wtAdmin, 'REBASE_HEAD'), base + '\n');
+  else if (kind === 'worktree rebase-merge')
+    mkdirSync(join(wtAdmin, 'rebase-merge'));
+  else if (kind === 'worktree index.lock')
+    writeFileSync(join(wtAdmin, 'index.lock'), '');
+  else if (kind === 'worktree HEAD.lock')
+    writeFileSync(join(wtAdmin, 'HEAD.lock'), '');
+  else if (kind === 'worktree locked')
+    writeFileSync(join(wtAdmin, 'locked'), 'held\n');
+  else if (kind === 'worktree config.worktree')
+    writeFileSync(join(wtAdmin, 'config.worktree'), '[core]\n');
+  else if (kind === 'main REBASE_HEAD')
+    writeFileSync(join(source, '.git', 'REBASE_HEAD'), base + '\n');
+  else if (kind === 'alternates') {
+    mkdirSync(join(source, '.git', 'objects', 'info'), { recursive: true });
+    writeFileSync(
+      join(source, '.git', 'objects', 'info', 'alternates'),
+      join(t.base, 'objects') + '\n',
+    );
+  } else if (kind === 'dangling alternates symlink') {
+    mkdirSync(join(source, '.git', 'objects', 'info'), { recursive: true });
+    symlinkSync(
+      join(t.base, 'nonexistent-objects'),
+      join(source, '.git', 'objects', 'info', 'alternates'),
+    );
+    expect(
+      metadataProblem(join(source, '.git'), { allowWorktrees: true }),
+    ).toBe('linked worktree or unfinished git operation');
+  } else if (kind === 'grafts') {
+    mkdirSync(join(source, '.git', 'info'), { recursive: true });
+    writeFileSync(join(source, '.git', 'info', 'grafts'), base + '\n');
+  } else if (kind === 'deleted worktree target')
+    rmSync(head, { recursive: true });
+  else if (kind === 'bad commondir')
+    writeFileSync(join(wtAdmin, 'commondir'), '../../..\n');
+  else if (kind === 'mismatched gitdir') {
+    mkdirSync(join(folder, 'other-wt'));
+    writeFileSync(
+      join(folder, 'other-wt', '.git'),
+      'gitdir: ' + wtAdmin + '\n',
+    );
+    writeFileSync(join(head, '.git'), 'gitdir: ' + join(source, '.git') + '\n');
+  }
+
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  const run = confirmedRunner(t.run, confirmed);
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+  expect(existsSync(folder), kind + ': ' + t.out.join(' ')).toBe(true);
+  expect(t.out.join(' '), kind).toContain(expectedReason);
+});
+
+test('non-review daily sweep still refuses a self-contained linked worktree', () => {
+  const t = setup();
+  const folder = t.folder('shop-linked-wt', {});
+  const { git, base } = initReviewRepo(join(folder, 'source'));
+  git('worktree', 'add', '-q', '--detach', join(folder, 'head'), base);
+  const run = confirmedRunner(t.run, new Set([base]));
+  expect(t.pass('dry', { run })).toBe('dry');
+  expect(t.out.join(' ')).toContain(
+    'linked worktree or unfinished git operation',
+  );
+  expect(existsSync(folder)).toBe(true);
+});
+
+test('unconfirmed self-contained linked worktree prunes ignored dependencies but external worktree does not', () => {
+  const { t, rows, add } = reviewBacklog();
+  const selfContained = add();
+  const external = add();
+
+  const { git: scGit, base: scBase } = initReviewRepo(
+    join(selfContained, 'source'),
+    { ignorePackages: true },
+  );
+  scGit(
+    'worktree',
+    'add',
+    '-q',
+    '--detach',
+    join(selfContained, 'head'),
+    scBase,
+  );
+  mkdirSync(join(selfContained, 'head', 'node_modules'), { recursive: true });
+  writeFileSync(
+    join(selfContained, 'head', 'node_modules', 'dep.js'),
+    'disposable',
+  );
+
+  const { git: extGit, base: extBase } = initReviewRepo(
+    join(external, 'source'),
+    { ignorePackages: true },
+  );
+  extGit(
+    'worktree',
+    'add',
+    '-q',
+    '--detach',
+    join(t.base, 'outside-dep-wt'),
+    extBase,
+  );
+  mkdirSync(join(external, 'source', 'node_modules'), { recursive: true });
+  writeFileSync(
+    join(external, 'source', 'node_modules', 'dep.js'),
+    'protected',
+  );
+
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass('on'));
+  expect(existsSync(selfContained)).toBe(true);
+  expect(existsSync(join(selfContained, 'head', 'node_modules'))).toBe(false);
+  expect(existsSync(external)).toBe(true);
+  expect(
+    readFileSync(join(external, 'source', 'node_modules', 'dep.js'), 'utf8'),
+  ).toBe('protected');
 });
