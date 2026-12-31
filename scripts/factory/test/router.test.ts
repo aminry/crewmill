@@ -134,6 +134,48 @@ const started = (route: Route | null): Route & { entry: Entry } => {
   return route;
 };
 
+test('a review honors the last full weekly poll until reset even with a missing snapshot', () => {
+  const routes = { security: [OPUS], 'backend-a': [OPUS] };
+  // The server polled before both dispatches. Its weekly reading still
+  // covers the next 57 minutes even if the last refresh missed the window.
+  const reset = at(57).toISOString();
+  const full = { ...weekly('claude', 100, at(-45)), resetsAt: reset };
+  const history = [
+    { at: at(-46).toISOString(), readings: [full], sessions: null },
+  ];
+  const r = router({ routes, history });
+  expect(r.route('security')?.entry).toBeNull();
+  expect(r.builderRoute('backend-a')?.entry).toBeNull();
+  const old = weekly('claude', 36, at(-70));
+  expect(
+    router({ routes, history, usage: [old] }).route('security')?.entry,
+  ).toBeNull();
+  expect(
+    router({ routes, history, now: at(57) }).route('security')?.entry,
+  ).toEqual(OPUS);
+  expect(
+    router({ routes, history, usage: [weekly('claude', 43)] }).route('security')
+      ?.entry,
+  ).toEqual(OPUS);
+});
+
+test('a session stop rules out both work starts until the named reset', () => {
+  const routes = { 'backend-a': [OPUS], security: [OPUS] };
+  const accounts = { claude: limited(at(35)) };
+  const usage = [weekly('claude', 29)];
+  const r = router({ routes, usage, accounts });
+  expect(r.route('security')).toMatchObject({ room: false });
+  expect(r.builderRoute('backend-a')?.entry).toBeNull();
+  expect(r.lines()).toEqual([
+    expect.stringContaining('next reset ' + at(35).toISOString()),
+    expect.stringContaining('next reset ' + at(35).toISOString()),
+  ]);
+  expect(
+    router({ routes, accounts, usage, now: at(35) }).builderRoute('backend-a')
+      ?.entry,
+  ).toEqual(OPUS);
+});
+
 describe('the hard rules stay as they were before the router', () => {
   test('G6 never runs on Codex, even when Codex has the most headroom', () => {
     const routes: Routes = { security: [SOL, OPUS] };

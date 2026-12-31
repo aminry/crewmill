@@ -20,6 +20,7 @@ import {
   accountOf,
   inactiveCapacityRoles,
   mergeAccounts,
+  refreshAccounts,
   readAccounts,
   readCleared,
   type Accounts,
@@ -27,11 +28,15 @@ import {
   type Routes,
 } from './capacity.ts';
 import { issueCommentsRest } from './github-reads.ts';
-import type { SeenLimit } from './limit-resume.ts';
+import {
+  sessionQuota,
+  thirdPartySession,
+  type SeenLimit,
+} from './limit-resume.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { STEP_LIMIT, untimedSteps, type PassSteps } from './pass-watchdog.ts';
 import { ensureRoot, sharedRoot, type Paths } from './log.ts';
-import { Router } from './router.ts';
+import { nextReset, Router } from './router.ts';
 import { sessionHosts, type SessionDestination } from './review-hosts.ts';
 import { currentProviders } from './runtime-providers.ts';
 import { current, record, type Draft } from './state.ts';
@@ -120,6 +125,8 @@ import { readSeatState, readStoppedRoles } from './seat-state.ts';
 import { readUsage, type UsageReadings } from './usage.ts';
 
 interface Agent {
+  provider?: string;
+  model?: string;
   updatedAt?: string | null;
   host?: string;
   id: string;
@@ -145,6 +152,8 @@ interface Deps {
   mode: 'dry' | 'on';
   routes: Routes;
   accounts: Accounts;
+  /** Lazy when the pass began with no request waiting to start. */
+  retryLimits?: () => SeenLimit[];
   usage: UsageReadings;
   inactiveRoles?: ReadonlySet<string>;
   /** The fold the caller already read; the pass reads it once otherwise. */
@@ -877,9 +886,74 @@ function retireReview(
     return;
   edit(review, (current, save) => {
     if (current.archivedAt) return;
-    current.archivedAt = now;
+    // A quota refusal did no review work. Archive first, then release the
+    // slot and reuse the request in one write, even on a later archive retry.
+    if (current.quotaStop && current.status === 'active' && !current.verdict) {
+      current.status = 'queued';
+      current.quotaRetried = true;
+      current.attempts = Math.max(0, current.attempts - 1);
+      delete current.quotaStop;
+      delete current.agent;
+      delete current.startedAt;
+      delete current.workspace;
+      delete current.host;
+      delete current.settledAt;
+      delete current.cost;
+      delete current.round;
+      delete current.publicTextRefusedAt;
+      delete current.rewordAskedAt;
+    } else current.archivedAt = now;
     save();
   });
+}
+
+function recordReviewStop(deps: Deps, stop: SeenLimit) {
+  const root = sharedRoot(deps.paths);
+  const now = deps.now();
+  // Recycle shares the account map with builders. The dedicated review
+  // pass may have skipped the session scan when it began with an empty queue.
+  const seen = [stop, ...(deps.retryLimits?.() ?? [])];
+  const saved = refreshAccounts(root, seen, now);
+  const merged = mergeAccounts(deps.accounts, seen, now, readCleared(root));
+  Object.assign(deps.accounts, saved, merged);
+}
+
+function reviewStop(
+  runtime: AgentRuntime,
+  agent: Agent,
+  review: ReviewRequest,
+  now: Date,
+) {
+  if (
+    (agent.status !== 'idle' &&
+      agent.status !== 'error' &&
+      agent.status !== 'closed') ||
+    !thirdPartySession(agent)
+  )
+    return null;
+  const seen = new Date(agent.updatedAt ?? review.startedAt ?? now);
+  if (
+    !Number.isFinite(seen.getTime()) ||
+    seen > now ||
+    seen.getTime() < Date.parse(review.startedAt ?? '')
+  )
+    return null;
+  const stop = sessionQuota(runtime, agent, seen);
+  if (
+    !stop ||
+    stop.seen > now ||
+    stop.seen.getTime() < Date.parse(review.startedAt ?? '')
+  )
+    return null;
+  const fresh = runtime.list().find((one) => one.id === agent.id);
+  return fresh &&
+    fresh.status === agent.status &&
+    fresh.provider === agent.provider &&
+    fresh.model === agent.model &&
+    fresh.updatedAt === agent.updatedAt &&
+    reviewOccupant(fresh, review)
+    ? stop
+    : null;
 }
 
 // The dispatch lock serializes both runners. A verdict can still arrive
@@ -1221,6 +1295,50 @@ export function tickReviews(deps: Deps) {
                   ? unlistedSession(runtime, review.agent)
                   : undefined;
               const missing = unlisted === 'missing';
+              if (review.status === 'active' && !review.verdict) {
+                let repeated = false;
+                if (!review.quotaStop && agent && agent.id === review.agent) {
+                  const stop = reviewStop(runtime, agent, review, deps.now());
+                  if (stop) {
+                    recordReviewStop(deps, stop);
+                    const now = deps.now();
+                    editReview(review, (current, save) => {
+                      if (
+                        current.status !== 'active' ||
+                        current.agent !== agent.id ||
+                        current.verdict
+                      )
+                        return;
+                      // An assistant answer is not a trusted provider event.
+                      // Grant one free retry per request, even across restarts.
+                      if (current.quotaRetried) {
+                        current.status = 'failed';
+                        repeated = true;
+                        current.finishedAt = now.toISOString();
+                      } else current.quotaStop = true;
+                      save();
+                    });
+                  }
+                }
+                if (review.quotaStop || repeated) {
+                  const id = review.agent;
+
+                  if (repeated)
+                    deps.out(
+                      `REVIEW ACTION: ${review.reviewer} ${reviewTarget(review)} hit quota again after its free retry; request it again`,
+                    );
+                  retireReview(deps, review, agent, listed, editReview);
+                  if (id && (!review.agent || review.archivedAt))
+                    retiredAgents.add(id);
+                  if (review.archivedAt) retired.push(review);
+                  if (review.quotaStop)
+                    trouble(
+                      review,
+                      `REVIEW ACTION: could not archive ${review.reviewer} ${reviewTarget(review)} after a quota stop; retrying next pass`,
+                    );
+                  return;
+                }
+              }
               let exhausted = false;
               if (
                 review.status === 'active' &&
@@ -1484,6 +1602,7 @@ export function tickReviews(deps: Deps) {
           : undefined;
 
       const noRoom: Reviewer[] = [];
+      const resets: Partial<Record<Reviewer, string>> = {};
       const noHost: Reviewer[] = [];
       let placement: ReturnType<typeof sessionHosts>;
       // The roles whose queued reviews wait on a full set of slots, so the
@@ -1531,17 +1650,21 @@ export function tickReviews(deps: Deps) {
         );
         const pickRole = () =>
           router().route(label, 0, undefined, placement?.accepts);
-        const waitForRoom = () => {
+        const waitForRoom = (choice: ReturnType<typeof pickRole>) => {
           // Route once without host capacity to distinguish a quota wait.
           const capacity =
             placement &&
             router().route(label, 0, undefined, placement.supports);
           const blocked = capacity?.entry && capacity.room ? noHost : noRoom;
+          if (blocked === noRoom) {
+            const until = nextReset((capacity ?? choice)?.candidates ?? []);
+            if (until) resets[reviewer] = until;
+          }
           if (!blocked.includes(reviewer)) blocked.push(reviewer);
         };
         const pick = pickRole();
         if (!pick?.entry || !pick.room) {
-          waitForRoom();
+          waitForRoom(pick);
           continue;
         }
         const due = startOrder(
@@ -1583,7 +1706,7 @@ export function tickReviews(deps: Deps) {
               route = pickRole();
             }
             if (!route?.entry || !route.room) {
-              waitForRoom();
+              waitForRoom(route);
               break;
             }
             const started = step(`start review ${review.id}`, () =>
@@ -1670,6 +1793,7 @@ export function tickReviews(deps: Deps) {
         writeDispatch(deps.paths, {
           ...baseDispatch(),
           noRoom,
+          ...(Object.keys(resets).length ? { resets } : {}),
           ...(noHost.length ? { noHost } : {}),
           ...(full.length ? { full } : {}),
           ...(atInstallationCap.length && installationCap
@@ -1782,7 +1906,13 @@ export function tickReviews(deps: Deps) {
 export function dispatchReviews(
   deps: Omit<
     Deps,
-    'mode' | 'accounts' | 'usage' | 'inactiveRoles' | 'source' | 'skipIfBusy'
+    | 'mode'
+    | 'accounts'
+    | 'usage'
+    | 'inactiveRoles'
+    | 'source'
+    | 'skipIfBusy'
+    | 'retryLimits'
   > & { seenLimits: () => SeenLimit[] },
 ) {
   const steps = deps.steps ?? untimedSteps;
@@ -1799,16 +1929,22 @@ export function dispatchReviews(
   );
   const now = deps.now();
   const shared = sharedRoot(deps.paths);
-  const limits = waiting
-    ? step('read session limits', () => deps.seenLimits())
-    : [];
+  let limits: SeenLimit[] | undefined;
+  const readLimits = () =>
+    (limits ??= step('read session limits', () => deps.seenLimits()));
   tickReviews({
     ...deps,
     mode: 'on',
     source: 'job',
     skipIfBusy: true,
+    retryLimits: readLimits,
     accounts: step('read accounts', () =>
-      mergeAccounts(readAccounts(shared), limits, now, readCleared(shared)),
+      mergeAccounts(
+        readAccounts(shared),
+        waiting ? readLimits() : [],
+        now,
+        readCleared(shared),
+      ),
     ),
     usage: step('read usage', () => readUsage(shared, now)),
     inactiveRoles: step('read stopped roles', () =>

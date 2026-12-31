@@ -305,6 +305,24 @@ function parseEntry(line: string): HistoryEntry | null {
   };
 }
 
+/**
+ * Keep a missing snapshot from losing a hard stop visible to the projection.
+ * The newest active observation wins per account and window. Use the snapshot
+ * on equal timestamps, including the last value for a repeated current window.
+ */
+export function routingReadings(
+  history: readonly HistoryEntry[],
+  usage: UsageReadings,
+  now: Date,
+) {
+  // mergeReadings keeps the first observation on a tie.
+  return mergeReadings(
+    [...usage].reverse(),
+    history.flatMap((poll) => poll.readings),
+    now,
+  );
+}
+
 /** How far past the kept window a poll may be before the file is trimmed. */
 const TRIM_MS = 60 * 60_000;
 
