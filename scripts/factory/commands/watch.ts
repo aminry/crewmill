@@ -1,6 +1,7 @@
 import { join, resolve } from 'node:path';
 import process from 'node:process';
 import type { BudgetDeps } from '../actions-budget.ts';
+import type { RateLimitDeps } from '../installation-rate-limit.ts';
 import { homedir } from 'node:os';
 import { commandPaths, type Command } from '../command-registry.ts';
 
@@ -71,6 +72,8 @@ export default {
     const { fullRunReader } = await import('../main-health-report.ts');
     const { budgetIncidentLines, consequenceOf, holdRun, judgeRun } =
       await import('../actions-budget.ts');
+    const { holdReviewGatesRateLimit, rateLimitIncidentLines } =
+      await import('../installation-rate-limit.ts');
     const { acknowledged } = await import('../watch-acks.ts');
     const {
       MAIN_RED_LABEL,
@@ -153,6 +156,21 @@ export default {
       return {
         hold: (kind: string, id: number) => holdRun(deps, kind, id),
         lines: () => budgetIncidentLines(deps),
+      };
+    };
+    const rateLimitWatch = (now: Date) => {
+      const deps: RateLimitDeps = {
+        paths,
+        run: realRunner,
+        repo: PRODUCT.repo,
+        workflow: PRODUCT.workflows.reviewGates,
+        now,
+        out: (line) =>
+          process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+      };
+      return {
+        hold: (id: number) => holdReviewGatesRateLimit(deps, id),
+        lines: () => rateLimitIncidentLines(deps),
       };
     };
     const all = rest.includes('--all');
@@ -414,6 +432,7 @@ export default {
         all: true,
         kinds: onlySet,
         budget: budgetWatch(now),
+        rateLimit: rateLimitWatch(now),
         hardware: hardware(
           !notify &&
             !hwJobActive &&
@@ -433,6 +452,7 @@ export default {
         {
           kinds: onlySet,
           budget: budgetWatch(now),
+          rateLimit: rateLimitWatch(now),
           hardware: hardware(
             !notify && (!onlySet || onlySet.has('hw-battery-acked')),
           ),

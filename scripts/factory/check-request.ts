@@ -7,13 +7,20 @@
 // every check on every push, as before.
 import type { SubjectState } from './fold.ts';
 import { REQUEST_SUITES, type RequestSuites } from './github-reads.ts';
+import {
+  judgeInstallationRateLimitRun,
+  RATE_LIMIT_MAX_RETRIES,
+  rateLimitRetryGate,
+  readRateLimitRetry,
+  recordRateLimitRetry,
+} from './installation-rate-limit.ts';
 import type { Paths } from './log.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import { readOwnerPull } from './pr-owner-markers.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import { CHECK_REQUEST, ownerOf, PRODUCT } from './project.ts';
 import type { Runner } from './runner.ts';
-import { recordBatch } from './state.ts';
+import { current, recordBatch } from './state.ts';
 
 /** How long after a request the `alsoRequired` checks may take to appear, by default. */
 export const CHECKS_GRACE_SECONDS = 120;
@@ -416,6 +423,33 @@ export interface RequestChecksOptions {
 const SHA = /^[0-9a-f]{40}$/;
 
 /**
+ * Inspect live GitHub workflow runs and check runs for a previously requested
+ * head. Shared by `requestChecks` and `pr-mover.ts` so both apply the same
+ * active-run, ambiguity, and failure detection rules.
+ */
+export function inspectRequestedRun(
+  run: Runner,
+  repo: string,
+  head: string,
+  askedAt: string,
+  settings: CheckRequestSettings,
+) {
+  const suites = readSuites(run, repo, head);
+  const runs = requestRuns(suites, settings, askedAt, true);
+  if (runs?.activeId) return { kind: 'active' as const, runId: runs.activeId };
+  if (!runs || runs.ambiguous || runs.unreadableRun)
+    return { kind: 'unreadable' as const };
+  const live = requestState(headChecks(run, repo, head, suites), settings, {
+    askedAt,
+    suites,
+    runs,
+  });
+  if (live.requestedChecks === 'unknown')
+    return { kind: 'unreadable' as const };
+  return { kind: 'live' as const, live };
+}
+
+/**
  * `crewmill-task request-checks pr:N`: ask for the heavy checks on the exact
  * pushed head of the session's own pull request, once per head, and record
  * the head. Then wait up to the grace for the `alsoRequired` checks and the
@@ -466,48 +500,189 @@ export function requestChecks(options: RequestChecksOptions): number {
     );
   const subject = `pr:${pr}`;
   const at = options.now();
+  // Judge any previously failed run outside the event-log writer lock so
+  // bounded GitHub job/annotation/log reads never block other writers.
+  let preJudged:
+    | {
+        runId: number;
+        judged: ReturnType<typeof judgeInstallationRateLimitRun>;
+      }
+    | undefined;
+  const snapshotPrior = current(options.paths).subjects[subject];
+  if (snapshotPrior?.fields.checks_requested_head === head) {
+    const preWait =
+      snapshotPrior.sha === head
+        ? checksWait(snapshotPrior, at.getTime(), settings)
+        : null;
+    if (preWait !== 'missing' && preWait !== 'failed')
+      return refuse(`checks are already requested for head ${head}`);
+    const preAskedAt =
+      typeof snapshotPrior.fields.checks_requested_at === 'string'
+        ? snapshotPrior.fields.checks_requested_at
+        : '';
+    const preInspected = inspectRequestedRun(
+      run,
+      repo,
+      head,
+      preAskedAt,
+      settings,
+    );
+    if (preInspected.kind === 'active')
+      return refuse(
+        `checks are still running on head ${head}, nothing else is needed: https://github.com/${repo}/actions/runs/${preInspected.runId}`,
+      );
+    if (preInspected.kind === 'unreadable')
+      return preWait === 'failed'
+        ? refuse(`checks are already requested for head ${head}`)
+        : refuse(
+            `could not read the workflow runs for head ${head}; push a new commit if the listing stays incomplete`,
+          );
+    if (preInspected.live.requestedChecks === 'failure') {
+      const runId =
+        'runId' in preInspected.live &&
+        typeof preInspected.live.runId === 'number' &&
+        Number.isSafeInteger(preInspected.live.runId) &&
+        preInspected.live.runId > 0
+          ? preInspected.live.runId
+          : undefined;
+      const judged =
+        runId !== undefined
+          ? judgeInstallationRateLimitRun(run, repo, runId)
+          : null;
+      if (runId !== undefined) preJudged = { runId, judged };
+      if (judged?.verdict === 'rate-limit') {
+        const retryState = readRateLimitRetry(
+          options.paths.root,
+          `checks:${pr}`,
+          head,
+        );
+        const decision = rateLimitRetryGate({
+          count: retryState.count,
+          lastAt: retryState.lastAt,
+          failedAt: judged.blockedAt,
+          askedAt: preAskedAt,
+          nowMs: at.getTime(),
+        });
+        if (!decision.allowed) {
+          return decision.reason === 'cap'
+            ? refuse(
+                `installation HTTP 403 rate limit retry cap (${RATE_LIMIT_MAX_RETRIES}) reached for head ${head}`,
+              )
+            : refuse(
+                `previous checks on head ${head} failed on GitHub installation HTTP 403 rate limit; retry after backoff at ${decision.retryAt}`,
+              );
+        }
+      } else {
+        if (preWait === 'failed')
+          return refuse(`checks are already requested for head ${head}`);
+        const link =
+          runId !== undefined
+            ? `https://github.com/${repo}/actions/runs/${runId}`
+            : `https://github.com/${repo}/pull/${pr}/checks`;
+        return refuse(
+          `live checks on head ${head} are failure results. Rerun the failed jobs or push a fix: ${link}`,
+        );
+      }
+    } else if (preWait === 'failed') {
+      return refuse(`checks are already requested for head ${head}`);
+    } else if (
+      preInspected.live.requestedChecks === 'pending' ||
+      !preInspected.live.missing.length
+    ) {
+      return refuse(
+        `checks on head ${head} are ${preInspected.live.requestedChecks}; no new request needed`,
+      );
+    }
+  }
   const result = recordBatch(
     options.paths,
     (state) => {
       const prior = state.subjects[subject];
+      let rateLimitRetry: { runId: number; expectedCount: number } | undefined;
       if (prior?.fields.checks_requested_head === head) {
-        if (
-          prior.sha !== head ||
-          checksWait(prior, at.getTime(), settings) !== 'missing'
-        )
+        const wait =
+          prior.sha === head ? checksWait(prior, at.getTime(), settings) : null;
+        if (wait !== 'missing' && wait !== 'failed')
           return { refuse: `checks are already requested for head ${head}` };
-        // The fold can lag a running workflow. Recheck under the same lock
-        // as the write, before toggling a label can cancel that workflow.
-        const suites = readSuites(run, repo, head);
-        const askedAt = String(prior.fields.checks_requested_at);
-        const runs = requestRuns(suites, settings, askedAt, true);
-        if (runs?.activeId)
-          return {
-            refuse: `checks are still running on head ${head}, nothing else is needed: https://github.com/${repo}/actions/runs/${runs.activeId}`,
-          };
-        const unreadable = {
-          refuse: `could not read the workflow runs for head ${head}; push a new commit if the listing stays incomplete`,
-        };
-        if (!runs || runs.ambiguous || runs.unreadableRun) return unreadable;
-        const live = requestState(
-          headChecks(run, repo, head, suites),
+        // Confirm the live workflow state under the lock before toggling a
+        // label, without running job-log reads while holding the event lock.
+        const askedAt =
+          typeof prior.fields.checks_requested_at === 'string'
+            ? prior.fields.checks_requested_at
+            : '';
+        const inspected = inspectRequestedRun(
+          run,
+          repo,
+          head,
+          askedAt,
           settings,
-          { askedAt, suites, runs },
         );
-        if (live.requestedChecks === 'unknown') return unreadable;
-        if (live.requestedChecks === 'failure') {
-          const link =
-            'runId' in live
-              ? `https://github.com/${repo}/actions/runs/${live.runId}`
-              : `https://github.com/${repo}/pull/${pr}/checks`;
+        if (inspected.kind === 'active')
           return {
-            refuse: `live checks on head ${head} are failure results. Rerun the failed jobs or push a fix: ${link}`,
+            refuse: `checks are still running on head ${head}, nothing else is needed: https://github.com/${repo}/actions/runs/${inspected.runId}`,
           };
-        }
-        if (live.requestedChecks === 'pending' || !live.missing.length)
+        if (inspected.kind === 'unreadable')
+          return wait === 'failed'
+            ? { refuse: `checks are already requested for head ${head}` }
+            : {
+                refuse: `could not read the workflow runs for head ${head}; push a new commit if the listing stays incomplete`,
+              };
+        const { live } = inspected;
+        if (live.requestedChecks === 'failure') {
+          const runId =
+            'runId' in live &&
+            typeof live.runId === 'number' &&
+            Number.isSafeInteger(live.runId) &&
+            live.runId > 0
+              ? live.runId
+              : undefined;
+          const judged =
+            runId !== undefined && preJudged?.runId === runId
+              ? preJudged.judged
+              : null;
+          if (judged?.verdict === 'rate-limit' && runId !== undefined) {
+            const retryState = readRateLimitRetry(
+              options.paths.root,
+              `checks:${pr}`,
+              head,
+            );
+            const decision = rateLimitRetryGate({
+              count: retryState.count,
+              lastAt: retryState.lastAt,
+              failedAt: judged.blockedAt,
+              askedAt,
+              nowMs: at.getTime(),
+            });
+            if (!decision.allowed) {
+              return decision.reason === 'cap'
+                ? {
+                    refuse: `installation HTTP 403 rate limit retry cap (${RATE_LIMIT_MAX_RETRIES}) reached for head ${head}`,
+                  }
+                : {
+                    refuse: `previous checks on head ${head} failed on GitHub installation HTTP 403 rate limit; retry after backoff at ${decision.retryAt}`,
+                  };
+            }
+            rateLimitRetry = { runId, expectedCount: retryState.count };
+          } else {
+            if (wait === 'failed')
+              return {
+                refuse: `checks are already requested for head ${head}`,
+              };
+            const link =
+              runId !== undefined
+                ? `https://github.com/${repo}/actions/runs/${runId}`
+                : `https://github.com/${repo}/pull/${pr}/checks`;
+            return {
+              refuse: `live checks on head ${head} are failure results. Rerun the failed jobs or push a fix: ${link}`,
+            };
+          }
+        } else if (wait === 'failed') {
+          return { refuse: `checks are already requested for head ${head}` };
+        } else if (live.requestedChecks === 'pending' || !live.missing.length) {
           return {
             refuse: `checks on head ${head} are ${live.requestedChecks}; no new request needed`,
           };
+        }
       }
       return {
         drafts: [
@@ -521,13 +696,24 @@ export function requestChecks(options: RequestChecksOptions): number {
             },
           },
         ],
-        beforeWrite: () =>
-          askChecks(run, settings, {
+        beforeWrite: () => {
+          if (
+            rateLimitRetry !== undefined &&
+            !recordRateLimitRetry(options.paths, `checks:${pr}`, {
+              head,
+              at: at.toISOString(),
+              expectedCount: rateLimitRetry.expectedCount,
+              runId: rateLimitRetry.runId,
+            })
+          )
+            return 'could not record the installation HTTP 403 retry state';
+          return askChecks(run, settings, {
             number: pr,
             head,
             branch: pull.head.ref,
             labels: pull.labels,
-          }),
+          });
+        },
       };
     },
     { now: () => at },
