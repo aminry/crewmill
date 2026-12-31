@@ -730,9 +730,13 @@ export interface ReadyPulls {
    * The pull request's body, head and head branch, and its base branch when
    * GitHub gave one, or null when unreadable.
    */
-  read(
-    number: number,
-  ): { body: string; head: string; branch: string; base?: string } | null;
+  read(number: number): {
+    body: string;
+    head: string;
+    branch: string;
+    base?: string;
+    labels?: { name: string }[];
+  } | null;
   /** Write the body; whether GitHub then holds it. */
   write(number: number, body: string): boolean;
   /**

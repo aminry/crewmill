@@ -164,6 +164,10 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   'main-push-red': { to: 'lead', everyMin: 60 },
   'main-revert': { to: 'lead', everyMin: Infinity, once: true },
   'review-gates-red': { to: 'lead', everyMin: Infinity, once: true },
+  // GitHub installation HTTP 403 rate limits failing multiple Review gates runs
+  // at once: one grouped alert holding per-run review-gates-red alerts until a
+  // subsequent Review gates run succeeds (installation-rate-limit.ts).
+  'review-gates-rate-limit': { to: 'lead', everyMin: 60 },
   // The account's Actions budget or artifact quota stops runs:
   // one incident for every run it fails, which holds their own alerts
   // (actions-budget.ts); again daily while it lasts.

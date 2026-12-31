@@ -396,6 +396,7 @@ test('only the kinds in the table are ever sent', () => {
     'main-revert': 'lead',
     'main-safety-replay-failed': 'lead',
     'review-gates-red': 'lead',
+    'review-gates-rate-limit': 'lead',
     'actions-budget': 'lead',
     'queue-draft-no-ci': 'lead',
     'staging-push-red': 'lead',

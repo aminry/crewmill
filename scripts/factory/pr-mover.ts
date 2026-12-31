@@ -58,10 +58,18 @@
 // from the facts without repeating one.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { checksWait } from './check-request.ts';
+import { askChecks, checksWait, inspectRequestedRun } from './check-request.ts';
 import { builderBranch, slotCanTake } from './claims.ts';
 import { pendingFoldIns } from './fold-in-hold.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
+import {
+  judgeInstallationRateLimitRun,
+  judgeReviewGatesRateLimit,
+  RATE_LIMIT_MAX_RETRIES,
+  rateLimitRetryGate,
+  readRateLimitRetry,
+  recordRateLimitRetry,
+} from './installation-rate-limit.ts';
 import { LockBusyError, withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import { inspectDraftMerge } from './pr-conflict-paths.ts';
@@ -115,6 +123,7 @@ import {
   g6Approved,
   g6Needed,
 } from './review-facts.ts';
+import { gateDispatchArgs } from './review-gates-guard.ts';
 import { requiredGates } from './review-gates-owed.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
 import {
@@ -205,6 +214,8 @@ export type ActionKind =
   | 'tell'
   | 'merge-base'
   | 'ready'
+  | 'retry-checks'
+  | 'retry-gate'
   | 'deadline'
   | 'handoff'
   | 'lead'
@@ -215,6 +226,8 @@ export const ACTION_KINDS: readonly ActionKind[] = [
   'tell',
   'merge-base',
   'ready',
+  'retry-checks',
+  'retry-gate',
   'deadline',
   'handoff',
   'lead',
@@ -281,6 +294,10 @@ export interface MoverRecord {
   bodyAt?: string;
   /** Last check for a failure requiring a builder, never proof for a transfer. */
   failureAt?: string;
+  /** Last check for an installation HTTP 403 retry on requested checks. */
+  rateLimitChecksAt?: string;
+  /** Last check for an installation HTTP 403 retry on Review gates. */
+  rateLimitGateAt?: string;
   /** Why the factory leaves this head alone (its base, say). */
   skip?: string;
   /** When a merge with the base's tip last found this head clean, which the facts had not caught up with ... */
@@ -415,6 +432,10 @@ function readRecord(number: string, raw: unknown): MoverRecord | undefined {
   )
     record.checks = { result: checks.result, at: checks.at };
   if (isoTime(entry.failureAt)) record.failureAt = entry.failureAt;
+  if (isoTime(entry.rateLimitChecksAt))
+    record.rateLimitChecksAt = entry.rateLimitChecksAt;
+  if (isoTime(entry.rateLimitGateAt))
+    record.rateLimitGateAt = entry.rateLimitGateAt;
   if (isoTime(entry.bodyAt)) record.bodyAt = entry.bodyAt;
   if (isoTime(entry.ownerSince)) record.ownerSince = entry.ownerSince;
   if (isoTime(entry.mergedAt)) record.mergedAt = entry.mergedAt;
@@ -946,6 +967,39 @@ function pass(deps: MoverDeps): string[] {
         listing = null;
       }
     return listing;
+  };
+  type GateWorkflowRun = {
+    id?: unknown;
+    status?: unknown;
+    conclusion?: unknown;
+    created_at?: unknown;
+    updated_at?: unknown;
+  };
+  // Recent Review gates workflow runs, read at most once a pass when a PR is
+  // blocked on a missing gate.
+  let gateWorkflowRuns: GateWorkflowRun[] | null | undefined;
+  const recentGateWorkflowRuns = (): GateWorkflowRun[] | null => {
+    if (gateWorkflowRuns !== undefined) return gateWorkflowRuns;
+    const answer = run(
+      'gh',
+      [
+        'api',
+        `repos/${PRODUCT_REPO}/actions/workflows/${encodeURIComponent(PRODUCT.workflows.reviewGates)}/runs?per_page=10`,
+      ],
+      { timeoutMs: 20_000 },
+    );
+    if (answer.code !== 0) return (gateWorkflowRuns = null);
+    try {
+      const parsed = JSON.parse(answer.stdout) as {
+        workflow_runs?: unknown;
+      };
+      gateWorkflowRuns = Array.isArray(parsed.workflow_runs)
+        ? (parsed.workflow_runs as GateWorkflowRun[])
+        : null;
+    } catch {
+      gateWorkflowRuns = null;
+    }
+    return gateWorkflowRuns;
   };
 
   const subjects = Object.entries(deps.state.subjects)
@@ -1939,7 +1993,302 @@ function pass(deps: MoverDeps): string[] {
       );
     };
 
+    const newestIso = (a: string | undefined, b: string | undefined) => {
+      if (!a) return b;
+      if (!b) return a;
+      return Date.parse(a) >= Date.parse(b) ? a : b;
+    };
+
+    /**
+     * Automatic retry after bounded backoff (and retry cap) when a PR's
+     * requested checks failed strictly on GitHub installation HTTP 403.
+     */
+    const retryRateLimitedChecks = () => {
+      if (
+        !checkRequest ||
+        record.skip !== undefined ||
+        record.state === 'held' ||
+        record.state === 'queued' ||
+        checksWait(subject, now, checkRequest) !== 'failed' ||
+        reads >= MOVER_READS
+      )
+        return;
+      const askedAt =
+        typeof subject.fields.checks_requested_at === 'string'
+          ? subject.fields.checks_requested_at
+          : undefined;
+      if (!askedAt) return;
+      const moverRetries = record.actions.filter(
+        (one) => one.kind === 'retry-checks',
+      );
+      const sharedRetry = readRateLimitRetry(
+        deps.paths.root,
+        `checks:${number}`,
+        head,
+      );
+      const priorCount = Math.max(moverRetries.length, sharedRetry.count);
+      const lastAt = newestIso(moverRetries.at(-1)?.at, sharedRetry.lastAt);
+      const preGate = rateLimitRetryGate({
+        count: priorCount,
+        lastAt,
+        askedAt,
+        nowMs: now,
+      });
+      if (!preGate.allowed) return;
+      if (
+        record.rateLimitChecksAt &&
+        now - Date.parse(record.rateLimitChecksAt) < CHECKS_RECHECK_MS
+      )
+        return;
+      reads += 1;
+      record.rateLimitChecksAt = at;
+      const inspected = inspectRequestedRun(
+        run,
+        PRODUCT_REPO,
+        head,
+        askedAt,
+        checkRequest,
+      );
+      if (
+        inspected.kind !== 'live' ||
+        inspected.live.requestedChecks !== 'failure'
+      )
+        return;
+      const runId =
+        'runId' in inspected.live &&
+        typeof inspected.live.runId === 'number' &&
+        Number.isSafeInteger(inspected.live.runId) &&
+        inspected.live.runId > 0
+          ? inspected.live.runId
+          : undefined;
+      if (runId === undefined) return;
+      const judged = judgeInstallationRateLimitRun(run, PRODUCT_REPO, runId);
+      if (judged?.verdict !== 'rate-limit') return;
+      const gate = rateLimitRetryGate({
+        count: priorCount,
+        lastAt,
+        failedAt: judged.blockedAt,
+        askedAt,
+        nowMs: now,
+      });
+      if (!gate.allowed) {
+        if (gate.reason === 'backoff')
+          record.rateLimitChecksAt = new Date(
+            Date.parse(gate.retryAt) - CHECKS_RECHECK_MS,
+          ).toISOString();
+        return;
+      }
+      if (reads >= MOVER_READS) return;
+      reads += 1;
+      const pull = pulls.read(pr);
+      if (!pull || pull.head !== head) return;
+      if (!isLandingBase(pull.base)) {
+        record.skip = 'base';
+        return;
+      }
+      const action = remember({ kind: 'retry-checks', at });
+      const labels =
+        pull.labels ??
+        labelsOf(subject)
+          .filter((label): label is string => typeof label === 'string')
+          .map((name) => ({ name }));
+      const error = askChecks(run, checkRequest, {
+        number: pr,
+        head,
+        branch: pull.branch,
+        labels,
+      });
+      recordRateLimitRetry(deps.paths, `checks:${number}`, {
+        head,
+        at,
+        runId,
+      });
+      action.result = error === undefined ? 'done' : 'error';
+      save();
+      deps.out(
+        error === undefined
+          ? `pr-mover: retried requested checks for ${PRODUCT_REPO}#${number} at ${head} after installation HTTP 403 rate limit (run ${runId}, attempt ${priorCount + 1}/${RATE_LIMIT_MAX_RETRIES})`
+          : `pr-mover: could not retry requested checks for ${PRODUCT_REPO}#${number} at ${head} after installation HTTP 403 rate limit: ${error}`,
+      );
+    };
+
+    /**
+     * Automatic retry after bounded backoff (and retry cap) when a PR is
+     * missing its Review gates check because a Review gates workflow run failed
+     * strictly on GitHub installation HTTP 403. A concluded Review gates check
+     * run on the head (including a genuine review-gate failure) is never
+     * retried here.
+     */
+    const retryRateLimitedGate = () => {
+      const blockers = subject.fields.queueBlockers;
+      if (
+        record.skip !== undefined ||
+        record.state === 'held' ||
+        record.state === 'queued' ||
+        !Array.isArray(blockers) ||
+        !blockers.includes('gate') ||
+        reads >= MOVER_READS
+      )
+        return;
+      const moverRetries = record.actions.filter(
+        (one) => one.kind === 'retry-gate',
+      );
+      const sharedRetry = readRateLimitRetry(
+        deps.paths.root,
+        `gate:${number}`,
+        head,
+      );
+      const priorCount = Math.max(moverRetries.length, sharedRetry.count);
+      const lastAt = newestIso(moverRetries.at(-1)?.at, sharedRetry.lastAt);
+      const preGate = rateLimitRetryGate({
+        count: priorCount,
+        lastAt,
+        nowMs: now,
+      });
+      if (!preGate.allowed) return;
+      if (
+        record.rateLimitGateAt &&
+        now - Date.parse(record.rateLimitGateAt) < CHECKS_RECHECK_MS
+      )
+        return;
+      reads += 1;
+      record.rateLimitGateAt = at;
+      const checkReply = run(
+        'gh',
+        [
+          'api',
+          `repos/${PRODUCT_REPO}/commits/${head}/check-runs?check_name=${encodeURIComponent(PRODUCT.reviewGates.name)}&app_id=${PRODUCT.reviewGates.appId}&filter=latest&per_page=100`,
+        ],
+        { timeoutMs: 20_000 },
+      );
+      if (checkReply.code !== 0) return;
+      let existingGateCheck: boolean;
+      try {
+        const parsed = JSON.parse(checkReply.stdout) as {
+          check_runs?: {
+            name?: unknown;
+            head_sha?: unknown;
+            app?: { id?: unknown };
+          }[];
+        };
+        if (!Array.isArray(parsed.check_runs)) return;
+        existingGateCheck = parsed.check_runs.some(
+          (check) =>
+            check.name === PRODUCT.reviewGates.name &&
+            check.head_sha === head &&
+            (check.app?.id === undefined ||
+              check.app.id === PRODUCT.reviewGates.appId),
+        );
+      } catch {
+        return;
+      }
+      // If Review gates already published a check run (success, genuine
+      // failure, or running) on this head, never treat it as a 403 outage.
+      if (existingGateCheck) return;
+      const workflowRuns = recentGateWorkflowRuns();
+      if (!workflowRuns) return;
+      const headAtMs =
+        typeof subject.fields.headAt === 'string'
+          ? Date.parse(subject.fields.headAt)
+          : NaN;
+      const headTime = Number.isFinite(headAtMs)
+        ? headAtMs
+        : Date.parse(record.headSince);
+      const failedConclusions = new Set([
+        'failure',
+        'timed_out',
+        'startup_failure',
+      ]);
+      const latestFailed = workflowRuns
+        .filter((item) => {
+          if (
+            typeof item.id !== 'number' ||
+            !Number.isSafeInteger(item.id) ||
+            item.id <= 0 ||
+            !failedConclusions.has(String(item.conclusion ?? ''))
+          )
+            return false;
+          const runAt = Date.parse(
+            String(item.updated_at ?? item.created_at ?? ''),
+          );
+          return Number.isFinite(runAt) && runAt >= headTime;
+        })
+        .sort(
+          (a, b) =>
+            Date.parse(String(b.updated_at ?? b.created_at ?? '')) -
+            Date.parse(String(a.updated_at ?? a.created_at ?? '')),
+        )[0];
+      if (!latestFailed) return;
+      const runId = latestFailed.id as number;
+      const judged = judgeReviewGatesRateLimit(
+        {
+          paths: deps.paths,
+          run,
+          repo: PRODUCT_REPO,
+          workflow: PRODUCT.workflows.reviewGates,
+          now: deps.now,
+          out: deps.out,
+        },
+        runId,
+        false,
+      );
+      if (judged?.verdict !== 'rate-limit') return;
+      const failedAt =
+        judged.blockedAt ??
+        (typeof latestFailed.updated_at === 'string'
+          ? latestFailed.updated_at
+          : typeof latestFailed.created_at === 'string'
+            ? latestFailed.created_at
+            : undefined);
+      const gate = rateLimitRetryGate({
+        count: priorCount,
+        lastAt,
+        failedAt,
+        nowMs: now,
+      });
+      if (!gate.allowed) {
+        if (gate.reason === 'backoff')
+          record.rateLimitGateAt = new Date(
+            Date.parse(gate.retryAt) - CHECKS_RECHECK_MS,
+          ).toISOString();
+        return;
+      }
+      if (reads >= MOVER_READS) return;
+      reads += 1;
+      const pull = pulls.read(pr);
+      if (!pull || pull.head !== head) return;
+      if (!pull.base || !isLandingBase(pull.base)) {
+        record.skip = 'base';
+        return;
+      }
+      const action = remember({ kind: 'retry-gate', at });
+      const reply = run(
+        'gh',
+        gateDispatchArgs(
+          PRODUCT_REPO,
+          pull.base,
+          { workflow: PRODUCT.workflows.reviewGates },
+          pr,
+        ),
+        { timeoutMs: 20_000 },
+      );
+      recordRateLimitRetry(deps.paths, `gate:${number}`, {
+        head,
+        at,
+        runId,
+      });
+      action.result = reply.code === 0 ? 'done' : 'error';
+      save();
+      deps.out(
+        reply.code === 0
+          ? `pr-mover: dispatched ${PRODUCT.workflows.reviewGates} for ${PRODUCT_REPO}#${number} at ${head} after installation HTTP 403 rate limit (run ${runId}, attempt ${priorCount + 1}/${RATE_LIMIT_MAX_RETRIES})`
+          : `pr-mover: could not dispatch ${PRODUCT.workflows.reviewGates} for ${PRODUCT_REPO}#${number} at ${head} after installation HTTP 403 rate limit`,
+      );
+    };
+
     derive();
+    retryRateLimitedChecks();
+    retryRateLimitedGate();
     // A told red stands only until a later run of the head goes green, which
     // the check notice tells, and records, only to a live owner (issue 110):
     // a red draft whose owner is away, or whose red has stood past its limit,

@@ -79,6 +79,7 @@ export function readyPulls(run: Runner, root: string): MoverPulls {
             ...(typeof pull.base?.ref === 'string'
               ? { base: pull.base.ref }
               : {}),
+            ...(Array.isArray(pull.labels) ? { labels: pull.labels } : {}),
           }
         : null;
     },

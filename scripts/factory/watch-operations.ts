@@ -9,6 +9,7 @@ import {
   type RunWatchHook,
 } from './watch-hook.ts';
 import { holdBudgetAlerts } from './actions-budget.ts';
+import { holdRateLimitAlerts } from './installation-rate-limit.ts';
 import { mergeBypassAlerts } from './mergify-hook.ts';
 import { quotaProbe, type WatchState } from './watch-probes.ts';
 
@@ -74,6 +75,7 @@ export const EVIDENCE_KINDS = [
   'main-revert',
   'actions-budget',
   'review-gates-red',
+  'review-gates-rate-limit',
   'nightly-red',
   'nightly-missing',
   'nightly-unreadable',
@@ -92,6 +94,16 @@ export const BUDGET_KINDS = [
   'nightly-new-failure',
   'main-push-red',
   'main-revert',
+] as const;
+
+/**
+ * The kinds the installation HTTP 403 rate-limit grouper judges a pass for
+ * (installation-rate-limit.ts): per-run review-gates-red lines and its own
+ * grouped alert.
+ */
+export const RATE_LIMIT_KINDS = [
+  'review-gates-rate-limit',
+  'review-gates-red',
 ] as const;
 
 // These lines can reach an agent session. Accept only the grammar of the
@@ -196,12 +208,28 @@ interface Options {
     hold: (kind: string, id: number) => boolean;
     lines: () => string[];
   };
+  /**
+   * Whether to hold a review-gates-red alert whose run failed strictly on a
+   * GitHub installation HTTP 403 rate limit (installation-rate-limit.ts), and
+   * the grouped alert lines.
+   */
+  rateLimit?: {
+    hold: (id: number) => boolean;
+    lines: () => string[];
+  };
 }
 
 export function watchOperations(
   run: Runner,
   state: WatchState,
-  { all, kinds, hardware, fallback, budget: offered }: Options,
+  {
+    all,
+    kinds,
+    hardware,
+    fallback,
+    budget: offered,
+    rateLimit: offeredRateLimit,
+  }: Options,
   getEvidence = readWatchEvidence,
   readBypass = (state: WatchState) =>
     mergeBypassAlerts(
@@ -214,6 +242,7 @@ export function watchOperations(
   const wanted = (...names: readonly string[]) =>
     !kinds || names.some((kind) => kinds.has(kind));
   const budget = wanted(...BUDGET_KINDS) ? offered : undefined;
+  const rateLimit = wanted(...RATE_LIMIT_KINDS) ? offeredRateLimit : undefined;
   const hw =
     !!hardware && (!kinds || [...kinds].some((kind) => kind.startsWith('hw-')));
   // A --push pass checks reachability only when its --only list names it.
@@ -226,7 +255,12 @@ export function watchOperations(
   const asked = wanted(...EVIDENCE_KINDS) || (!!all && hw);
   const read = asked ? getEvidence(state, checkReachability) : undefined;
   // Held before anything reads it: a held push to main opens no revert.
-  const evidence = read && budget ? holdBudgetAlerts(read, budget.hold) : read;
+  const afterBudget =
+    read && budget ? holdBudgetAlerts(read, budget.hold) : read;
+  const evidence =
+    afterBudget && rateLimit
+      ? holdRateLimitAlerts(afterBudget, rateLimit.hold)
+      : afterBudget;
   const pushed =
     asked && evidence === undefined && wanted('main-push-red')
       ? mainPushLines(run)
@@ -257,6 +291,7 @@ export function watchOperations(
     ...(main ?? []),
     ...(fallback && evidence ? evidence.main.failures.flatMap(fallback) : []),
     ...(evidence?.reviewGates ?? []),
+    ...(rateLimit ? rateLimit.lines() : []),
     ...(budget ? budget.lines() : []),
   ];
   const bypassLines = wanted('merge-bypass', 'merge-bypass-unreadable')

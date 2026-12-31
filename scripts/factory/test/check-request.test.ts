@@ -1721,3 +1721,215 @@ test('unnamed errors need a matching source or title, all held privately', () =>
   expect(w.leads[0]).not.toContain('invoice');
   expect(w.leads[0]).not.toContain('.ts');
 });
+
+test('retries requested checks after bounded backoff up to the retry cap on installation HTTP 403, and never retries ordinary failures', () => {
+  const paths = factoryPaths({
+    FACTORY_HOME: testTempDir('check-request-403-'),
+  });
+  let clock = Date.parse('2026-12-23T08:00:00.000Z');
+  let labels: string[] = [];
+  let runId = 42;
+  let failedAt = '2026-12-23T08:00:30.000Z';
+  let failureMode: 'rate-limit' | 'real' | 'unreadable' = 'rate-limit';
+  let currentHead = head;
+  const calls: string[][] = [];
+
+  const runner: Runner = (command, args) => {
+    calls.push([command, ...args]);
+    if (command === 'git' && args[0] === 'status') return ok('');
+    if (command === 'git' && args[0] === 'rev-parse')
+      return ok(currentHead + '\n');
+    const path = args.find((one) => one.startsWith('repos/')) ?? '';
+    if (path === `repos/${PRODUCT.repo}/pulls/4601`)
+      return ok({
+        number: 4601,
+        state: 'open',
+        body: `<!-- factory-owner: ${session} -->\n<!-- factory-owner-role: ${role} -->`,
+        labels: labels.map((name) => ({ name })),
+        head: {
+          sha: currentHead,
+          ref: `${role}/issue-4566`,
+          repo: { full_name: PRODUCT.repo },
+        },
+      });
+    if (args.includes('graphql'))
+      return ok({
+        data: {
+          repository: {
+            object: {
+              requestSuites: {
+                pageInfo: { hasPreviousPage: false },
+                nodes: [
+                  {
+                    databaseId: 10,
+                    status: 'COMPLETED',
+                    conclusion: 'FAILURE',
+                    workflowRun: {
+                      databaseId: runId,
+                      createdAt: failedAt,
+                      event: 'pull_request',
+                      file: { path: '.github/workflows/draft-checks.yml' },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      });
+    if (path.includes('/check-runs') && !path.includes('/annotations'))
+      return ok({
+        check_runs: [
+          {
+            id: 91,
+            name: 'Heavy suite',
+            status: 'completed',
+            conclusion: 'failure',
+            check_suite: { id: 10 },
+          },
+        ],
+      });
+    if (path.includes('/status')) return ok({ statuses: [] });
+    if (path.includes(`/actions/runs/${runId}/jobs?`))
+      return ok({
+        total_count: 1,
+        jobs: [
+          {
+            id: 910,
+            name: 'Heavy suite',
+            conclusion: 'failure',
+            completed_at: failedAt,
+          },
+        ],
+      });
+    if (path.includes('/check-runs/910/annotations'))
+      return ok([
+        {
+          annotation_level: 'failure',
+          message: 'Process completed with exit code 1.',
+        },
+      ]);
+    if (path.includes('/actions/jobs/910/logs')) {
+      if (failureMode === 'unreadable')
+        return { code: 1, stdout: '', stderr: 'HTTP 502' };
+      return ok(
+        failureMode === 'rate-limit'
+          ? '2026-12-23T08:00:29Z gh: API rate limit exceeded for installation ID 777111. (HTTP 403)\n##[error]Process completed with exit code 1.\n'
+          : 'FAIL src/app.test.ts\nAssertionError: expected 1 to be 2\n##[error]Process completed with exit code 1.\n',
+      );
+    }
+    if (args.includes('DELETE')) {
+      labels = [];
+      return ok([]);
+    }
+    if (args.includes('POST')) {
+      labels = ['run-heavy'];
+      runId += 1;
+      failedAt = new Date(clock + 10_000).toISOString();
+      return ok({});
+    }
+    return { code: 1, stdout: '', stderr: 'unexpected' };
+  };
+
+  const askAt = () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = task(['request-checks', 'pr:4601'], {
+      env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
+      paths,
+      runner,
+      now: () => new Date(clock),
+      sleep: (ms) => {
+        clock += ms;
+      },
+      out: (line) => out.push(line),
+      err: (line) => err.push(line),
+      checkRequest: label,
+    });
+    return { code, out, err };
+  };
+
+  const markFailed = (shaValue = currentHead) =>
+    record(paths, () => ({
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:4601',
+      sha: shaValue,
+      fields: {
+        foreign_head: false,
+        checksReadAt: clock,
+        requestedChecks: 'failure',
+      },
+    }));
+
+  // Initial request at 08:00:00Z fails on 403.
+  askAt();
+  markFailed();
+
+  // Ordinary check failure is never retried even past backoff.
+  failureMode = 'real';
+  clock = Date.parse('2026-12-23T08:30:00.000Z');
+  calls.length = 0;
+  const ordinary = askAt();
+  expect(ordinary.code).toBe(1);
+  expect(ordinary.err.at(-1)).toContain('already requested');
+  expect(writes(calls)).toEqual([]);
+
+  // Unreadable job log fails closed: never retried.
+  failureMode = 'unreadable';
+  calls.length = 0;
+  const unread = askAt();
+  expect(unread.code).toBe(1);
+  expect(unread.err.at(-1)).toContain('already requested');
+  expect(writes(calls)).toEqual([]);
+
+  // Strict installation HTTP 403: refused before 5m backoff.
+  failureMode = 'rate-limit';
+  failedAt = '2026-12-23T08:01:00.000Z';
+  clock = Date.parse('2026-12-23T08:04:00.000Z');
+  calls.length = 0;
+  const tooEarly = askAt();
+  expect(tooEarly.code).toBe(1);
+  expect(tooEarly.err.at(-1)).toContain('retry after backoff');
+  expect(writes(calls)).toEqual([]);
+
+  // Retry 1 allowed at 5m backoff (08:06:00Z).
+  clock = Date.parse('2026-12-23T08:06:00.000Z');
+  calls.length = 0;
+  askAt();
+  expect(writes(calls).map((call) => call[3])).toEqual(['DELETE', 'POST']);
+  markFailed();
+
+  // Retry 2 requires 10m backoff after retry 1's failure (08:06:10Z -> 08:16:10Z).
+  clock = Date.parse('2026-12-23T08:15:00.000Z');
+  calls.length = 0;
+  expect(askAt().err.at(-1)).toContain('retry after backoff');
+  expect(writes(calls)).toEqual([]);
+
+  clock = Date.parse('2026-12-23T08:17:00.000Z');
+  calls.length = 0;
+  askAt();
+  expect(writes(calls).map((call) => call[3])).toEqual(['DELETE', 'POST']);
+  markFailed();
+
+  // Retry 3 requires 20m backoff after retry 2's failure (08:17:10Z -> 08:37:10Z).
+  clock = Date.parse('2026-12-23T08:38:00.000Z');
+  calls.length = 0;
+  askAt();
+  expect(writes(calls).map((call) => call[3])).toEqual(['DELETE', 'POST']);
+  markFailed();
+
+  // Retry 4 hits retry cap (3) even long after backoff.
+  clock = Date.parse('2026-12-23T10:00:00.000Z');
+  calls.length = 0;
+  const capped = askAt();
+  expect(capped.code).toBe(1);
+  expect(capped.err.at(-1)).toContain('retry cap (3)');
+  expect(writes(calls)).toEqual([]);
+
+  // Pushing a new head resets the retry cap and allows a fresh request.
+  currentHead = next;
+  calls.length = 0;
+  askAt();
+  expect(writes(calls).map((call) => call[3])).toEqual(['DELETE', 'POST']);
+});

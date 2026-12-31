@@ -280,9 +280,10 @@ test('a pass that keeps any one push-and-nightly kind asks the hook and keeps it
     ...evidence.main.lines,
     ...evidence.reviewGates,
     ...evidence.nightly,
-    // The revert of the failed push and the budget incident of held runs.
+    // The revert of the failed push, the budget incident and the rate-limit burst.
     'ACTION main-revert run:6 reverted 0',
     'INCIDENT actions-budget factory:actions blocked 0',
+    'ACTION review-gates-rate-limit github:installation-403 open 2 review-gates-red alerts held since 2026-12-25T13:00:00.000Z, cause installation-http-403-rate-limit',
   ];
   const kindOf = (line: string) => line.split(' ')[1]!;
   expect([...new Set(fromHook.map(kindOf))].sort()).toEqual(
@@ -304,6 +305,12 @@ test('a pass that keeps any one push-and-nightly kind asks the hook and keeps it
         budget: {
           hold: () => false,
           lines: () => ['INCIDENT actions-budget factory:actions blocked 0'],
+        },
+        rateLimit: {
+          hold: () => false,
+          lines: () => [
+            'ACTION review-gates-rate-limit github:installation-403 open 2 review-gates-red alerts held since 2026-12-25T13:00:00.000Z, cause installation-http-403-rate-limit',
+          ],
         },
       },
       (_state, reachability) => {
