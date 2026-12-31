@@ -243,7 +243,7 @@ import {
   usageLimit,
   type UsageReadings,
 } from './usage.ts';
-import { Router, type Route } from './router.ts';
+import { Router, type Route, type RoutePolicy } from './router.ts';
 import { currentProviders } from './runtime-providers.ts';
 import { taskUsageReader } from './tokens.ts';
 import {
@@ -605,6 +605,10 @@ export interface Deps {
   scratch: string;
   /** The capacity router's table; ROUTES when absent. */
   routes?: Routes;
+  /** Whether the project overrides the desk role's modelRoutes; defaults to PROJECT_CONFIG.task.modelRoutes having the desk role. */
+  deskRouteOverride?: boolean;
+  /** Headroom routing policy override (tests); routePolicy() when absent. */
+  routePolicy?: RoutePolicy;
   /** When a session's usage limit resets, from Paseo's record (limit-resume.ts), or null; none is known when absent. */
   limit?: (agentId: string) => Date | null;
   /** The usage limits Paseo's records name now (limit-resume.ts); none when absent. */
@@ -7869,8 +7873,12 @@ function recycleDesk(
   const whyNot = quiet(listed, state);
   if (whyNot) return wait(whyNot);
   if (!incident) {
-    const picked = router.route(role);
-    if (picked) {
+    const deskRouted =
+      deps.deskRouteOverride ??
+      Object.hasOwn(PROJECT_CONFIG.task.modelRoutes ?? {}, role);
+    if (deskRouted) {
+      const picked = router.route(role);
+      if (!picked) return wait('the desk has no configured restart route');
       if (!picked.entry)
         return wait(`the restart account is unavailable (${picked.reason})`);
       if (!picked.room)
@@ -8647,6 +8655,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     now,
     inactiveRoles,
     state,
+    ...(deps.routePolicy ? { policy: deps.routePolicy } : {}),
     // Read when a role is first routed: a tick that starts nothing reads none.
     providers: () =>
       currentProviders(runtimeOf(deps), shared, deps.now(), {

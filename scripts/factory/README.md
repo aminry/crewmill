@@ -1323,6 +1323,7 @@ The request ignores failure summaries and asks again on missing or conflicting e
 The merge job judges approvals independently.
 
 The desk is eligible for one restart per UTC day after at least 30 minutes idle.
+By default the daily restart starts Claude Opus in `auto` mode; when a project overrides the desk role's `modelRoutes`, the daily restart picks from those routes through the headroom router and waits if none is available or has room.
 The recycle job leaves it in place during an active turn, an open ask the desk is handling, or a landing or deploy.
 Its successor reads the current part of the private `handover/lead.md` and starts with the status report and open owner decisions.
 Messages routed to the desk by the factory include owner decisions opened since its last turn.

@@ -70,6 +70,7 @@ Builder roles can use `sol`, `neon` and `sonnet`.
 The desk can use `antigravity-opus`, `opus`, `astra` and `neon`.
 G5 can use `neon`, `opus` and `astra`, and G6 can use `neon` and `opus`.
 A project can supply model order defaults under `task.modelRoutes`.
+Accounts listed in `routingPolicy.preferred` rank ahead of other accounts while within target, so moving a role onto a non-preferred route such as `neon` when weekly readings are present also requires updating `routingPolicy.preferred` or narrowing the role's `modelRoutes`.
 The `routingPolicy` object accepts these operating settings:
 
 | Field                    | Default                                           | Effect                                                                                                                                                                                                                                   |
