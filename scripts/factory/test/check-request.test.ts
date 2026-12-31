@@ -24,7 +24,7 @@ import {
   maintainFaults,
   type ReadGitHub,
 } from '../shared-checks.ts';
-import { signature } from '../check-signature.ts';
+import { errorLines, signature } from '../check-signature.ts';
 
 const session = '88f005b3-41c3-4af9-82cd-fc50f36aff1b';
 const other = '99f005b3-41c3-4af9-82cd-fc50f36ada10';
@@ -1410,6 +1410,73 @@ test('a shared failure leaves the usual request writer available', () => {
   expect(w.leads).toHaveLength(1);
   expect(w.ask()).toBe(0);
   expect(writes(w.calls)).toHaveLength(1);
+});
+test('the hosted and self-hosted job errors identify a lost runner regardless of its name', () => {
+  const hosted =
+    'The hosted runner: GitHub Actions 16 lost communication with the server.';
+  const selfHosted =
+    'The self-hosted runner: xxx lost communication with the server.';
+  const w = scenario();
+  w.fail(1, hosted);
+  w.fail(2, selfHosted);
+  w.pass();
+  expect(w.leads).toHaveLength(1);
+  expect(w.leads[0]).toContain('runner-lost');
+  expect(w.leads[0]).not.toContain('GitHub Actions 16');
+  for (const line of [hosted, selfHosted]) {
+    const records = errorLines('2026-12-30T07:08:09.000Z ' + line);
+    expect(records).toEqual([line]);
+    expect(signature('build', records)).toMatch(/^runner-lost/);
+  }
+});
+test('assertions that quote disk errors retain their file and title', () => {
+  const w = scenario();
+  const assertion = (
+    pr: number,
+    message: string,
+    path: string,
+    title: string,
+  ) =>
+    w.fail(pr, message, undefined, undefined, undefined, undefined, undefined, {
+      path,
+      title,
+    });
+  assertion(
+    1,
+    "expected 'ok' to be 'Disk full'",
+    'src/read.test.ts',
+    'read status',
+  );
+  assertion(
+    2,
+    "expected 'disk full' to be undefined",
+    'src/write.test.ts',
+    'write status',
+  );
+  w.pass();
+  expect(w.ids()).toEqual([]);
+  expect(w.leads).toEqual([]);
+  expect(
+    signature('test', ["expected 'disk full' to be undefined"]),
+  ).toBeUndefined();
+  expect(
+    signature('test', [
+      {
+        path: 'src/read.test.ts',
+        title: 'read status',
+        message: "expected 'ok' to be 'Disk full'",
+      },
+    ]),
+  ).toMatch(/^error-/);
+});
+test('a failing test title is part of the error even when it describes a full disk', () => {
+  const fail = (file: string, title: string) =>
+    signature('test', errorLines('FAIL ' + file + ' > ' + title));
+  const first = fail('src/disk.test.ts', 'warns when disk full');
+  expect(first).toMatch(/^error-/);
+  expect(first).not.toBe(fail('src/save.test.ts', 'warns when disk full'));
+  expect(first).not.toBe(fail('src/disk.test.ts', 'retries when disk full'));
+  expect(first).not.toBe(signature('test', ['Disk full']));
 });
 test('a bare exit status supplies no diagnostic', () => {
   expect(signature('build', [])).toBeUndefined();
