@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { withLock } from './lock.ts';
 import { backup } from './backup.ts';
 import { checkoutProgramDirectory } from './program-directory.ts';
+import { ownProjectRevision } from './project-bootstrap.ts';
 import { loadProjectSnapshot } from './project-file.ts';
 import { projectHome, readRegistry, refuseRealHome } from './projects.ts';
 
@@ -22,6 +23,10 @@ function targets(root: string) {
   });
 }
 
+export function projectBackupDirectory(root: string, home: string) {
+  return targets(root).find((target) => target.home === home)?.dir;
+}
+
 function checkBackupFolders(root: string, dir: string) {
   // Retention and partial cleanup must stay inside this project's tree.
   const base = join(root, 'backup');
@@ -37,7 +42,10 @@ function registeredProgram(home: string) {
   if (!lstatSync(home).isDirectory()) throw Error('invalid project home');
   const checkout = join(home, 'product');
   try {
-    const { config } = loadProjectSnapshot(checkout);
+    const { config } = loadProjectSnapshot(
+      checkout,
+      ownProjectRevision(checkout),
+    );
     return checkoutProgramDirectory({}, checkout, config.product.programDir);
   } catch {
     // A configuration error can include source text. Keep it out of backup.log.

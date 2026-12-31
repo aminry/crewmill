@@ -95,6 +95,8 @@ export default {
       withoutRouted,
     } = await import('../watch-notify.ts');
     const { declaredAlertLines } = await import('../declared-alerts.ts');
+    const { projectBackupDirectory } =
+      await import('../installation-backup.ts');
     const { backupCheckoutLines } = await import('../backup.ts');
     const { SLOW_KIND, contractTimeAlerts } =
       await import('../contract-times.ts');
@@ -220,8 +222,10 @@ export default {
         );
         return [];
       });
-    const backupCheckouts = () =>
-      backupCheckoutLines(join(paths.root, 'backup'));
+    const backupCheckouts = () => {
+      const dir = projectBackupDirectory(sharedRoot(paths), paths.root);
+      return dir ? backupCheckoutLines(dir) : [];
+    };
     const fleetReadinessHook = OPS_HOOKS.watchProbes.find(
       (probe) => probe.id === 'fleet-readiness',
     );

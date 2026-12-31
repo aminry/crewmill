@@ -125,7 +125,7 @@ function copyTree(
       copyTree(
         source,
         target,
-        previous && existsSync(previous) ? previous : undefined,
+        previous && safeStat(previous)?.isDirectory() ? previous : undefined,
         counts,
         join(within, name),
       );

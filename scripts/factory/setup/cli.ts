@@ -722,7 +722,11 @@ export async function doctorCommand(
   for (const warning of processReading()?.warnings ?? []) deps.io.err(warning);
   const { backupWarnings } = await import('../installation-backup.ts');
   try {
-    for (const warning of backupWarnings(deps.home)) deps.io.err(warning);
+    const { installationRoot } = await import('../projects.ts');
+    for (const warning of backupWarnings(
+      deps.home || installationRoot(deps.env),
+    ))
+      deps.io.err(warning);
   } catch (error) {
     deps.io.err('warning: cannot check backups: ' + (error as Error).message);
   }

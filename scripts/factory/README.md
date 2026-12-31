@@ -3280,7 +3280,7 @@ Use an empty private staging directory and verify both copies before replacing a
 
 ```sh
 snapshot="backup/projects/$id"
-restore=$(mktemp -d "$FACTORY_SCRATCH/restore.XXXXXX")
+restore=$(mktemp -d "${FACTORY_SCRATCH:-${TMPDIR:-/tmp}}/restore.XXXXXX") || exit 1
 cp -a "$snapshot/factory/$day" "$restore/factory"
 cp -a "$snapshot/program/$day" "$restore/program"
 ```

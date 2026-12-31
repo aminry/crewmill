@@ -17,7 +17,12 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { backupInstallation, backupWarnings } from '../installation-backup.ts';
+import { takeLock } from '../lock.ts';
+import {
+  backupInstallation,
+  backupWarnings,
+  projectBackupDirectory,
+} from '../installation-backup.ts';
 import { projectFixture } from './project-fixture.ts';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -500,6 +505,30 @@ describe('factory home events.jsonl and state.json backup (issue 3485)', () => {
   });
 });
 
+test('a folder replacing a file still allows the next program and home snapshots', () => {
+  const { source, backupDir } = setup();
+  const home = join(backupDir, '..');
+  mkdirSync(home, { recursive: true });
+  const notes = join(source, 'notes');
+  writeFileSync(notes, 'one');
+  writeFileSync(join(home, 'events.jsonl'), 'events');
+  const take = (day: string) =>
+    backup({ source, backupDir, factoryHome: home, day, out: () => {} });
+  expect(take('2026-12-01')).toMatchObject({ kind: 'done' });
+  unlinkSync(notes);
+  mkdirSync(notes);
+  writeFileSync(join(notes, 'a.md'), 'two');
+  for (const day of ['2026-12-02', '2026-12-03']) {
+    expect(take(day)).toMatchObject({ kind: 'done' });
+    expect(
+      readFileSync(join(backupDir, 'program', day, 'notes', 'a.md'), 'utf8'),
+    ).toBe('two');
+    expect(
+      readFileSync(join(backupDir, 'factory', day, 'events.jsonl'), 'utf8'),
+    ).toBe('events');
+  }
+});
+
 test('a daily installation pass isolates failures, retention and restore by registered home', async () => {
   const root = testTempDir('backup-installation-');
   const other = join(root, 'projects', 'other');
@@ -593,6 +622,29 @@ test('a daily installation pass isolates failures, retention and restore by regi
   const output = cli();
   expect(output).toContain('primary: backup:');
   expect(output).toContain('other: backup:');
+  expect(projectBackupDirectory(root, other)).toBe(second);
+  expect(projectBackupDirectory(root, root)).toBe(first);
+  const partial = join(second, 'program', '2026-12-05.partial');
+  mkdirSync(partial);
+  const release = takeLock(join(second, 'backup.lock'));
+  try {
+    const messages: string[] = [];
+    expect(
+      await backupInstallation(
+        root,
+        (line) => messages.push(line),
+        '2026-12-05',
+        2,
+      ),
+    ).toBe(1);
+    expect(
+      messages.some((line) => line.includes('other: backup: failed')),
+    ).toBe(true);
+    expect(existsSync(partial)).toBe(true);
+    expect(existsSync(join(first, 'factory', '2026-12-05'))).toBe(true);
+  } finally {
+    release();
+  }
   renameSync(second, join(root, 'saved'));
   symlinkSync(first, second);
   expect(await take('2027-01-01')).toBe(1);
