@@ -18,9 +18,9 @@ cd "$product"
 status=0
 # Let interactive work take both CPU and disk first.
 priority=(nice -n 10)
-if command -v taskpolicy >/dev/null; then
+if command -v taskpolicy >/dev/null && taskpolicy -b true 2>/dev/null; then
   priority=(taskpolicy -b "${priority[@]}")
-elif command -v ionice >/dev/null; then
+elif command -v ionice >/dev/null && ionice -c 3 true 2>/dev/null; then
   priority=(ionice -c 3 "${priority[@]}")
 fi
 "${priority[@]}" node --disable-warning=ExperimentalWarning --experimental-strip-types \
