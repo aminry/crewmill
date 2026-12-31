@@ -140,19 +140,18 @@ export function retireReviewSession(
         runtime.archive(id, { keepWorkspace: true });
       }
       const now = stamp();
-      const readSessionCost = sessionCostReader(dirs, TASK_PROJECT.team);
+      const resolved = row.cost
+        ? undefined
+        : resolveReviewCost(
+            row,
+            detail,
+            now,
+            sessionCostReader(dirs, TASK_PROJECT.team),
+          );
       withStoredReviews(paths, (rows, write) => {
         const current = selected(paths, rows, id);
         if (current.id !== row.id) throw new Error('Review session changed');
-        if (!current.cost) {
-          const resolved = resolveReviewCost(
-            current,
-            detail,
-            now,
-            readSessionCost,
-          );
-          if (resolved.cost) current.cost = resolved.cost;
-        }
+        if (!current.cost && resolved?.cost) current.cost = resolved.cost;
         current.archivedAt = now;
         write(rows);
       });

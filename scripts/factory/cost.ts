@@ -326,9 +326,9 @@ export function recoverTokens(
   }
   const since = new Date(`${from}T00:00:00.000Z`);
   const candidates = readAllReviews(deps.paths, { since }).filter((row) => {
-    if (row.status !== 'finished' || !row.agent || row.cost) return false;
-    const at =
-      row.finishedAt ?? row.archivedAt ?? row.startedAt ?? row.requestedAt;
+    if (row.status !== 'finished' || !row.archivedAt || !row.agent || row.cost)
+      return false;
+    const at = row.finishedAt ?? row.archivedAt;
     const day = at.slice(0, 10);
     return day >= from && day <= through;
   });
@@ -352,8 +352,9 @@ export function recoverTokens(
             snap?.created ??
             row.startedAt ??
             row.requestedAt,
+          ...(reading.estimated ? { estimated: true as const } : {}),
         });
-      } else if (snap) {
+      } else if (snap && reading.reason !== 'unpriced-model') {
         updates.set(row.id, {
           amount: snap.cost,
           at: row.finishedAt ?? row.archivedAt ?? deps.now().toISOString(),
@@ -399,7 +400,7 @@ export function costSnapshots(paths: Paths, fromDay?: string): Snapshot[] {
       since && Number.isFinite(since.getTime()) ? { since } : {},
     ).flatMap((review) => {
       const cost = review.cost;
-      if (!cost || !review.agent) return [];
+      if (!cost || cost.estimated || !review.agent) return [];
       return [
         {
           ts: cost.at,

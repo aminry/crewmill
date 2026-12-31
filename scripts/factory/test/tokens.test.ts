@@ -21,6 +21,7 @@ import {
   taskUsageReader,
   type Usage,
 } from '../tokens.ts';
+import { createSessionStore } from '../runtime/standalone/store.ts';
 import { utcDayOf } from '../prices.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PROJECT } from '../project.ts';
@@ -1333,11 +1334,148 @@ describe('sessionCostReader', () => {
     // 6. Unsupported provider -> non-retryable.
     h.agent(6, { provider: 'devin', role: 'reviewer' });
 
+    // 7. Mixed-model Codex session: unpriced main thread + priced subagent -> unpriced-model.
+    const mixedAgent = AGENT(7);
+    const mixedMain = '77777777-7777-4777-8777-777777777777';
+    const mixedSub = '88888888-8888-4888-8888-888888888888';
+    h.agent(7, {
+      provider: 'codex',
+      role: 'reviewer',
+      session: mixedMain,
+      created: '2026-12-31T04:55:00.000Z',
+    });
+    h.write(
+      join(
+        dirs.codexSessionsDir,
+        '2026',
+        '12',
+        '31',
+        `rollout-2026-12-31T04-55-00-${mixedMain}.jsonl`,
+      ),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-31T04:55:00.000Z',
+          type: 'session_meta',
+          payload: { id: mixedMain, session_id: mixedMain },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T04:55:00.000Z',
+          type: 'turn_context',
+          payload: { model: 'gpt-6.2-astra' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T04:56:00.000Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'r-mixed-main',
+            usage: {
+              input_tokens: 1000,
+              cached_input_tokens: 0,
+              cache_write_input_tokens: 0,
+              output_tokens: 200,
+            },
+          },
+        }),
+      ],
+    );
+    h.write(
+      join(
+        dirs.codexSessionsDir,
+        '2026',
+        '12',
+        '31',
+        `rollout-2026-12-31T04-56-00-${mixedSub}.jsonl`,
+      ),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-31T04:56:00.000Z',
+          type: 'session_meta',
+          payload: { id: mixedSub, session_id: mixedMain },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T04:56:00.000Z',
+          type: 'turn_context',
+          payload: { model: 'gpt-6.2-sol' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T04:57:00.000Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'r-mixed-sub',
+            usage: {
+              input_tokens: 100_000,
+              cached_input_tokens: 0,
+              cache_write_input_tokens: 0,
+              output_tokens: 10_000,
+            },
+          },
+        }),
+      ],
+    );
+
+    // 8. Paseo session from another team -> team-mismatch.
+    h.agent(8, {
+      provider: 'claude',
+      team: 'other-team',
+      role: 'reviewer',
+      session: claudeSession,
+    });
+
+    // 9. Standalone mixed-model session (priced + unpriced) and cross-team standalone session.
+    const store = createSessionStore({ home: standaloneHome });
+    const standaloneMixed = '99999999-9999-4999-8999-999999999991';
+    const standaloneOtherTeam = '99999999-9999-4999-8999-999999999992';
+    const baseStandalone = {
+      version: 1 as const,
+      role: 'reviewer',
+      entry: { provider: 'claude', model: 'claude-opus-5-6' },
+      cwd: CWD,
+      env: {},
+      provider: { sessionId: claudeSession, started: true },
+      status: 'archived' as const,
+      turns: 1,
+      createdAt: '2026-12-31T04:46:00.000Z',
+      updatedAt: '2026-12-31T04:50:00.000Z',
+      lastActivityAt: '2026-12-31T04:50:00.000Z',
+    };
+    store.create({
+      ...baseStandalone,
+      id: standaloneMixed,
+      labels: { team: TEAM, role: 'reviewer' },
+      costUsd: 0.5,
+      tokens: {
+        '2026-12-31': {
+          'claude-opus-5-6': {
+            input: 10_000,
+            cacheWrite5m: 0,
+            cacheWrite1h: 0,
+            cacheRead: 0,
+            output: 1000,
+            costUsd: 0.5,
+          },
+          'gpt-6.2-astra': {
+            input: 10_000,
+            cacheWrite5m: 0,
+            cacheWrite1h: 0,
+            cacheRead: 0,
+            output: 1000,
+          },
+        },
+      },
+    });
+    store.create({
+      ...baseStandalone,
+      id: standaloneOtherTeam,
+      labels: { team: 'other-team', role: 'reviewer' },
+      costUsd: 1.25,
+    });
+
     const read = sessionCostReader(dirs, TEAM);
     expect(read(claudeAgent, Date.parse('2026-12-31T04:46:00Z'))).toEqual({
       status: 'ok',
       amount: 3,
       provider: 'claude',
+      estimated: false,
       model: 'claude-opus-5-6',
       created: '2026-12-31T04:46:00.000Z',
       unpriced: 0,
@@ -1346,6 +1484,7 @@ describe('sessionCostReader', () => {
       status: 'ok',
       amount: 3,
       provider: 'antigravity',
+      estimated: true,
       model: 'claude-opus-5-5',
       created: '2026-12-31T04:50:00.000Z',
       unpriced: 0,
@@ -1353,6 +1492,26 @@ describe('sessionCostReader', () => {
     expect(read(astraAgent)).toEqual({
       status: 'unavailable',
       reason: 'unpriced-model',
+      retryable: false,
+    });
+    expect(read(mixedAgent, Date.parse('2026-12-31T04:55:00Z'))).toEqual({
+      status: 'unavailable',
+      reason: 'unpriced-model',
+      retryable: false,
+    });
+    expect(read(standaloneMixed)).toEqual({
+      status: 'unavailable',
+      reason: 'unpriced-model',
+      retryable: false,
+    });
+    expect(read(AGENT(8))).toEqual({
+      status: 'unavailable',
+      reason: 'team-mismatch',
+      retryable: false,
+    });
+    expect(read(standaloneOtherTeam)).toEqual({
+      status: 'unavailable',
+      reason: 'team-mismatch',
       retryable: false,
     });
     expect(read(AGENT(4))).toEqual({

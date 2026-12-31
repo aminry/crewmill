@@ -857,6 +857,7 @@ export function resolveReviewCost(
         model: detail?.model ?? reading.model ?? 'unknown',
         created:
           detail?.createdAt ?? reading.created ?? review.startedAt ?? now,
+        ...(reading.estimated ? { estimated: true as const } : {}),
       },
     };
   return { missing: { reason: reading.reason, retryable: reading.retryable } };
@@ -934,9 +935,28 @@ function retireReview(
       (!review.costRetrySince ||
         time.getTime() - Date.parse(review.costRetrySince) <
           REVIEW_COST_RETRY_MS);
+    const measured =
+      !review.cost && !quotaRetry
+        ? measuredReviewCost(review, inspected, now)
+        : undefined;
+    let archived = inspected.archived;
+    // When force-stopping a still-running finished review without a runtime
+    // cost yet, archive first and read the transcript/final cost on the next
+    // pass so in-flight work is not cut short by a partial reading.
+    if (force && !archived && !review.cost && !measured && !quotaRetry) {
+      if (!written(() => runtime.archive(review.agent!, { force: true })))
+        return;
+      archived = true;
+      if (review.status === 'finished' && withinRetry) {
+        deferForCost();
+        return;
+      }
+    }
     const resolved =
       !review.cost && !quotaRetry
-        ? resolveReviewCost(review, inspected, now, readSessionCost)
+        ? measured
+          ? { cost: measured, missing: undefined }
+          : resolveReviewCost(review, inspected, now, readSessionCost)
         : undefined;
     if (resolved?.cost) {
       edit(review, (current, save) => {
@@ -947,21 +967,14 @@ function retireReview(
         save();
       });
     } else if (resolved?.missing && review.status === 'finished') {
-      if (!force && resolved.missing.retryable && withinRetry) {
-        deferForCost();
-        return;
-      }
       costMissing = resolved.missing.reason;
     }
-    if (
-      !inspected.archived &&
-      !written(() => runtime.archive(review.agent!, { force }))
-    )
+    if (!archived && !written(() => runtime.archive(review.agent!, { force })))
       return;
-    // A force-stopped running turn may only flush its cost once archive stops
-    // it; defer workspace archive and archivedAt within the bounded retry window.
+    // The session is now archived and out of installation session caps; defer
+    // only workspace archive and archivedAt within the bounded retry window
+    // while a flushing transcript or finishing turn settles.
     if (
-      force &&
       !review.cost &&
       review.status === 'finished' &&
       resolved?.missing?.retryable &&

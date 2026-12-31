@@ -433,7 +433,13 @@ export function backfillReviewArchive(
   root: string,
   updates: ReadonlyMap<
     string,
-    { amount: number; model: string; at: string; created: string }
+    {
+      amount: number;
+      model: string;
+      at: string;
+      created: string;
+      estimated?: true;
+    }
   >,
   scope: ReviewHistoryScope,
   guard: (path: string) => void,

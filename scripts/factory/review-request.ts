@@ -211,7 +211,14 @@ export interface ReviewRequest extends ReviewTarget {
     id?: number;
     findings?: Findings;
   };
-  cost?: { amount: number; model: string; at: string; created: string };
+  cost?: {
+    amount: number;
+    model: string;
+    at: string;
+    created: string;
+    /** True when priced from local transcripts at list price rather than runtime-reported dollars. */
+    estimated?: true;
+  };
 }
 
 /**
@@ -414,6 +421,9 @@ export function parseReviewRow(raw: unknown): ReviewRequest | undefined {
     (row.costMissing !== undefined &&
       (typeof row.costMissing !== 'string' ||
         !COST_MISSING_REASON.test(row.costMissing))) ||
+    (row.cost !== undefined &&
+      row.cost.estimated !== undefined &&
+      row.cost.estimated !== true) ||
     !Number.isSafeInteger(row.attempts) ||
     row.attempts < 0 ||
     (row.startFailures !== undefined &&

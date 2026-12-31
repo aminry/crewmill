@@ -892,6 +892,8 @@ export type SessionCostResult =
       status: 'ok';
       amount: number;
       provider: string;
+      /** True when priced from local transcripts at list price for a non-Claude Paseo session. */
+      estimated: boolean;
       model?: string;
       created?: string;
       unpriced: number;
@@ -954,6 +956,14 @@ export function sessionCostReader(dirs: ContextDirs, team: string) {
           retryable: false,
         };
       const model = own.entry.model;
+      const days = Object.values(standaloneUsage(own, null));
+      const usage = days.length ? days.reduce(addUsage, emptyUsage()) : null;
+      if (usage && usage.unpriced > 0)
+        return {
+          status: 'unavailable',
+          reason: 'unpriced-model',
+          retryable: false,
+        };
       if (
         typeof own.costUsd === 'number' &&
         Number.isFinite(own.costUsd) &&
@@ -963,26 +973,20 @@ export function sessionCostReader(dirs: ContextDirs, team: string) {
           status: 'ok',
           amount: Math.round(own.costUsd * 1e6) / 1e6,
           provider: own.entry.provider,
+          estimated: false,
           ...(model ? { model } : {}),
           created: own.createdAt,
           unpriced: 0,
         };
-      const days = Object.values(standaloneUsage(own, null));
-      const usage = days.length ? days.reduce(addUsage, emptyUsage()) : null;
       if (usage && usage.dollars > 0)
         return {
           status: 'ok',
           amount: Math.round(usage.dollars * 1e6) / 1e6,
           provider: own.entry.provider,
+          estimated: false,
           ...(model ? { model } : {}),
           created: own.createdAt,
-          unpriced: usage.unpriced,
-        };
-      if (usage && usage.unpriced > 0)
-        return {
-          status: 'unavailable',
-          reason: 'unpriced-model',
-          retryable: false,
+          unpriced: 0,
         };
       if (own.turn || own.turns === 0)
         return {
@@ -1076,6 +1080,12 @@ export function sessionCostReader(dirs: ContextDirs, team: string) {
       };
     const days = Object.values(byDay);
     const total = days.length ? days.reduce(addUsage, emptyUsage()) : null;
+    if (total && total.unpriced > 0)
+      return {
+        status: 'unavailable',
+        reason: 'unpriced-model',
+        retryable: false,
+      };
     if (total && total.dollars > 0) {
       const configModel = text(
         (record.config as { model?: unknown } | undefined)?.model,
@@ -1086,17 +1096,12 @@ export function sessionCostReader(dirs: ContextDirs, team: string) {
         status: 'ok',
         amount: Math.round(total.dollars * 1e6) / 1e6,
         provider,
+        estimated: provider !== 'claude',
         ...(model ? { model } : {}),
         ...(created ? { created } : {}),
-        unpriced: total.unpriced,
+        unpriced: 0,
       };
     }
-    if (total && total.unpriced > 0)
-      return {
-        status: 'unavailable',
-        reason: 'unpriced-model',
-        retryable: false,
-      };
     return {
       status: 'unavailable',
       reason: 'no-usage-recorded',
