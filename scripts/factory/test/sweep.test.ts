@@ -3888,6 +3888,103 @@ test('a detached shortlist reproduces packed and reflog-only tips, then refuses 
   expect(read(false).reason).toContain('unsaved');
 });
 
+test('the shortlist keeps an oversized checkout without proposing a prefix', () => {
+  const t = setup();
+  const dir = t.folder('review-' + randomUUID(), {});
+  const meta = join(dir, '.git');
+  mkdirSync(meta);
+  const refs = Array.from(
+    { length: 4097 },
+    (_, i) => (i + 1).toString(16).padStart(40, '0') + ' refs/heads/b' + i,
+  );
+  writeFileSync(join(meta, 'packed-refs'), refs.join('\n') + '\n');
+  writeFileSync(join(meta, 'HEAD'), 'ref: refs/heads/b0\n');
+  writeFileSync(join(meta, 'index'), 'shortlist only');
+  writeFileSync(
+    join(meta, 'config'),
+    '[remote "origin"]\n url = https://github.com/' + PRODUCT_REPO + '.git\n',
+  );
+  const reading = { clones: [] };
+  expect(
+    reviewInspection.inspectReview(
+      t.home,
+      dir,
+      reading,
+      Date.now() + 8000,
+      true,
+    ),
+  ).toBe('invalid or excessive checkout tips');
+  expect(reading.clones).toEqual([]);
+});
+
+test('a large review needs every batch and a fresh matching Git inspection', () => {
+  const { t, rows, add } = reviewBacklog();
+  const folder = add();
+  const dir = join(folder, 'code');
+  mkdirSync(dir);
+  const git = reviewGit(dir);
+  git('init', '-q', '-b', 'main');
+  git('remote', 'add', 'origin', 'https://github.com/' + PRODUCT_REPO + '.git');
+  const input = Array.from(
+    { length: 98 },
+    (_, i) =>
+      `commit refs/heads/b${i}\ncommitter Test <test@example.org> 1234567890 +0000\ndata ${String(i).length}\n${i}\n\n`,
+  ).join('');
+  execFileSync('git', ['-C', dir, 'fast-import', '--quiet'], { input });
+  git('checkout', '-q', '--detach', 'b0');
+  git('tag', '-a', '-m', 'packed tag', 'tagged', 'b2');
+  git('pack-refs', '--all');
+  const tips = git('rev-list', '--no-walk', '--branches').split('\n').sort();
+  expect(tips).toHaveLength(98);
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  const batches: string[][] = [];
+  const run: Runner = (cmd, args, opts) => {
+    if (cmd !== 'gh') return t.run(cmd, args, opts);
+    const meter = { remaining: 4500, limit: 5000 };
+    if (args[1] === 'rate_limit')
+      return {
+        code: 0,
+        stdout: JSON.stringify({ resources: { core: meter, graphql: meter } }),
+        stderr: '',
+      };
+    const batch = [
+      ...args.at(-1)!.matchAll(/object\(oid:"([a-f0-9]{40})"\)/g),
+    ].map((m) => m[1]!);
+    batches.push(batch);
+    const data = Object.fromEntries(
+      batch.map((oid, i) => [
+        'r' + i,
+        {
+          id: 'repo1',
+          nameWithOwner: PRODUCT_REPO,
+          object: batches.length === 2 && oid === tips[97] ? null : { oid },
+        },
+      ]),
+    );
+    if (batches.length === 3) git('checkout', '-q', '--detach', 'b1');
+    return { code: 0, stdout: JSON.stringify({ data }), stderr: '' };
+  };
+  using reads = vi.spyOn(reviewInspection, 'inspectReview');
+  const tick = () => {
+    t.world.now += HOUR;
+    afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+  };
+  tick();
+  expect(batches).toEqual([tips.slice(0, 96)]);
+  expect(existsSync(folder)).toBe(true);
+  tick();
+  expect(batches[1]).toEqual(tips.slice(96));
+  expect(existsSync(folder)).toBe(true);
+  expect(reads.mock.calls.map((call) => call[4])).toEqual([true, true]);
+  tick();
+  expect(batches[2]).toEqual([tips[97]]);
+  expect(existsSync(folder)).toBe(true);
+  expect(t.out.join(' ')).toContain('changed or in use');
+  tick();
+  expect(batches).toHaveLength(3);
+  expect(existsSync(folder)).toBe(false);
+});
+
 test('the hourly shortlist batches 96 distinct tips and rechecks confirmed clones with Git', () => {
   const { t, rows, add } = reviewBacklog();
   const folders = Array.from({ length: 97 }, add);

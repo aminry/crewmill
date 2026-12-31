@@ -29,6 +29,11 @@ export interface ReviewClone {
 const oid = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 
+// Bound the complete evidence sent by a runner independently of the
+// per-request GitHub allowance. Never truncate a checkout to fit a query.
+const MAX_TIPS = 4096;
+const MAX_REF_ENTRIES = 8192;
+
 export function validClones(value: unknown): value is ReviewClone[] {
   return (
     Array.isArray(value) &&
@@ -47,7 +52,7 @@ export function validClones(value: unknown): value is ReviewClone[] {
         validRepository(one.repository) &&
         oid(one.head) &&
         Array.isArray(one.commits) &&
-        one.commits.length <= 96 &&
+        one.commits.length <= MAX_TIPS &&
         one.commits.every(oid) &&
         one.commits.includes(one.head),
     )
@@ -81,12 +86,23 @@ function proposedTips(source: string, identity: string, until: number) {
   const refs = new Map<string, string>();
   const packed = join(source, 'packed-refs');
   if (existsSync(packed)) {
+    let previous: string | undefined;
     for (const line of read(packed).split('\n')) {
       if (line.startsWith('#')) continue;
+      // A packed annotated tag records its peeled target on the next line.
+      // Git must still reproduce that target in the removal inspection.
+      if (line.startsWith('^')) {
+        const peeled = line.slice(1);
+        if (!previous || !oid(peeled)) return;
+        refs.set(previous, peeled);
+        previous = undefined;
+        continue;
+      }
       const [tip, ref] = line.split(' ');
       if (!oid(tip) || !ref?.startsWith('refs/')) return;
       refs.set(ref, tip);
-      if (refs.size > 96) return;
+      previous = ref;
+      if (refs.size > MAX_REF_ENTRIES) return;
     }
   }
   const tips = new Set<string>();
@@ -98,7 +114,7 @@ function proposedTips(source: string, identity: string, until: number) {
     for (const dir of dirs) {
       if (Date.now() >= until || !lstatSync(dir).isDirectory()) return;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (++count > 256) return;
+        if (++count > MAX_REF_ENTRIES || Date.now() >= until) return;
         const file = join(dir, entry.name);
         if (entry.isDirectory()) {
           dirs.push(file);
@@ -134,8 +150,10 @@ function proposedTips(source: string, identity: string, until: number) {
     if (!oid(tip)) return;
     tips.add(tip);
   }
+  if (remaining < 0) return;
+  if (tips.size > MAX_TIPS) return 'invalid or excessive checkout tips';
   const clone = { identity, repository, head, commits: [...tips].sort() };
-  if (remaining >= 0 && validClones([clone])) return clone;
+  if (validClones([clone])) return clone;
 }
 
 // Git discovers only our private metadata directory. Treat origin as data,
@@ -164,6 +182,7 @@ export function inspectReview(
   ]);
   if (shortlist && reading !== 'dependencies') {
     const hint = proposedTips(source, identity, until);
+    if (typeof hint === 'string') return hint;
     if (hint) {
       reading.clones.push(hint);
       return;

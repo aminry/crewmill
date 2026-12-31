@@ -121,7 +121,9 @@ export class CommitProof {
       this.saved.add(key);
       return true;
     }
-    this.pending.add(key);
+    // A later pass starts with the first tip still missing a receipt.
+    // Only retain the distinct misses this pass can actually ask about.
+    if (this.pending.size < BATCH) this.pending.add(key);
     return false;
   }
 

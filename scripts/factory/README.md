@@ -2998,6 +2998,8 @@ The sweep removes links without following them.
 If checkout proof fails, the job can still prune idle downloads directly under the review and ignored node_modules inside a checkout when neither HEAD nor the index tracks them.
 The armed hourly scratch sweep retries up to 384 finished reviews separately from its daily listing, without the quiet day or listing delay.
 The shortlist collects Git tips before checking the index and working tree, so one GitHub request can confirm up to 96 distinct commits.
+For a review checkout with up to 4,096 distinct tips, each pass skips confirmed commits and asks about the next missing ones.
+The checkout stays if any tip lacks confirmation, including when earlier receipts expire before the last batch succeeds.
 Only a full inspection with matching checkout evidence can authorize removal.
 The pass reads the review records once and checks file identities, sizes and change times again before removal.
 The sweep rereads only changed files, at most 128 times per file per pass.
