@@ -1367,30 +1367,35 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     const noStore = { 'Cache-Control': 'no-store' };
     try {
       // Match ui/analytics.ts: one latest snapshot per repository slug.
-      const latest = new Map<string, DashboardProject>();
+      // Capture summary and state synchronously before any await.
+      const latest = new Map<
+        string,
+        {
+          project: DashboardProject;
+          summary: NonNullable<NonNullable<Store['views']>['analytics']>;
+          state: NonNullable<Store['state']>;
+        }
+      >();
       for (const one of targets) {
         const summary = one.store.views?.analytics;
+        const state = one.store.state;
         if (
           !summary ||
+          !state ||
           summary.unavailable.includes('repository') ||
           summary.unavailable.includes('events')
         )
           continue;
-        if (!one.store.state) continue;
         const key = summary.repo.toLowerCase();
         const previous = latest.get(key);
-        const previousAsOf = previous?.store.views?.analytics?.asOf;
         if (
           !previous ||
-          !previousAsOf ||
-          Date.parse(previousAsOf) < Date.parse(summary.asOf)
+          Date.parse(previous.summary.asOf) < Date.parse(summary.asOf)
         )
-          latest.set(key, one);
+          latest.set(key, { project: one, summary, state });
       }
       const matched: Check[] = [];
-      for (const one of latest.values()) {
-        const summary = one.store.views!.analytics!;
-        const state = one.store.state!;
+      for (const { project: one, summary, state } of latest.values()) {
         const pulls = filter.model
           ? new Set(
               summary.landings
