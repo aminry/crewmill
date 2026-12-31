@@ -481,6 +481,12 @@ function checkProjectConfig(
   const reviewedProviders = new Set(
     Object.values(MODEL_ENTRIES).map((entry) => entry.provider),
   );
+  for (const name of policy?.builderFallbackOrder ?? []) {
+    if (!KNOWN_ACCOUNTS.includes(name) && !reviewedProviders.has(name))
+      throw new Error(
+        'project.usage.routingPolicy.builderFallbackOrder contains an unknown account or provider',
+      );
+  }
   let floors = 0;
   for (const [provider, bounds] of Object.entries(
     policy?.outcomes?.providers ?? {},

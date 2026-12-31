@@ -671,6 +671,8 @@ test('the current lead can apply routing settings and see their defaults and aud
   const identity = { PASEO_AGENT_ID: lead, FACTORY_AGENT_ROLE: 'lead' };
   const before = JSON.parse(f.run(['config', 'show']).stdout);
   expect(before.routingPolicy).toMatchObject({
+    builderRanking: 'projected',
+    builderFallbackOrder: [],
     targetPct: 90,
     secondSessionMarginPct: 10,
     preferred: ['claude', 'antigravity-claude'],
@@ -679,16 +681,21 @@ test('the current lead can apply routing settings and see their defaults and aud
     boostHours: 48,
     reserved: { 'antigravity-gemini': ['reviewer', 'security'] },
   });
-  const applied = f.apply({ routingPolicy: customRoutingPolicy }, identity);
+  const policy = {
+    ...customRoutingPolicy,
+    builderRanking: 'weeklyRemaining',
+    builderFallbackOrder: ['antigravity', 'codex'],
+  };
+  const applied = f.apply({ routingPolicy: policy }, identity);
   expect(applied.status, applied.stdout + applied.stderr).toBe(0);
   expect(JSON.parse(f.run(['config', 'show']).stdout).routingPolicy).toEqual(
-    customRoutingPolicy,
+    policy,
   );
   const audit = JSON.parse(readFileSync(f.log, 'utf8'));
   expect(audit.fields).toMatchObject({
     operator: 'lead:' + lead,
     old: { routingPolicy: before.routingPolicy },
-    new: { routingPolicy: customRoutingPolicy },
+    new: { routingPolicy: policy },
     changed: ['routingPolicy'],
   });
 });
@@ -971,6 +978,8 @@ test.each([
   [{ targetPct: 0 }, 'routingPolicy.targetPct'],
   [{ secondSessionMarginPct: -1 }, 'routingPolicy.secondSessionMarginPct'],
   [{ secondSessionMarginPct: 101 }, 'routingPolicy.secondSessionMarginPct'],
+  [{ builderRanking: 'bad' }, 'routingPolicy.builderRanking'],
+  [{ builderFallbackOrder: ['bad'] }, 'unknown account or provider'],
   [{ bandPct: -1 }, 'routingPolicy.bandPct'],
   [{ dwellMinutes: -1 }, 'routingPolicy.dwellMinutes'],
   [{ boostHours: -1 }, 'routingPolicy.boostHours'],
