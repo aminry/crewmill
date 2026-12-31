@@ -214,7 +214,7 @@ function followed(path: string, depth = 0): string {
  * check of `refuseRealFactoryHome` in log.ts, which this file cannot import:
  * it must load without a product checkout.
  */
-function refuseRealHome(root: string, env: NodeJS.ProcessEnv) {
+export function refuseRealHome(root: string, env: NodeJS.ProcessEnv) {
   if (!env.VITEST && !process.env.VITEST) return;
   const target = followed(root);
   const legacy = legacyInstallationIfValid();

@@ -34,7 +34,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { HANDOVER_DIR, ROSTER_FILE, SEAT_STATE } from './seat-state.ts';
+import { HANDOVER_DIR, ROSTER_FILE, SEAT_STATE } from './seat-files.ts';
 
 export const KEEP_DAYS = 14;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -154,7 +154,8 @@ function copyTree(
 function safeStat(path: string) {
   try {
     return lstatSync(path);
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return undefined;
   }
 }

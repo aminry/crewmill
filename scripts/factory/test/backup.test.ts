@@ -1,6 +1,7 @@
 // Real folders in a temporary tree: a program folder, and the backup folder the
 // snapshots go in. Nothing here reads or writes the real factory home.
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -15,6 +16,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { backupInstallation, backupWarnings } from '../installation-backup.ts';
+import { projectFixture } from './project-fixture.ts';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
@@ -494,4 +498,99 @@ describe('factory home events.jsonl and state.json backup (issue 3485)', () => {
       '2026-12-12',
     ]);
   });
+});
+
+test('a daily installation pass isolates failures, retention and restore by registered home', async () => {
+  const root = testTempDir('backup-installation-');
+  const other = join(root, 'projects', 'other');
+  const first = join(root, 'backup');
+  const second = join(first, 'projects', 'other');
+  const projects = [
+    {
+      id: 'other',
+      repo: 'example/other',
+      home: 'projects/other',
+      enabled: false,
+    },
+    { id: 'primary', repo: 'example/primary', home: '.', enabled: true },
+  ];
+  writeFileSync(
+    join(root, 'projects.json'),
+    JSON.stringify({ version: 1, projects }),
+  );
+  const lines: string[] = [];
+  const take = (day: string) =>
+    backupInstallation(root, (line) => lines.push(line), day, 2);
+  const program = (home: string) =>
+    join(home, 'product', '.superpowers', 'program');
+  for (const home of [root, other]) {
+    projectFixture(join(home, 'product'));
+    mkdirSync(join(program(home), 'handover'), { recursive: true });
+    mkdirSync(join(home, 'handover'));
+    writeFileSync(join(program(home), 'handover', 'builder.md'), home);
+    writeFileSync(join(home, 'handover', 'lead.md'), home);
+    writeFileSync(join(home, 'events.jsonl'), home);
+  }
+  const days = [
+    '2026-12-01',
+    '2026-12-02',
+    '2026-12-03',
+    '2026-12-04',
+  ] as const;
+  expect(await take(days[0])).toBe(0);
+  expect(await take(days[1])).toBe(0);
+  for (const [dir, home] of [
+    [first, root],
+    [second, other],
+  ] as const) {
+    const builder = (day: string) =>
+      join(dir, 'program', day, 'handover', 'builder.md');
+    expect(readFileSync(builder(days[1]), 'utf8')).toBe(home);
+    expect(statSync(builder(days[1])).ino).toBe(statSync(builder(days[0])).ino);
+    expect(
+      readFileSync(join(dir, 'factory', days[1], 'events.jsonl'), 'utf8'),
+    ).toBe(home);
+  }
+  renameSync(join(other, 'product'), join(other, 'unavailable'));
+  for (const day of days.slice(2)) expect(await take(day)).toBe(1);
+  expect(lines.some((line) => line.includes('other: backup: failed'))).toBe(
+    true,
+  );
+  for (const part of ['factory', 'program']) {
+    expect(snapshots(join(first, part))).toEqual(days.slice(2));
+    expect(snapshots(join(second, part))).toEqual(days.slice(0, 2));
+  }
+  expect(backupWarnings(root, Date.parse(days[2]))).toEqual([]);
+  const now = Date.parse(days[3]);
+  expect(backupWarnings(root, now)).toEqual([expect.stringContaining('other')]);
+  renameSync(join(other, 'unavailable'), join(other, 'product'));
+  expect(await take(days[3])).toBe(0);
+  expect(backupWarnings(root, now)).toEqual([]);
+  for (const part of ['factory', 'program']) {
+    expect(snapshots(join(first, part))).toEqual(days.slice(2));
+    expect(snapshots(join(second, part))).toEqual([days[1], days[3]]);
+    const dest = join(root, 'restore', part);
+    cpSync(join(second, part, days[3]), dest, { recursive: true });
+    const name = part === 'factory' ? 'lead.md' : 'builder.md';
+    expect(readFileSync(join(dest, 'handover', name), 'utf8')).toBe(other);
+  }
+  // The scheduled CLI has no selected checkout. Even an invalid first
+  // checkout must leave the installation command reachable.
+  const cli = () =>
+    execFileSync('bash', [join(import.meta.dirname, '../backup/tick.sh')], {
+      env: {
+        ...process.env,
+        FACTORY_HOME: root,
+        FACTORY_INSTALLATION_HOME: root,
+        FACTORY_PRODUCT_DIR: join(root, 'missing'),
+        FACTORY_PROGRAM_DIR: '',
+      },
+      encoding: 'utf8',
+    });
+  writeFileSync(join(root, 'backup.off'), '');
+  expect(cli()).toContain('backup: off');
+  unlinkSync(join(root, 'backup.off'));
+  const output = cli();
+  expect(output).toContain('primary: backup:');
+  expect(output).toContain('other: backup:');
 });

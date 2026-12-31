@@ -3259,6 +3259,13 @@ To recover in a scratch clone, run `git fetch origin refs/pull/<number>/head`, c
 ## Program folder backup
 
 `crewmill backup` (`backup.ts`) takes one dated snapshot a day of the program folder (`.superpowers/program`: handovers, the rules page, the roster, the ledger, task folders), which is in no git repository (`.superpowers/` is ignored), and also copies the event log, folded state, roster, seat decisions and standing handovers from the factory home into `backup/factory/<UTC date>` (mode `0600`, independent copies, never hard-linked or following symlinks, pruned to 14 days).
+The daily job visits every entry in `projects.json`, including disabled projects.
+The project at the installation root keeps the original paths even when the registry order changes.
+Each other project has its own `backup/projects/<id>/` with the same `program/`, `factory/` and `last` layout.
+Each project keeps its own 14 snapshots of each kind.
+A failure names the project in the log and gives the pass a failing exit status after it attempts the other projects.
+The next tick retries missing snapshots.
+`crewmill doctor` warns by project when neither today nor yesterday (UTC) has both snapshots.
 A snapshot is a full copy in `backup/program/<UTC date>` in the factory home; a file with the same size and modification time as in the previous snapshot is a hard link to it, so a day costs only what changed.
 Left out are every `node_modules` and every folder below the program folder that holds a `.git` entry: a git worktree or clone is code, whose work belongs in git.
 The backup line names each checkout it left out, so move one that holds unpushed work to the scratch root.
@@ -3268,6 +3275,18 @@ Nothing is deleted from the source or from a snapshot; only whole snapshots beyo
 A folder without a builder `handover/` directory is refused, so a wrong path never takes a snapshot of nothing.
 `backup/install.sh on|off` installs the launchd job (hourly check, acts once a day, log `backup.log` in the factory home); `backup.off` there stops it.
 To restore, copy out of a snapshot (`cp -a backup/program/<date>/. <folder>/`) and never edit a snapshot in place, because unchanged files are shared between days.
+For another registered project, run these commands from the installation home with its registry ID and one complete UTC date.
+Use an empty private staging directory and verify both copies before replacing any live files.
+
+```sh
+snapshot="backup/projects/$id"
+restore=$(mktemp -d "$FACTORY_SCRATCH/restore.XXXXXX")
+cp -a "$snapshot/factory/$day" "$restore/factory"
+cp -a "$snapshot/program/$day" "$restore/program"
+```
+
+With the jobs paused and the current files saved, copy the needed files from `$restore/factory/` to that project's registered home and from `$restore/program/` to its configured program directory.
+Restore the roster, seat state and private handovers together and check `crewmill --project "$id" roster` before resuming jobs.
 The copy is done in Node, not with rsync, which the CI image lacks.
 
 ### Builder outcome routing
