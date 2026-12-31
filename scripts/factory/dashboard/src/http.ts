@@ -1394,7 +1394,8 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         )
           latest.set(key, { project: one, summary, state });
       }
-      const matched: Check[] = [];
+      const checks: Check[] = [];
+      let total = 0;
       for (const { project: one, summary, state } of latest.values()) {
         const pulls = filter.model
           ? new Set(
@@ -1417,16 +1418,20 @@ export function createDashboard(options: DashboardOptions): Dashboard {
           now,
           { from: filter.from, until: filter.until, pulls },
         );
-        matched.push(...rows);
+        total += rows.length;
+        for (const row of rows) {
+          if (checks.length >= filter.limit) break;
+          checks.push(row);
+        }
       }
       send(
         res,
         200,
         'application/json; charset=utf-8',
         JSON.stringify({
-          checks: matched.slice(0, filter.limit),
-          total: matched.length,
-          truncated: matched.length > filter.limit,
+          checks,
+          total,
+          truncated: total > checks.length,
         }),
         noStore,
         head,

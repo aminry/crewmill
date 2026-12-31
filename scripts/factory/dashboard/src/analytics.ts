@@ -1,5 +1,4 @@
 import { createReadStream, readFileSync, existsSync } from 'node:fs';
-import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { productNames } from '../../repository-identity.ts';
 import { readArchiveSlice, reviewArchiveFiles } from '../../review-archive.ts';
@@ -547,28 +546,44 @@ function repositoryValid(state: FactoryState, repo: string): boolean {
   );
 }
 
-export function readAnalytics(
+function afterBoundary(
+  ts: unknown,
+  lineNumber: number,
+  boundary: FactoryState['boundary'],
+): boolean {
+  if (!boundary?.cut) return true;
+  if (boundary.line && lineNumber >= boundary.line) return true;
+  return (
+    Date.parse(typeof ts === 'string' ? ts : '') > Date.parse(boundary.cut)
+  );
+}
+
+function readAnalyticsWithCursor(
   paths: Paths,
   state: FactoryState,
   project: string,
   repo: string,
   now: Date,
-): AnalyticsSnapshot {
+): { snapshot: AnalyticsSnapshot; logId: string | null; logEnd: number } {
   const history =
     state.repositoryHistory ?? (state.boundary ? [state.boundary] : []);
   const unavailable: Source[] = [];
   if (!repositoryValid(state, repo)) {
-    return analyticsSnapshot({
-      project,
-      repo,
-      now,
-      state: { ...state, subjects: {} },
-      unavailable: ['repository'],
-      events: [],
-      book: { finished: {} },
-      claims: [],
-      reviews: [],
-    });
+    return {
+      snapshot: analyticsSnapshot({
+        project,
+        repo,
+        now,
+        state: { ...state, subjects: {} },
+        unavailable: ['repository'],
+        events: [],
+        book: { finished: {} },
+        claims: [],
+        reviews: [],
+      }),
+      logId: null,
+      logEnd: 0,
+    };
   }
   // A damaged source invalidates only the measures that need it.
   function source<T>(name: Source, read: () => T, empty: T): T {
@@ -579,8 +594,9 @@ export function readAnalytics(
       return empty;
     }
   }
-  const { line, cut } = state.boundary ?? {};
-  const boundary = cut ? Date.parse(cut) : null;
+  const boundaryCut = state.boundary?.cut
+    ? Date.parse(state.boundary.cut)
+    : null;
   const nowMs = now.getTime();
   const logData = source(
     'events',
@@ -597,12 +613,7 @@ export function readAnalytics(
         if (!hasClaim && !hasChecks) continue;
         const parsed = JSON.parse(text) as RawCheckEvent | null;
         if (!parsed) throw new Error('Invalid project history');
-        if (
-          boundary !== null &&
-          !(line && index + 1 >= line) &&
-          !(Date.parse(parsed.ts ?? '') > boundary)
-        )
-          continue;
+        if (!afterBoundary(parsed.ts, index + 1, state.boundary)) continue;
         if (hasClaim) claimLines.push({ text });
         if (hasChecks) {
           const seen = recordCheckEvent(checks, parsed, repo, project, nowMs);
@@ -610,6 +621,8 @@ export function readAnalytics(
         }
       }
       return {
+        logId: log.id as string | null,
+        logEnd: log.offset,
         claims: claimsFromLog(claimLines),
         checkData: {
           checks: finalizeChecks(checks),
@@ -620,6 +633,8 @@ export function readAnalytics(
       };
     },
     {
+      logId: null as string | null,
+      logEnd: 0,
       claims: [] as Claim[],
       checkData: { checks: [] as Check[], checksFrom: null },
     },
@@ -640,25 +655,56 @@ export function readAnalytics(
     () => projectReviews(paths, productNames(repo, history), repo),
     [],
   );
-  if (boundary !== null) {
+  if (boundaryCut !== null) {
     book.finished = Object.fromEntries(
       Object.entries(book.finished).filter(
-        ([, cost]) => Date.parse(cost.at) > boundary,
+        ([, cost]) => Date.parse(cost.at) > boundaryCut,
       ),
     );
   }
-  return analyticsSnapshot({
+  return {
+    snapshot: analyticsSnapshot({
+      project,
+      repo,
+      now,
+      state,
+      events: [],
+      checkData: logData.checkData,
+      book,
+      claims: logData.claims,
+      reviews,
+      unavailable,
+    }),
+    logId: logData.logId,
+    logEnd: logData.logEnd,
+  };
+}
+
+export function readAnalytics(
+  paths: Paths,
+  state: FactoryState,
+  project: string,
+  repo: string,
+  now: Date,
+): AnalyticsSnapshot {
+  return readAnalyticsWithCursor(paths, state, project, repo, now).snapshot;
+}
+
+export function readAnalyticsSummaryWithCursor(
+  paths: Paths,
+  state: FactoryState,
+  project: string,
+  repo: string,
+  now: Date,
+): { summary: AnalyticsSummary; logId: string | null; logEnd: number } {
+  const { snapshot, logId, logEnd } = readAnalyticsWithCursor(
+    paths,
+    state,
     project,
     repo,
     now,
-    state,
-    events: [],
-    checkData: logData.checkData,
-    book,
-    claims: logData.claims,
-    reviews,
-    unavailable,
-  });
+  );
+  return { summary: analyticsSummary(snapshot), logId, logEnd };
 }
 
 export function readAnalyticsSummary(
@@ -668,12 +714,15 @@ export function readAnalyticsSummary(
   repo: string,
   now: Date,
 ): AnalyticsSummary {
-  return analyticsSummary(readAnalytics(paths, state, project, repo, now));
+  return readAnalyticsSummaryWithCursor(paths, state, project, repo, now)
+    .summary;
 }
 
 /**
  * Streams raw check-run evidence from `events.jsonl` on demand for the
  * Evidence dialog instead of keeping tens of thousands of checks in memory.
+ * Splits strictly on `\n` (matching `readTail`) so unescaped U+2028/U+2029
+ * characters inside JSON strings cannot shift cutover line numbers or drop lines.
  */
 export async function readAnalyticsChecks(
   logPath: string,
@@ -689,36 +738,39 @@ export async function readAnalyticsChecks(
 ): Promise<Check[]> {
   if (!repositoryValid(state, repo)) return [];
   if (filter.pulls && filter.pulls.size === 0) return [];
-  const { line, cut } = state.boundary ?? {};
-  const boundary = cut ? Date.parse(cut) : null;
   const nowMs = now.getTime();
   const checks = new Map<string, Check>();
   const stream = createReadStream(logPath, { encoding: 'utf8' });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
   let lineNumber = 0;
-  try {
-    for await (const text of lines) {
-      lineNumber += 1;
-      if (!text.includes('"ciChecks"')) continue;
-      let parsed: RawCheckEvent | null;
-      try {
-        parsed = JSON.parse(text) as RawCheckEvent | null;
-      } catch {
-        continue;
-      }
-      if (!parsed) continue;
-      if (
-        boundary !== null &&
-        !(line && lineNumber >= line) &&
-        !(Date.parse(parsed.ts ?? '') > boundary)
-      )
-        continue;
-      recordCheckEvent(checks, parsed, repo, project, nowMs);
+  let remainder = '';
+  const processLine = (text: string) => {
+    lineNumber += 1;
+    if (!text.includes('"ciChecks"')) return;
+    let parsed: RawCheckEvent | null;
+    try {
+      parsed = JSON.parse(text) as RawCheckEvent | null;
+    } catch {
+      return;
     }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (!parsed || !afterBoundary(parsed.ts, lineNumber, state.boundary))
+      return;
+    recordCheckEvent(checks, parsed, repo, project, nowMs);
+  };
+  try {
+    for await (const chunk of stream) {
+      const piece = chunk as string;
+      let start = 0;
+      let nl = piece.indexOf('\n', start);
+      while (nl !== -1) {
+        const text = remainder + piece.slice(start, nl);
+        remainder = '';
+        processLine(text);
+        start = nl + 1;
+        nl = piece.indexOf('\n', start);
+      }
+      remainder += piece.slice(start);
+    }
   } finally {
-    lines.close();
     stream.destroy();
   }
   return finalizeChecks(checks).filter((check) => {

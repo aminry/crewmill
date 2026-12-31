@@ -5,7 +5,10 @@
  * items 6 and 7). Browsers receive the views' data (`views.ts`), never the
  * log itself.
  */
-import { readAnalyticsSummary, type AnalyticsSummary } from './analytics.ts';
+import {
+  readAnalyticsSummaryWithCursor,
+  type AnalyticsSummary,
+} from './analytics.ts';
 import { createHash } from 'node:crypto';
 import { reviewArchiveFiles } from '../../review-archive.ts';
 import { taskSnapshot } from './tasks.ts';
@@ -90,9 +93,11 @@ const digestOf = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 /**
- * Checks whether an append-only growth of `events.jsonl` contains no
- * analytics-relevant keys (`"claimed_at"` or `"ciChecks"`), allowing the
- * cached summary to stay valid without re-reading the entire event log.
+ * Checks whether an append-only growth of `events.jsonl` past the last
+ * complete line (`prevEnd`) contains no analytics-relevant keys (`"claimed_at"`
+ * or `"ciChecks"`), allowing the cached summary to stay valid without
+ * re-reading the entire event log. Advances `end` only past complete `\n`-ended
+ * lines so a half-written line is re-scanned in full once its newline arrives.
  */
 function logAppendSkipsAnalytics(
   path: string,
@@ -104,21 +109,28 @@ function logAppendSkipsAnalytics(
     if (logIdOf(stat.ino) !== prevId || stat.size < prevEnd)
       return { skip: false, end: 0 };
     if (stat.size === prevEnd) return { skip: true, end: prevEnd };
-    const start = Math.max(0, prevEnd - 32);
-    const length = stat.size - start;
+    const length = stat.size - prevEnd;
     const fd = openSync(path, 'r');
     try {
       const buf = Buffer.allocUnsafe(length);
       let offset = 0;
       while (offset < length) {
-        const read = readSync(fd, buf, offset, length - offset, start + offset);
+        const read = readSync(
+          fd,
+          buf,
+          offset,
+          length - offset,
+          prevEnd + offset,
+        );
         if (read <= 0) break;
         offset += read;
       }
-      const text = buf.subarray(0, offset).toString('utf8');
+      const lastNewline = buf.subarray(0, offset).lastIndexOf(0x0a);
+      if (lastNewline === -1) return { skip: true, end: prevEnd };
+      const text = buf.subarray(0, lastNewline + 1).toString('utf8');
       if (text.includes('"claimed_at"') || text.includes('"ciChecks"'))
         return { skip: false, end: 0 };
-      return { skip: true, end: start + offset };
+      return { skip: true, end: prevEnd + lastNewline + 1 };
     } finally {
       closeSync(fd);
     }
@@ -378,24 +390,16 @@ export class Store {
       }
       try {
         if (!this.analytics) {
-          let beforeId: string | null = null;
-          let beforeEnd = 0;
-          try {
-            const stat = statSync(this.options.logPath);
-            beforeId = logIdOf(stat.ino);
-            beforeEnd = stat.size;
-          } catch {
-            // Missing or unreadable log is handled inside readAnalyticsSummary.
-          }
-          this.analytics = readAnalyticsSummary(
+          const read = readAnalyticsSummaryWithCursor(
             factoryPaths({ FACTORY_HOME: root }),
             state as unknown as Fold,
             this.options.project ?? '',
             repository,
             new Date(clock.now),
           );
-          this.analyticsLogId = beforeId;
-          this.analyticsLogEnd = beforeEnd;
+          this.analytics = read.summary;
+          this.analyticsLogId = read.logId;
+          this.analyticsLogEnd = read.logEnd;
         }
         views.analytics = { ...this.analytics, stale: views.fresh.late };
       } catch {

@@ -1179,3 +1179,167 @@ test('sameAnalyticsProjects compares metadata without calling JSON.stringify', (
     stringify.mockRestore();
   }
 });
+
+test('Store counts a check event completed after a half-written initial line', () => {
+  const { store, paths } = reader();
+  const fullLine =
+    JSON.stringify({
+      v: 1,
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:1',
+      ts: at(1),
+      fields: {
+        ciChecks: completedChecks('partial-head', [
+          {
+            name: 'test',
+            workflowName: 'build',
+            workflowRunId: 91,
+            completedAt: at(1),
+            conclusion: 'SUCCESS',
+            databaseId: 901,
+          },
+        ]),
+      },
+    }) + '\n';
+  // Split well past the "ciChecks" key so the trailing completion has neither keyword.
+  const split = fullLine.indexOf('"workflowRunId"');
+  expect(fullLine.slice(split)).not.toContain('"ciChecks"');
+  expect(fullLine.slice(split)).not.toContain('"claimed_at"');
+
+  writeFileSync(paths.log, fullLine.slice(0, split));
+  const initialStore = new Store(store.options);
+  initialStore.refresh();
+  expect(initialStore.views?.analytics?.checkBuckets).toEqual([]);
+
+  appendFileSync(paths.log, fullLine.slice(split));
+  initialStore.refresh();
+  expect(initialStore.views?.analytics?.checkBuckets).toEqual([
+    { day: at(1).slice(0, 10), model: 'unknown', total: 1, retries: 0 },
+  ]);
+});
+
+test('readAnalyticsChecks enforces boundary line and cut identically to readTail even with U+2028', async () => {
+  const data = input();
+  const paths = factoryPaths({ FACTORY_HOME: testTempDir('analytics-cut-') });
+  const cut = at(2);
+  data.state.boundary = { id: 2, slug: repo, cut, line: 4 };
+  writeFileSync(join(paths.root, 'review-sessions.json'), '[]');
+  writeFileSync(
+    join(paths.root, 'task-costs.json'),
+    JSON.stringify({ ...data.book, told: {} }),
+  );
+  const preCutCheck = JSON.stringify({
+    v: 1,
+    by: 'collector:github',
+    op: 'set',
+    subject: 'pr:1',
+    ts: at(0),
+    fields: {
+      ciChecks: completedChecks('pre', [
+        {
+          name: 'old-job',
+          workflowName: 'CI',
+          workflowRunId: 1,
+          completedAt: at(0),
+          conclusion: 'SUCCESS',
+          databaseId: 11,
+        },
+      ]),
+    },
+  });
+  const postCutCheck = JSON.stringify({
+    v: 1,
+    by: 'collector:github',
+    op: 'set',
+    subject: 'pr:2',
+    ts: at(1),
+    fields: {
+      ciChecks: completedChecks('post', [
+        {
+          name: 'job\u2028with-ls',
+          workflowName: 'CI',
+          workflowRunId: 2,
+          completedAt: at(1),
+          conclusion: 'FAILURE',
+          databaseId: 22,
+        },
+      ]),
+    },
+  });
+  writeFileSync(
+    paths.log,
+    [
+      // Line 1: note containing unescaped U+2028 (must still count as 1 line).
+      JSON.stringify({
+        v: 1,
+        ts: at(-1),
+        op: 'note',
+        subject: 'pr:1',
+        note: 'line\u2028sep',
+      }),
+      // Line 2: pre-cut check (before cut and before line 4).
+      preCutCheck,
+      // Line 3: another pre-cut note.
+      JSON.stringify({ v: 1, ts: at(0), op: 'note', subject: 'pr:1' }),
+      // Line 4: at boundary.line (ts <= cut, kept because lineNumber >= 4).
+      postCutCheck,
+    ].join('\n') + '\n',
+  );
+  const expected = readAnalytics(
+    paths,
+    data.state,
+    data.project,
+    repo,
+    now,
+  ).checks;
+  const streamed = await readAnalyticsChecks(
+    paths.log,
+    data.state,
+    data.project,
+    repo,
+    now,
+    { from: Date.parse(window.from), until: Date.parse(window.until) },
+  );
+  expect(expected).toHaveLength(1);
+  expect(expected[0]).toMatchObject({
+    number: 2,
+    job: 'job\u2028with-ls',
+    first: { run: 2 },
+  });
+  expect(streamed).toEqual(expected);
+});
+
+test('missing events.jsonl causes readAnalyticsChecks to reject and /api/analytics/checks to return 503', async () => {
+  const { store, paths } = reader();
+  const server = createDashboard({
+    store,
+    access: { localPort: 0 },
+    publicDir: join(import.meta.dirname, '../public'),
+    bundle,
+  });
+  try {
+    const { local } = await server.listen({ local: 0, tailnet: 0 });
+    unlinkSync(paths.log);
+    await expect(
+      readAnalyticsChecks(
+        paths.log,
+        store.state as unknown as FactoryState,
+        'one',
+        repo,
+        now,
+        { from: Date.parse(window.from), until: Date.parse(window.until) },
+      ),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    const response = await fetchLocal(
+      local,
+      `/api/analytics/checks?from=${encodeURIComponent(window.from)}&until=${encodeURIComponent(window.until)}`,
+    );
+    expect(response.status).toBe(503);
+    expect(JSON.parse(response.body)).toEqual({
+      error: 'The event log could not be read. Try again.',
+    });
+  } finally {
+    await server.close();
+  }
+});
