@@ -280,10 +280,7 @@ export function remoteCandidates(
       );
     }
   }
-  for (const candidate of all)
-    for (const { repository, commits } of candidate.clones ?? [])
-      for (const oid of commits) proof?.check(repository, oid);
-  proof?.resolve();
+  proof?.resolveReviews(all);
   return all.filter((candidate) => {
     if (
       candidate.clones?.some(({ repository, commits }) =>

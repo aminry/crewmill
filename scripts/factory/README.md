@@ -3076,6 +3076,9 @@ A checkout without an index requires a complete review record and a readable HEA
 The inspector accepts an empty working tree or a partial checkout whose remaining files match HEAD in bytes and executable mode.
 It keeps untracked files inside such a checkout, links, missing comparison blobs, locks and uncertain Git state.
 The inspector reads private copies of the refs and reflogs and compares files without creating an index, running filters or fetching missing objects.
+For a review checkout with up to 4,096 distinct tips, each pass skips confirmed commits and asks about the next missing ones.
+After a full batch the next request starts beyond the last tip requested and wraps around, so private commits cannot monopolize a stable listing.
+The checkout stays if any tip lacks confirmation, including when earlier receipts expire before the last batch succeeds.
 Only a full inspection with matching checkout evidence can authorize removal.
 The pass reads the review records once and checks file identities, sizes and change times again before removal.
 The sweep rereads only changed files, at most 128 times per file per pass.
@@ -3202,6 +3205,7 @@ Worktree removal requires request version 2.
 Review clone removal requires version 3.
 The runner reads a review clone through a private Git directory that excludes the checkout's configuration and hooks.
 The installation checks each reported commit against GitHub, including local tracking refs, and requires an archived review with a verdict or ordinary completion.
+The daily runner sweep saves positive commit receipts for up to a week in the installation's private `runner-sweep-commits.json` and rotates through missing tips in batches of 96.
 An agent-lost review stays.
 A folder with unfamiliar artifacts or untracked checkout files needs a finished record with cost on that runner, even on the second daily listing.
 The runner repeats the tracked-file check and compares the completion requirement, clone identity, HEAD and commit list at removal.
