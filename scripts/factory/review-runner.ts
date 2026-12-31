@@ -1821,7 +1821,14 @@ export function tickReviews(deps: Deps) {
     if (entered || !deps.skipIfBusy || !(error instanceof LockBusyError))
       throw error;
   } finally {
-    for (const review of retired)
+    const cleanupUntil = Date.now() + 90_000;
+    for (const [index, review] of retired.entries()) {
+      if (Date.now() >= cleanupUntil) {
+        deps.out(
+          `review cleanup time exhausted: deferred ${retired.length - index} to the hourly sweep`,
+        );
+        break;
+      }
       retiredFolder(
         {
           home: sharedRoot(deps.paths),
@@ -1882,7 +1889,9 @@ export function tickReviews(deps: Deps) {
           reviewHost: (name) => reviewRuntime(deps).reviewHost?.(name),
         },
         review,
+        cleanupUntil,
       );
+    }
     for (const draft of routed)
       try {
         step('record route', () =>

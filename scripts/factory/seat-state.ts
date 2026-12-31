@@ -93,7 +93,7 @@ function validDecision(
   );
 }
 
-export function readSeatState(root: string): SeatState | null {
+function storedSeatState(root: string): SeatState | null {
   let text: string;
   try {
     text = readFileSync(join(root, SEAT_STATE), 'utf8');
@@ -109,6 +109,12 @@ export function readSeatState(root: string): SeatState | null {
   ) {
     throw new Error('seat-state.json has invalid seat decisions');
   }
+  return { version: 1, decisions: value.decisions };
+}
+
+export function readSeatState(root: string): SeatState | null {
+  const value = storedSeatState(root);
+  if (!value) return null;
   return {
     version: 1,
     decisions: value.decisions.filter((item) => !retiredSeat(item.role)),
@@ -122,6 +128,25 @@ export function saveSeatState(root: string, decisions: SeatDecision[]) {
     join(root, SEAT_STATE),
     JSON.stringify({ version: 1, decisions }, null, 2) + '\n',
   );
+}
+
+export const ARCHIVED_ROSTER = 'legacy-team-brief.md';
+
+export const missingHandover =
+  'private handover folder missing: check the backup first, then if no private handovers existed run crewmill seat init --repair-handover';
+
+export function repairHandover(root: string) {
+  refuseRealFactoryHome(root);
+  const state = join(root, SEAT_STATE);
+  if (
+    !lstatSync(state, { throwIfNoEntry: false })?.isFile() ||
+    lstatSync(join(root, ARCHIVED_ROSTER), { throwIfNoEntry: false }) ||
+    storedSeatState(root)?.decisions.length !== 0
+  )
+    throw new Error(
+      'seat history or import may contain standing handovers: check the backup first and restore private standing handovers',
+    );
+  mkdirSync(join(root, HANDOVER_DIR), { mode: 0o700 });
 }
 
 export function initSeatState(root: string): boolean {

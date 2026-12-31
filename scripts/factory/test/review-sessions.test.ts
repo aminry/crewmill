@@ -1,3 +1,4 @@
+import { seatCommand } from '../seat-command.ts';
 import { HANDOVER_DIR, SEAT_STATE } from '../seat-state.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -705,6 +706,8 @@ function fixture() {
     accounts: Accounts = {},
     mode: 'dry' | 'on' = 'on',
     extra: {
+      reviewProgram?: string;
+      run?: Runner;
       runtime?: Parameters<typeof tickReviews>[0]['runtime'];
       reviewLimits?: { g5: number; g6: number };
       projectCaps?: Parameters<typeof tickReviews>[0]['projectCaps'];
@@ -1390,6 +1393,34 @@ test('G6 sessions run concurrently, are separate from the roster and respect pro
       .filter((row) => row.status === 'queued')
       .map((row) => row.number),
   ).toEqual([numbers.at(-1)]);
+});
+
+test('a slow retirement leaves later archived reviews for hourly cleanup after 90 seconds', () => {
+  const f = fixture();
+  for (const n of [42, 43]) expect(f.ask(FACTORY.repo, n, 'g5')).toBe(0);
+  f.tick();
+  for (const [i, agent] of f.agents.entries())
+    expect(f.verdict(agent.id, FACTORY.repo, 42 + i, 'g5')).toBe(0);
+  f.tick();
+  for (const agent of f.agents) agent.status = 'idle';
+  const folders = readReviews(f.paths).map((row) =>
+    join(f.scratch, 'review-' + row.id),
+  );
+  for (const folder of folders) mkdirSync(folder, { recursive: true });
+  let elapsed = 0;
+  using clock = vi
+    .spyOn(Date, 'now')
+    .mockImplementation(() => f.now().getTime() + elapsed);
+  f.tick({}, 'on', {
+    run: (cmd, args, opts) => {
+      if (cmd === 'ps' && f.archived.length === 2) elapsed = 90_000;
+      return f.run(cmd, args, opts);
+    },
+  });
+  expect(clock).toHaveBeenCalled();
+  expect(f.archived).toHaveLength(2);
+  expect(f.warnings.join(' ')).toContain('deferred 1 to the hourly sweep');
+  expect(folders.every(existsSync)).toBe(true);
 });
 
 test('a finished G5 review frees its slot before its running agent is archived', () => {
@@ -8170,10 +8201,17 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
   test('standalone retirement keeps a private commit and reports why', () =>
     standaloneVerdict(true));
 
+  test('factory retirement refuses a missing private folder until explicit repair', () =>
+    standaloneVerdict(false, FACTORY.repo, true));
+
   test('factory verdict releases its folder with a former role in seat history', () =>
     standaloneVerdict(false, FACTORY.repo));
 
-  async function standaloneVerdict(unpublished: boolean, repo = PRODUCT_REPO) {
+  async function standaloneVerdict(
+    unpublished: boolean,
+    repo = PRODUCT_REPO,
+    repair = false,
+  ) {
     const f = fixture();
     const s = standalone(f);
     expect(f.ask(repo, 4700, 'g5')).toBe(0);
@@ -8279,7 +8317,32 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
     }
     // The next pass retires it: the session and its workspace are archived
     // and the turn's own cost is recorded before scratch cleanup.
-    if (repo === FACTORY.repo) {
+    if (repair) {
+      const program = join(f.paths.root, 'program');
+      mkdirSync(join(program, HANDOVER_DIR), { recursive: true });
+      rmSync(join(f.paths.root, HANDOVER_DIR), { recursive: true });
+      f.tick({}, 'on', { reviewProgram: program });
+      expect(existsSync(folder)).toBe(true);
+      expect(f.warnings.join(' ')).toContain(
+        'private handover folder missing: check the backup first, then if no private handovers existed run crewmill seat init --repair-handover',
+      );
+      expect(
+        seatCommand(
+          f.paths,
+          ['init', '--repair-handover'],
+          {},
+          f.run,
+          new Date(),
+          () => {},
+        ),
+      ).toBe(0);
+      expect(existsSync(folder)).toBe(true);
+      // Replay the archive transition against the repaired home.
+      withReviews(f.paths, (rows, save) => {
+        delete rows[0]!.archivedAt;
+        save();
+      });
+    } else if (repo === FACTORY.repo) {
       // Private handovers remain mandatory after a role leaves the roster.
       writeFileSync(
         join(f.paths.root, SEAT_STATE),
@@ -8296,7 +8359,11 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
         }),
       );
     }
-    f.tick();
+    f.tick(
+      {},
+      'on',
+      repair ? { reviewProgram: join(f.paths.root, 'program') } : {},
+    );
     expect(readReviews(f.paths)).toMatchObject([
       {
         archivedAt: expect.any(String),

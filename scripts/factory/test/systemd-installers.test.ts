@@ -115,7 +115,7 @@ test('every job installer writes, loads and removes a systemd user unit', () => 
   );
 
   for (const [script, name, mode, seconds] of [
-    ['sweep/install.sh', 'sweep', 'on', 3600],
+    ['sweep/install.sh', 'sweep', 'on', 300],
     ['workspace-sweep/install.sh', 'workspace-sweep', 'dry', 3600],
     ['cost/install.sh', 'cost', '', 3600],
     ['backup/install.sh', 'backup', 'on', 3600],

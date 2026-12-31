@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -175,6 +176,56 @@ test('reads historical seat decisions and applies only standing stops', () => {
     'securityReviewer',
   ]);
   expect(readStoppedRoles(t.home)).toEqual(new Set(['g6', 'security']));
+});
+
+test('an imported private handover remains mandatory even without stops', () => {
+  const t = setup();
+  writeFileSync(
+    t.legacyRoster,
+    readFileSync(t.legacyRoster, 'utf8').split('- Stopped:')[0]!,
+  );
+  expect(t.command(['import', t.program])).toBe(0);
+  expect(readSeatState(t.home)?.decisions).toEqual([]);
+  const directory = join(t.home, 'handover');
+  expect(existsSync(join(directory, 'lead.md'))).toBe(true);
+  rmSync(directory, { recursive: true });
+  expect(() => t.command(['init', '--repair-handover'])).toThrow(
+    'check the backup first and restore private standing handovers',
+  );
+  expect(existsSync(directory)).toBe(false);
+});
+
+test('repair refuses retired roles and existing paths and preserves state', () => {
+  const t = setup();
+  const repair = ['init', '--repair-handover'];
+  const state = join(t.home, 'seat-state.json');
+  writePrivate(
+    state,
+    JSON.stringify({
+      version: 1,
+      decisions: [
+        {
+          role: 'dispatcher',
+          action: 'stop',
+          at: NOW.toISOString(),
+          reason: 'retired',
+        },
+      ],
+    }),
+  );
+  expect(() => t.command(repair)).toThrow('restore private standing handovers');
+  const folder = join(t.home, 'handover');
+  expect(existsSync(folder)).toBe(false);
+  const empty = JSON.stringify({ version: 1, decisions: [] });
+  writeFileSync(state, empty);
+  expect(
+    t.command(repair, { FACTORY_AGENT_ROLE: 'g5', PASEO_AGENT_ID: G5 }),
+  ).toBe(2);
+  expect(existsSync(folder)).toBe(false);
+  expect(t.command(repair)).toBe(0);
+  expect(lstatSync(folder).mode & 0o777).toBe(0o700);
+  expect(readFileSync(state, 'utf8')).toBe(empty);
+  expect(() => t.command(repair)).toThrow('EEXIST');
 });
 
 test('the current lead can initialize state while the generated roster is absent', () => {

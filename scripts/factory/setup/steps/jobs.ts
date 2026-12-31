@@ -734,6 +734,22 @@ export function createJobsStep(
 
       for (const spec of specsFor(facts.runtime)) {
         const state = facts.jobs[spec.id];
+        if (spec.id === 'sweep') {
+          const agent = state.agents[0]!;
+          if (
+            agent.defined &&
+            agent.loaded &&
+            scheduler.env(agent.label, 'FACTORY_SWEEP_WAKE') !== '300'
+          )
+            checks.push({
+              name: 'sweep-interval',
+              ok: false,
+              lines: [
+                'scratch sweep job is out of date: still wakes every hour',
+              ],
+              fix: `run ${join(facts.scriptsDir, spec.installer)} ${agent.mode === 'on' ? 'on' : 'dry'} to wake every five minutes`,
+            });
+        }
         if (spec.id === 'collect') {
           const agent = state.agents[0]!;
           const ok = agent.defined && agent.loaded;
