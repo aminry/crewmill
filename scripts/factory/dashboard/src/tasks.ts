@@ -174,6 +174,12 @@ function position(
       gates !== null &&
       (!gates.includes('g5') || (!!pr.sha && g5Approved(head))) &&
       (!needsG6 || g6Approved(head) || !!carriedFrom(head, 'g6'));
+    if (fields.checks_held)
+      return {
+        lane: 'In review',
+        reason: 'Checks held for shared failure',
+        since: at,
+      };
     if (
       ['failure', 'failed', 'red'].includes(String(fields.ci)) ||
       fields.mergeable === 'CONFLICTING'

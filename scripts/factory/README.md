@@ -332,6 +332,27 @@ If the run cannot be read the result is unknown.
 After the grace the command names the missing checks when no matching run started or a run ended without a failure and left a check unrun.
 Until the requested checks passed, `crewmill review` refuses a builder's request for that head.
 
+### Shared check failures
+
+The notice pass looks back 24 hours for the same failed job, step and normalized diagnostic on different owners' pull requests against one base revision.
+It ignores a bare exit code, incomplete evidence, shared commits and overlapping paths.
+It reports the job, signature, affected pulls and job minutes once to the lead and tells their owners.
+A new base revision starts a fresh comparison.
+
+With `checks.request.holdSharedFailures: true` the command saves a request for the affected batch and shows the hold in status and the dashboard.
+The default is notification only.
+An unmarked hold expires after two hours and alerts the lead.
+The lead runs `crewmill-task shared-check <id> pr:N` to exempt the fix and wait for its merge, or `crewmill-task shared-check <id> dismiss` to release a false match.
+The notice pass starts at most one eligible request per pass through the usual label or dispatch route.
+An owner whose head lacks the landed fix hears to merge the base before asking again.
+Holds do not alter check results or queue eligibility.
+
+The detector examines up to three new failed jobs per pass.
+Each reads at most the Actions job, one annotation page, one bounded log, the base commit, one changed-file page and one commit page.
+A missing or incomplete list, a log without a diagnostic or an unreadable API response leaves that observation out.
+The watcher also reads up to three marked fixes per repository and one held pull request with up to four comparisons before starting a request.
+It uses the existing notice lock to serialize releases and stores signatures and hashed file names privately in the installation home.
+
 ### Wait for the pull request checks
 
 After pushing, wait for the factory notice for your current head, including on a draft.

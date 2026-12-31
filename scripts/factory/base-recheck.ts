@@ -13,6 +13,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkedOutMerge } from './checkout-merge.ts';
+import { heldFor } from './shared-checks.ts';
 import { askChecks } from './check-request.ts';
 import { withLock } from './lock.ts';
 import type { PreQueueChecks } from './pr-check-notices.ts';
@@ -607,6 +608,8 @@ export function recheckHold(
       prior?.head === pull.head && prior.commit === moved.commit
         ? prior
         : undefined;
+    if (heldFor(deps.root, PRODUCT.repo, pull.number, settings, at).length)
+      return 'checks held for shared failure';
     const reason = askChecks(deps.run, settings, pull);
     if (reason) {
       if (!active) {

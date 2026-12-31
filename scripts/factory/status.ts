@@ -729,6 +729,7 @@ export function statusLines(input: StatusInput): string[] {
   const checksOf = (pull: SubjectState) => {
     const kind = kindOf(pull);
     if (kind !== 'review' && kind !== 'draft') return null;
+    if (pull.fields.checks_held) return 'checks held for shared failure';
     const wait = checksWait(pull, now.getTime(), checkRequest);
     if (!wait) return null;
     return {

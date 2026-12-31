@@ -18,6 +18,8 @@ import {
   lostRunner,
   mayHaveHitItsLimit,
 } from './ci-jobs.ts';
+import { observeFailure, maintainFaults } from './shared-checks.ts';
+import { resumeChecks } from './check-request.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import { readTierCache } from './review-tier-cache.ts';
@@ -1249,7 +1251,7 @@ function failureAnnotation(api: Api, notice: Notice): string {
 
 /** The scheduled watcher calls this under its lock. Persist each successful send. */
 export function prCheckNotices(deps: Deps): boolean {
-  if (deps.owners.size === 0) return true;
+  if (deps.owners.size === 0 && !deps.paths) return true;
   const read: Runner = (command, args) =>
     deps.run(command, args, { timeoutMs: 15_000 });
   const limited = rateProblem(read);
@@ -1379,10 +1381,18 @@ export function prCheckNotices(deps: Deps): boolean {
   };
   const settings =
     deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
+  // Budget detection separately from the normal notice reads. Losing
+  // evidence must not suppress a builder's ordinary result.
+  let observations = 0;
+  const now = Date.now();
   let draftAvailable = false;
   for (const config of watchedRepositories()) {
     const api: Api = (path) =>
       json(read, 'gh', ['api', `repos/${config.repo}/${path}`]);
+    const project = config.repo === PRODUCT.repo;
+    const branch = project ? PRODUCT.base : FACTORY.base;
+    const tell = (owner: string, message: string) =>
+      deps.notify(owner, message, true) === true;
     const baseTip = liveBaseTips(read, config.repo);
     const requested = requestedOn(config, settings);
     // The checks read in place of the workflow's runs: known at once, or
@@ -1967,6 +1977,77 @@ export function prCheckNotices(deps: Deps): boolean {
             remember({ workflow: silentWorkflow, retry: retried });
             continue;
           }
+          if (
+            deps.paths &&
+            notice.result === 'red' &&
+            latest.base?.ref === branch &&
+            latest.base.repo?.full_name === config.repo &&
+            observations < 3
+          ) {
+            const names = [
+              ...config.jobs,
+              ...(project
+                ? [
+                    ...PRODUCT.queueChecks,
+                    ...(settings?.alsoRequired ?? []),
+                    ...(settings?.checks ?? []),
+                  ]
+                : []),
+            ];
+            const failed = notice.failedJobs
+              .map((name) => name.replace(/ \((?:failure|timed_out)\)$/, ''))
+              .find((name) => names.includes(name));
+            if (failed) {
+              observations++;
+              try {
+                const job =
+                  byChecks && validId(notice.runId)
+                    ? api<Job>('actions/jobs/' + notice.runId)
+                    : notice.jobs.find(
+                        (j) => j.name === failed && j.conclusion === 'failure',
+                      );
+                if (job?.name === failed && job.conclusion === 'failure')
+                  observeFailure(deps.paths.root, api, {
+                    repo: config.repo,
+                    pr: pull.number,
+                    head,
+                    owner,
+                    log: (id) => {
+                      const reply = deps.run(
+                        'gh',
+                        [
+                          'api',
+                          'repos/' +
+                            config.repo +
+                            '/actions/jobs/' +
+                            id +
+                            '/logs',
+                        ],
+                        { timeoutMs: 10000, maxBuffer: 4 * 1024 * 1024 },
+                      );
+                      if (reply.code !== 0 || reply.truncated) return [];
+                      return reply.stdout
+                        .slice(-65536)
+                        .split('\n')
+                        .filter((line) =>
+                          /##\[error\]|fatal error:|out of memory|enospc|runner lost communication|no space left on device/i.test(
+                            line,
+                          ),
+                        )
+                        .slice(-20);
+                    },
+                    base: latest.base.sha,
+                    job,
+                    now,
+                  });
+              } catch {
+                deps.out(
+                  'pr-check-notices: shared failure evidence unavailable for ' +
+                    subject,
+                );
+              }
+            }
+          }
           const jobs = notice.failedJobs.length
             ? ` Failed in ${notice.failedJobs.join(' and ')}.`
             : notice.result === 'red' && !byChecks
@@ -2028,6 +2109,26 @@ export function prCheckNotices(deps: Deps): boolean {
               `pr-check-notices: ${subject}: could not record its failed checks: ${failureReason(error)}`,
             );
           }
+        }
+      }
+      if (deps.paths) {
+        try {
+          maintainFaults({
+            branch,
+            root: deps.paths.root,
+            repo: config.repo,
+            now,
+            api,
+            settings: project ? settings : null,
+            lead: (message) => deps.notifyLead?.(message) === true,
+            tell,
+          });
+          if (project && settings)
+            resumeChecks(deps.paths, deps.run, api, settings, now, tell);
+        } catch {
+          deps.out(
+            'pr-check-notices: shared checks unavailable for ' + config.repo,
+          );
         }
       }
       // The contract runs' results on each factory head, from the

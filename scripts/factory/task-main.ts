@@ -152,6 +152,7 @@ import { openPullsRest, type ListedPull } from './github-reads.ts';
 import { ownerRoleOf } from './send.ts';
 import { hasParent } from './session-caps.ts';
 import { grantRound, GRANT_ROUND_USAGE } from './grant-round.ts';
+import { decideFault } from './shared-checks.ts';
 import { isCurrentLeadSession, leadOrOwner } from './lead-check.ts';
 
 export interface Io {
@@ -1060,6 +1061,36 @@ export function run(argv: string[], io: Io): number {
     }
     if (['body-file', 'repo', 'base'].some((key) => parsed.options.has(key)))
       throw new Usage('--body-file, --repo and --base are for PR descriptions');
+    if (verb === 'shared-check') {
+      const match = /^pr:([1-9]\d{0,6})$/.exec(second ?? '');
+      if (
+        !first ||
+        !/^[a-f0-9]{16}$/.test(first) ||
+        (!match && second !== 'dismiss') ||
+        parsed.positional.length !== 2 ||
+        parsed.options.size
+      )
+        throw new Usage('shared-check takes <id> <pr:N|dismiss>');
+      if (!leadOrOwner(io.env, () => readRoster(rosterPath(paths.root))?.lead))
+        throw new Usage(
+          'Only the current lead can mark or dismiss a shared failure',
+        );
+      if (
+        !decideFault(
+          paths.root,
+          first,
+          match ? Number(match[1]) : null,
+          now().getTime(),
+        )
+      )
+        throw new Usage('No active shared failure with that id');
+      io.out(
+        'Updated shared failure ' +
+          first +
+          '. The check notice pass will resume eligible requests.',
+      );
+      return 0;
+    }
     if (verb === 'request-checks') {
       const [, pr] = /^pr:([1-9]\d{0,6})$/.exec(first ?? '') ?? [];
       const worktreeHead = one(parsed, 'worktree-head');

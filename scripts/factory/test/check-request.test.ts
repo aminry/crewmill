@@ -1,6 +1,9 @@
+import { writeFileSync } from 'node:fs';
+import { rosterPath } from '../seat-state.ts';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
+  resumeChecks,
   checkRequestFacts,
   checksWait,
   missingRequired,
@@ -15,6 +18,15 @@ import type { CheckRequestSettings } from '../project-types.ts';
 import type { Runner } from '../runner.ts';
 import { current, record } from '../state.ts';
 import { run as task } from '../task-main.ts';
+
+import {
+  observeFailure,
+  maintainFaults,
+  heldFor,
+  decideFault,
+  type ReadGitHub,
+} from '../shared-checks.ts';
+import { signature } from '../check-signature.ts';
 
 const session = '88f005b3-41c3-4af9-82cd-fc50f36aff1b';
 const other = '99f005b3-41c3-4af9-82cd-fc50f36ada10';
@@ -1228,4 +1240,283 @@ test('a failed prerequisite before a light success links the failed run on retry
       '/actions/runs/42',
   );
   expect(writes(world.calls)).toEqual([]);
+});
+
+const when = Date.parse('2026-12-23T08:00:00.000Z');
+const heavy = { ...label, holdSharedFailures: true };
+const oom =
+  'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory';
+function scenario() {
+  const world = fixture();
+  const leads: string[] = [];
+  const builders: string[] = [];
+  const { root } = world.paths;
+  const repo = PRODUCT.repo;
+  const base = 'b'.repeat(40);
+  function fail(
+    pr: number,
+    message = oom,
+    path = 'file' + pr,
+    commit = String(pr).repeat(40),
+    owner = 'seat' + pr,
+    tip = base,
+    landedAt = when - 50000,
+  ) {
+    const api: ReadGitHub = <T>(url: string) => {
+      if (url.startsWith('check-runs/'))
+        return [{ annotation_level: 'failure', message }] as T;
+      if (url.startsWith('commits/'))
+        return {
+          sha: tip,
+          commit: { committer: { date: new Date(landedAt).toISOString() } },
+        } as T;
+      if (url.includes('/files')) return [{ filename: path }] as T;
+      return [{ sha: commit }, { sha: String(pr).repeat(40) }] as T;
+    };
+    observeFailure(root, api, {
+      repo,
+      pr,
+      owner,
+      head: String(pr).repeat(40),
+      base: tip,
+      now: when,
+      job: {
+        name: 'Heavy suite',
+        id: pr,
+        conclusion: 'failure',
+        steps: [{ name: 'Compile', conclusion: 'failure' }],
+        started_at: new Date(when - 30000).toISOString(),
+        completed_at: new Date(when).toISOString(),
+      },
+    });
+  }
+  const pass = (
+    now = when,
+    merged = false,
+    settings: CheckRequestSettings | null = heavy,
+  ) =>
+    maintainFaults({
+      branch: PRODUCT.base,
+      root,
+      repo,
+      now,
+      settings,
+      api: <T>() =>
+        ({ merged, merge_commit_sha: base, base: { ref: PRODUCT.base } }) as T,
+      lead: (m) => !!leads.push(m),
+      tell: (_, m) => !!builders.push(m),
+    });
+  const holds = (pr = 4601, at = when) => heldFor(root, repo, pr, heavy, at);
+  const release = (contains = true) => {
+    const run: Runner = (_, args) => {
+      world.calls.push(args);
+      if (args.includes('repos/' + repo + '/pulls/4601'))
+        return ok({
+          number: 4601,
+          state: 'open',
+          body:
+            '<!-- factory-owner: ' +
+            session +
+            ' -->\n<!-- factory-owner-role: ' +
+            role +
+            ' -->',
+          head: {
+            sha: head,
+            ref: role + '/issue-4566',
+            repo: { full_name: repo },
+          },
+          labels: [],
+        });
+      return ok([]);
+    };
+    resumeChecks(
+      world.paths,
+      run,
+      <T>() => ({ status: contains ? 'ahead' : 'diverged' }) as T,
+      heavy,
+      when + 999,
+      (_, text) => !!builders.push(text),
+    );
+  };
+  return {
+    ...world,
+    fail,
+    leads,
+    builders,
+    pass,
+    holds,
+    release,
+    decide: (fix: number | null) => decideFault(root, holds()[0]!, fix, when),
+  };
+}
+
+test('independent heap failures alert once and save a third request without asking GitHub', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  w.pass();
+  expect(w.leads).toHaveLength(1);
+  expect(w.leads[0]).toContain('1 job minute');
+  expect(w.leads[0]).not.toContain(oom);
+  expect(w.builders).toHaveLength(2);
+  expect(w.ask(heavy)).toBe(0);
+  expect(w.out.join(' ')).toContain('held');
+  expect(writes(w.calls)).toEqual([]);
+  const fields = current(w.paths).subjects['pr:4601']!.fields;
+  expect(fields.checks_held).toBeTruthy();
+  expect(fields.checks_requested_head).toBeUndefined();
+  expect(w.decide(4601)).toBe(true);
+  expect(w.ask(heavy)).toBe(0);
+  expect(writes(w.calls)).toHaveLength(1);
+});
+test.each(['different', 'stack', 'file', 'owner', 'exit', 'empty'])(
+  'no shared fault for %s',
+  (reason) => {
+    const w = scenario();
+    const text =
+      reason === 'exit'
+        ? 'Process completed with exit code 1.'
+        : reason === 'empty'
+          ? ''
+          : oom;
+    w.fail(1, text);
+    w.fail(
+      2,
+      reason === 'different' ? 'no space left on device' : text,
+      reason === 'file' ? 'file1' : undefined,
+      reason === 'stack' ? '1'.repeat(40) : undefined,
+      reason === 'owner' ? 'seat1' : undefined,
+    );
+    w.pass();
+    expect(w.leads).toEqual([]);
+    expect(w.holds()).toEqual([]);
+  },
+);
+test.each(['dismiss', 'expire', 'land', 'behind'])('release on %s', (mode) => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  expect(w.ask(heavy)).toBe(0);
+  if (mode === 'dismiss') expect(w.decide(null)).toBe(true);
+  else if (mode === 'expire') {
+    w.pass(when + 7200001);
+    expect(w.leads).toHaveLength(2);
+  } else {
+    expect(w.decide(3)).toBe(true);
+    expect(w.holds(3)).toEqual([]);
+    expect(w.holds()).toHaveLength(1);
+    w.pass(when + 500, true);
+  }
+  expect(w.holds()).toEqual([]);
+  w.release(mode !== 'behind');
+  w.release();
+  expect(writes(w.calls)).toHaveLength(mode === 'behind' ? 0 : 1);
+  if (mode === 'behind') expect(w.builders.at(-1)).toContain('Merge');
+  expect(current(w.paths).subjects['pr:4601']!.fields.checks_held).toBeFalsy();
+});
+test('a project without request settings still hears the diagnosis', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass(when, false, null);
+  expect(w.leads).toHaveLength(1);
+  expect(w.ask()).toBe(0);
+  expect(writes(w.calls)).toHaveLength(1);
+});
+test('default is alert only and missing diagnostic data cannot open a hold', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  expect(heldFor(w.paths.root, PRODUCT.repo, 4601, label, when)).toEqual([]);
+  expect(signature('build', [])).toBeUndefined();
+  expect(signature('build', ['exit code 137'])).toBeUndefined();
+  expect(signature('build', ['No space left on device'])).not.toEqual(
+    signature('test', ['No space left on device']),
+  );
+  expect(signature('build', ['Runner lost communication'])).toMatch(
+    /^runner-lost/,
+  );
+  expect(
+    signature('build', ['##[error]Process completed with exit code 1.']),
+  ).toBeUndefined();
+});
+test('normalize locations and revisions without erasing distinct errors', () => {
+  expect(
+    signature('test', [
+      '12:34:12 /tmp/a.js:11:9 Error: invalid format 89abcdef',
+    ]),
+  ).toEqual(
+    signature('test', [
+      '01:01:01 /repo/b.js:14:9 Error: invalid format 01234567',
+    ]),
+  );
+  expect(
+    signature('test', ['Process completed with exit code 1.']),
+  ).toBeUndefined();
+  expect(signature('test', ['ENOSPC'])).toMatch(/^disk-full/);
+});
+
+test('a builder cannot exempt a fix or dismiss a shared failure', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  const id = w.holds()[0]!;
+  const errors: string[] = [];
+  writeFileSync(
+    rosterPath(w.paths.root),
+    [
+      '# Factory roster',
+      '',
+      '## Roster',
+      '<!-- roster:begin -->',
+      '| Role or slot | Current agent ID | Model |',
+      '| --- | --- | --- |',
+      '| Lead | ' + other + ' | Test |',
+      '<!-- roster:end -->',
+      '',
+    ].join('\n'),
+  );
+  const leader = { FACTORY_AGENT_ROLE: 'lead', PASEO_AGENT_ID: other };
+  const common = {
+    paths: w.paths,
+    out: () => {},
+    err: (line: string) => errors.push(line),
+    now: () => new Date(when),
+  };
+  expect(
+    task(['shared-check', id, 'dismiss'], {
+      ...common,
+      env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
+    }),
+  ).toBe(2);
+  expect(w.holds()).toHaveLength(1);
+  expect(
+    task(['shared-check', id, 'pr:7'], {
+      ...common,
+      env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
+    }),
+  ).toBe(2);
+  expect(w.holds(7)).toHaveLength(1);
+  expect(errors.join(' ')).toContain('Only the current lead');
+  expect(task(['shared-check', id, 'pr:7'], { ...common, env: leader })).toBe(
+    0,
+  );
+  expect(w.holds(7)).toEqual([]);
+  expect(
+    task(['shared-check', id, 'dismiss'], { ...common, env: leader }),
+  ).toBe(0);
+  expect(w.holds()).toEqual([]);
+});
+test('a landing splits the history even for the same failure', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2, oom, undefined, undefined, undefined, 'c'.repeat(40));
+  w.fail(3, oom, undefined, undefined, undefined, 'b'.repeat(40), when - 10000);
+  w.pass();
+  expect(w.holds()).toEqual([]);
+  expect(w.leads).toEqual([]);
 });

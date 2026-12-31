@@ -5,6 +5,8 @@
 // and its requested checks passed, the pull request waits on its owner, not
 // on CI, and no review is queued for it. A project without the setting runs
 // every check on every push, as before.
+import { heldFor, landedFixes, type ReadGitHub } from './shared-checks.ts';
+import { current, recordBatch } from './state.ts';
 import type { SubjectState } from './fold.ts';
 import { REQUEST_SUITES, type RequestSuites } from './github-reads.ts';
 import type { Paths } from './log.ts';
@@ -13,7 +15,6 @@ import { readOwnerPull } from './pr-owner-markers.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import { CHECK_REQUEST, ownerOf, PRODUCT } from './project.ts';
 import type { Runner } from './runner.ts';
-import { recordBatch } from './state.ts';
 
 /** How long after a request the `alsoRequired` checks may take to appear, by default. */
 export const CHECKS_GRACE_SECONDS = 120;
@@ -369,6 +370,13 @@ export function checksWait(
   const missingRequired =
     Array.isArray(fields.requiredChecksMissing) &&
     fields.requiredChecksMissing.length > 0;
+  // A hold controls only dispatch. Keep every observed result authoritative.
+  if (
+    fields.checks_held &&
+    fields.requestedChecks !== 'success' &&
+    fields.requestedChecks !== 'failure'
+  )
+    return 'running';
   if (fields.checks_requested_head !== subject.sha)
     return fields.requestedChecks === 'success' && !missingRequired
       ? null
@@ -466,6 +474,7 @@ export function requestChecks(options: RequestChecksOptions): number {
     );
   const subject = `pr:${pr}`;
   const at = options.now();
+  let held: string[] = [];
   const result = recordBatch(
     options.paths,
     (state) => {
@@ -509,6 +518,25 @@ export function requestChecks(options: RequestChecksOptions): number {
             refuse: `checks on head ${head} are ${live.requestedChecks}; no new request needed`,
           };
       }
+      held = heldFor(options.paths.root, repo, pr, settings, at.getTime());
+      if (held.length)
+        return {
+          drafts: [
+            {
+              by: options.by,
+              op: 'set',
+              subject,
+              fields: {
+                checks_held: {
+                  head,
+                  ids: held,
+                  owner: options.session,
+                  by: options.by,
+                },
+              },
+            },
+          ],
+        };
       return {
         drafts: [
           {
@@ -516,6 +544,7 @@ export function requestChecks(options: RequestChecksOptions): number {
             op: 'set',
             subject,
             fields: {
+              checks_held: null,
               checks_requested_head: head,
               checks_requested_at: at.toISOString(),
             },
@@ -533,6 +562,16 @@ export function requestChecks(options: RequestChecksOptions): number {
     { now: () => at },
   );
   if (!result.written) return refuse(result.reason);
+  if (held.length) {
+    options.out(
+      'Checks held for shared failure ' +
+        held.join(', ') +
+        ' on ' +
+        subject +
+        '. The factory will resume them.',
+    );
+    return 0;
+  }
   options.out(`Requested checks for ${repo}#${pr} at ${head}`);
   // Wait out the grace only while the request lacks confirmation. A suite
   // can confirm or explain the request before its gates exist.
@@ -792,4 +831,148 @@ function firstError(run: Runner, repo: string, id: number) {
   } catch {
     return '';
   }
+}
+
+// One start per pass. Re-read the live pull and recheck the saved intent
+// under the request lock. Never copy a pass, failure or review from an old head.
+export function resumeChecks(
+  paths: Paths,
+  run: Runner,
+  api: ReadGitHub,
+  settings: CheckRequestSettings,
+  now: number,
+  tell: (owner: string, message: string) => boolean,
+) {
+  const { repo } = PRODUCT;
+  const pending = Object.values(current(paths).subjects).filter(
+    (p) => p.kind === 'pr' && p.fields.checks_held,
+  );
+  if (!pending.length) return;
+  const index = Math.floor(now / 60000) % pending.length;
+  const subject = pending[index]!;
+  const pr = Number(subject.id);
+  const held = subject.fields.checks_held as {
+    ids: string[];
+    head: string;
+    owner: string;
+    by: string;
+  };
+  if (
+    !Array.isArray(held.ids) ||
+    !held.ids.every(
+      (id) => typeof id === 'string' && /^[a-f0-9]{16}$/.test(id),
+    ) ||
+    typeof held.owner !== 'string' ||
+    typeof held.by !== 'string' ||
+    held.by.split(':')[1] !==
+      held.owner.replace(/-/g, '').slice(0, 8).toLowerCase() ||
+    !SHA.test(held.head) ||
+    !Number.isSafeInteger(pr) ||
+    pr < 1 ||
+    heldFor(paths.root, repo, pr, settings, now).length
+  )
+    return;
+  const pull = readOwnerPull(run, 'repos/' + repo + '/pulls/' + pr);
+  if (!pull || pull.number !== pr || !pull.head?.sha) return;
+  const head = pull.head.sha;
+  const open =
+    pull.state === 'open' &&
+    pull.head.repo?.full_name === repo &&
+    ownerOf(pull.body) === held.owner &&
+    SHA.test(head);
+  let start = open;
+  const fixes = landedFixes(paths.root, held.ids);
+  // If several faults cleared together, never silently omit a proof.
+  if (start && fixes.length > 4) {
+    if (
+      !tell(
+        held.owner,
+        'pr:' +
+          pr +
+          ' has multiple landed fixes. Merge the base and request checks again.',
+      )
+    )
+      return;
+    start = false;
+  }
+  if (start) {
+    for (const fix of fixes) {
+      const comparison = api<{ status: string }>(
+        'compare/' + fix + '...' + head + '?per_page=1',
+      );
+      if (!['ahead', 'identical'].includes(comparison.status)) {
+        if (
+          !tell(
+            held.owner,
+            'pr:' +
+              pr +
+              ' needs the shared fix. Merge the base branch first, then run crewmill-task request-checks pr:' +
+              pr +
+              '.',
+          )
+        )
+          return;
+        start = false;
+        break;
+      }
+    }
+    if (start && head !== held.head && !fixes.length) {
+      if (
+        !tell(
+          held.owner,
+          'pr:' +
+            pr +
+            ' changed while checks were held. Request checks on the new head.',
+        )
+      )
+        return;
+      start = false;
+    }
+  }
+  const outcome = recordBatch(paths, (state) => {
+    const key = 'pr:' + pr;
+    const prior = state.subjects[key];
+    if (
+      JSON.stringify(prior?.fields.checks_held) !== JSON.stringify(held) ||
+      heldFor(paths.root, repo, pr, settings, now).length
+    )
+      return { skip: 'request changed' };
+    if (
+      prior?.fields.checks_requested_head === head ||
+      (prior?.sha === head &&
+        ['success', 'failure', 'pending'].includes(
+          String(prior.fields.requestedChecks),
+        ))
+    )
+      start = false;
+    return {
+      drafts: [
+        {
+          by: held.by,
+          subject: key,
+          op: 'set',
+          fields: {
+            checks_held: null,
+            ...(start
+              ? {
+                  checks_requested_head: head,
+                  checks_requested_at: new Date(now).toISOString(),
+                }
+              : {}),
+          },
+        },
+      ],
+      beforeWrite: start
+        ? () =>
+            askChecks(run, settings, {
+              number: pr,
+              head,
+              branch: pull.head.ref,
+              labels: pull.labels,
+            })
+        : undefined,
+    };
+  });
+  if (!outcome.written && outcome.refused)
+    throw new Error('could not resume requested checks');
 }
