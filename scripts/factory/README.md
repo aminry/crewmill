@@ -3081,7 +3081,12 @@ Loose files, folders, links and untracked checkout files are scratch once the re
 The sweep removes links without following them.
 If checkout proof fails, the job can still prune idle downloads directly under the review and ignored node_modules inside a checkout when neither HEAD nor the index tracks them.
 The armed hourly scratch sweep retries finished reviews separately from its daily listing, without the quiet day or listing delay.
-It rotates through the eligible folders once, starting another batch of up to 384 after each eight-second shortlist for up to 24 minutes.
+Before running the slower content checks, it judges finished review folders past their project's retention limit (`review.folderRetentionDays` in `.factory/project.yml` or `reviewFolderRetentionDays` in `crewmill config apply`, 7 days by default, with `0` switching the limit off).
+A finished review folder is past that limit when it has one consistent finished review record with a posted verdict archived more than that many days ago and nothing inside the folder has changed for that many days.
+For such a folder the sweep skips only the content checks (commit confirmation, changed files, stash, unknown origin, bare repository, Git lock files and unreadable checkouts), while keeping and re-reading every other guard just before removal: a valid scratch root, folder and content ownership, a direct child that is not a link, one consistent review record, no live session, process, open file or running command, no handover that names it, no workspace, no mounted volume or session marker, and no worktree registered from a repository outside the folder.
+Each folder removed this way logs `removed finished <name>: past the <N>-day limit`.
+Folders without a review record, or whose review did not finish with a posted verdict, stay subject to the ordinary rules.
+It rotates through the remaining eligible folders once, starting another batch of up to 384 after each eight-second shortlist for up to 24 minutes.
 When the daily rotation also needs work, the finished review budget is 12 minutes so the daily queue and size report get their own time.
 Local full inspections at retirement and recheck each get up to 2 minutes within the budget of their pass.
 Each batch asks GitHub about up to 96 commits per request and at most 48 requests, so a full clone with thousands of tracking tips can finish in one pass.

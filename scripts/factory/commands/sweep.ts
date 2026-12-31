@@ -143,18 +143,26 @@ export async function scratchSettings(
   installation: string,
   registry: Registry | null,
 ) {
-  const { PROJECT_DEFAULTS } = await import('../project.ts');
+  const { PROJECT_CONFIG, PROJECT_DEFAULTS } = await import('../project.ts');
+  const {
+    effectiveProjectConfig,
+    operationsPath,
+    readOperations,
+    reviewFolderRetentionDays,
+  } = await import('../project-operations.ts');
   if (!registry) {
     const { scratchSweep, product } = PROJECT_DEFAULTS;
     return {
       scratchSweep: scratchSweep
         ? [{ ...scratchSweep, repo: product.repo.toLowerCase() }]
         : [],
+      reviewFolderRetentionDays: reviewFolderRetentionDays(PROJECT_CONFIG),
     };
   }
+  const { join, resolve } = await import('node:path');
   const { loadProjectFile } = await import('../project-file.ts');
   const { ownProjectRevision } = await import('../project-bootstrap.ts');
-  const { projectCheckout } = await import('../projects.ts');
+  const { projectCheckout, projectHome } = await import('../projects.ts');
   const read = (entry: ProjectEntry) => {
     const checkout = projectCheckout(installation, entry);
     const config = loadProjectFile(checkout, ownProjectRevision(checkout));
@@ -162,33 +170,79 @@ export async function scratchSettings(
   };
   const matches = ({ entry, config }: ReturnType<typeof read>) =>
     config.product.repo.toLowerCase() === entry.repo.toLowerCase();
+  const retentionOf = (
+    entry: ProjectEntry,
+    loaded?: ReturnType<typeof read>,
+  ) => {
+    try {
+      const current = loaded ?? read(entry);
+      if (!matches(current)) return 0;
+      const home = projectHome(installation, entry);
+      const overrides = readOperations(
+        operationsPath(installation, current.config.product.repo),
+        join(home, 'events.jsonl'),
+      );
+      return reviewFolderRetentionDays(
+        effectiveProjectConfig(current.config, overrides),
+      );
+    } catch {
+      return 0;
+    }
+  };
   // Without a declaration the standard sweep needs no sibling settings.
   // Preserve the identity of failed reads for the last-good check in sweep().
   const unavailable: string[] = [];
+  const readableByEntry = new Map<ProjectEntry, ReturnType<typeof read>>();
   const readable = registry.projects
     .filter((entry) => entry.enabled)
     .flatMap((entry) => {
       try {
-        return [read(entry)];
+        const loaded = read(entry);
+        readableByEntry.set(entry, loaded);
+        return [loaded];
       } catch {
         unavailable.push(entry.repo.toLowerCase());
         return [];
       }
     });
+  const buildRetention = (
+    extra?: ReadonlyMap<ProjectEntry, ReturnType<typeof read>>,
+  ) => {
+    const byHome: Record<string, number> = {};
+    for (const entry of registry.projects) {
+      const key = resolve(projectHome(installation, entry));
+      if (entry.enabled && !readableByEntry.has(entry) && !extra?.has(entry)) {
+        byHome[key] = 0;
+        continue;
+      }
+      byHome[key] = retentionOf(
+        entry,
+        readableByEntry.get(entry) ?? extra?.get(entry),
+      );
+    }
+    return byHome;
+  };
   if (!readable.some(({ config }) => config.scratchSweep)) {
     for (const project of readable)
       if (!matches(project)) unavailable.push(project.entry.repo.toLowerCase());
-    return { scratchSweep: [], unavailable };
+    return {
+      scratchSweep: [],
+      unavailable,
+      reviewFolderRetentionByHome: buildRetention(),
+    };
   }
   if (unavailable.length)
     throw new Error(
       'scratch sweep: unavailable project settings for ' +
         unavailable.join(', '),
     );
-  const all = [
-    ...readable,
-    ...registry.projects.filter((entry) => !entry.enabled).map(read),
-  ];
+  const disabled = registry.projects
+    .filter((entry) => !entry.enabled)
+    .map(read);
+  const disabledByEntry = new Map(
+    disabled.map((loaded) => [loaded.entry, loaded]),
+  );
+  const all = [...readable, ...disabled];
   if (!all.every(matches))
     throw new Error('scratch sweep: project repository mismatch');
   const scratchSweep = readable.flatMap(({ entry, config }) => {
@@ -207,5 +261,8 @@ export async function scratchSettings(
     }
     return [{ ...rule, repo: entry.repo.toLowerCase() }];
   });
-  return { scratchSweep };
+  return {
+    scratchSweep,
+    reviewFolderRetentionByHome: buildRetention(disabledByEntry),
+  };
 }

@@ -195,6 +195,7 @@ A seat's `row` defaults to the role's words capitalized (`platform-a`: `Platform
 | `review.scriptReadMarkdown` | `AGENTS.md`, `CLAUDE.md`, `task.rules` and `task.areas`, which every session loads as its rules. |
 | `review.largePullRequest` | Off. Set `lines` to a positive integer and optionally list files or directories under `exclude`. |
 | `review.sessions` | 6 review sessions per role. |
+| `review.folderRetentionDays` | `7`: days after archive and last change before the armed hourly sweep removes a finished review folder with a posted verdict without content checks (`0` switches the limit off; overridable with `reviewFolderRetentionDays` in `crewmill config apply`). |
 | `review.policy` | The preset's (see [Presets](#presets)); none for `custom`. |
 
 ### `standing`
