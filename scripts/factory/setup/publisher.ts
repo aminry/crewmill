@@ -14,7 +14,7 @@ import {
 
 const SHA = /^[a-f0-9]{40}$/;
 
-function pinsMatch(
+export function pinsMatch(
   queue: string,
   workflow: string,
   gate: GateCheckSettings,

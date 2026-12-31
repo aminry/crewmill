@@ -121,7 +121,8 @@ Set request_oauth_on_install false, callback_urls empty and device flow off and 
 Request no user authorization during installation.
 Bind a single-use expiring state to the owner session and exact loopback callback.
 Exchange one bounded URL-safe code within an hour at the fixed GitHub conversion endpoint without redirects, logging or ambient authorization.
-Discard client_secret and webhook_secret immediately and have the owner delete the generated client secret and verify none remains.
+Discard client_secret and webhook_secret immediately.
+Leave the single generated client secret unused in GitHub and stop if the owner sees a second or unknown secret.
 Keep pem in memory only and exclude all three secrets from logs, disk and setup-state.json.
 Verify owner ID, private visibility, checks write and metadata read only, inactive webhook and empty events.
 After installation require repository_selection equal to selected, total_count equal to one and the exact approved numeric repository ID.
@@ -202,7 +203,7 @@ tasks:
     size: L
     depends: [reuse-app]
     acceptance:
-      - Verify exact repository selection, disabled OAuth, deletion of the generated secret and distinct recovery before and after upload without disk secrets.
+      - Verify exact repository selection, disabled OAuth, discard of the local copy and refusal of extra client secrets and distinct recovery before and after upload without disk secrets.
       - Name every missing full G6 path before registration without changing policy and reject protection drift before upload.
       - Complete a first install on a test repository and verify the check source and protected paths with one owner.
       - Refuse replay, owner mismatch, excess grants and unsafe uploads and resume safely after interruption without logging secrets.

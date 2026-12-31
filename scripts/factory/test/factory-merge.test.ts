@@ -22,7 +22,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, onTestFinished, test } from 'vitest';
+import { beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest';
+import * as judgeInput from '../../train/fixed-issues.ts';
 import { useNamePolicy } from '../../ci/project-names.ts';
 import { SHORT, TEST_POLICY } from '../../ci/test/name-policy-fixture.ts';
 import {
@@ -4250,7 +4251,14 @@ describe('the merge queue (issue 352)', () => {
         { user: { login: 'someone' }, body: 'fork-fixes 3558' },
         { user: { login: REVIEWER }, body: 'Note.\nfork-fixes 3559' },
       ];
+      // This production import participates in the verdict even though it
+      // lives outside scripts/factory. First registration must protect it.
+      const judgeLines = vi.spyOn(judgeInput, 'fixedIssueLines');
+      onTestFinished(() => {
+        judgeLines.mockRestore();
+      });
       const { failed, lines } = forkPass();
+      expect(judgeLines).toHaveReturnedWith([3557, 3558, 3559]);
       expect(failed).toBe(false);
       expect(world.issues).toEqual({ 3557: 'closed' });
       expect(lines.join('\n')).toContain(
