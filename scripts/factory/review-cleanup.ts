@@ -343,6 +343,7 @@ export function drainReviews(
     return;
   }
   const deadline = Date.now() + budgetMs;
+  const pruneBudget = Math.floor(budgetMs / PRUNE_BUDGET_SHARE);
   const file = join(deps.home, 'scratch-review-cursor');
   let cursor = '';
   try {
@@ -358,7 +359,11 @@ export function drainReviews(
   const prunable: string[] = [];
   let offset = 0;
   try {
-    while (offset < rotation.length && Date.now() < deadline) {
+    // Once at least one kept folder is prunable, reserve the prune share at
+    // the end of the pass so a large backlog cannot starve download pruning.
+    const rotationDeadline = () =>
+      prunable.length ? deadline - pruneBudget : deadline;
+    while (offset < rotation.length && Date.now() < rotationDeadline()) {
       if (existsSync(join(deps.home, 'scratch-sweep.off'))) break;
       const batch = rotation.slice(offset, offset + 4 * CHECKOUTS_PER_TICK);
       const last = cleanLocalReviews(
@@ -366,7 +371,7 @@ export function drainReviews(
         batch.map((name) => join(deps.root, name)),
         ready,
         true,
-        deadline,
+        rotationDeadline(),
         prunable,
       );
       if (!last) break;
@@ -379,7 +384,6 @@ export function drainReviews(
       Date.now() < deadline &&
       !existsSync(join(deps.home, 'scratch-sweep.off'))
     ) {
-      const pruneBudget = Math.floor(budgetMs / PRUNE_BUDGET_SHARE);
       const pruneDeadline = Math.min(deadline, Date.now() + pruneBudget);
       const pruneFile = join(deps.home, 'scratch-review-prune-cursor');
       let pruneCursor = '';

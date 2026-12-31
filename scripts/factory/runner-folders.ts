@@ -797,8 +797,8 @@ export function hasReviewDownloads(
   const until =
     deadline === undefined
       ? Date.now() + 8000
-      : Math.min(deadline, Date.now() + 8000);
-  const gitTimeoutMs = deadline === undefined ? 5000 : 8000;
+      : Math.min(deadline, Date.now() + 30_000);
+  const gitTimeoutMs = deadline === undefined ? 5000 : 30_000;
   for (const { child, checkout } of reviewPackages(path, dir.dev, until)) {
     if (Date.now() >= until) return false;
     const stat = lstatSync(child, { throwIfNoEntry: false });

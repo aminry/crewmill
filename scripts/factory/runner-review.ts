@@ -594,6 +594,17 @@ function partialCheckout(
   }
 }
 
+function isNestedInCheckout(reviewRoot: string, wtDir: string) {
+  for (
+    let dir = dirname(wtDir);
+    dir !== reviewRoot && dir !== dirname(dir);
+    dir = dirname(dir)
+  ) {
+    if (lstatSync(join(dir, '.git'), { throwIfNoEntry: false })) return true;
+  }
+  return !!lstatSync(join(reviewRoot, '.git'), { throwIfNoEntry: false });
+}
+
 // Git discovers only our private metadata directory. Treat origin as data,
 // never load includes, filters, hooks or filesystem monitors from the guest.
 export function inspectReview(
@@ -630,7 +641,7 @@ export function inspectReview(
       );
       if (typeof validated === 'string') return validated;
       nestedWorktrees = validated.filter((wt) =>
-        wt.worktreeDir.startsWith(directory + '/'),
+        isNestedInCheckout(reviewRoot, wt.worktreeDir),
       );
     }
   } else if (stat.isFile() && reviewRoot) {
@@ -697,6 +708,16 @@ export function inspectReview(
       return;
     for (const wt of nestedWorktrees) {
       if (Date.now() >= until) return 'checkout time exhausted';
+      if (
+        reading.clones.some((clone) => {
+          try {
+            return JSON.parse(clone.identity)[0] === wt.worktreeDir;
+          } catch {
+            return false;
+          }
+        })
+      )
+        continue;
       if (reading.clones.length >= MAX_WORKTREES)
         return 'folder exceeds checkout budget';
       const keep = inspectReview(
