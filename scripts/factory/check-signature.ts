@@ -13,14 +13,11 @@ export interface Diagnostic {
 // The annotation path is relative to the checkout. Hosted runner workspaces
 // repeat the repository name. Unknown absolute roots cannot establish a file.
 function relative(file: string | undefined) {
-  if (typeof file !== 'string') return;
+  if (typeof file !== 'string' || /[a-z][a-z0-9+.-]*:\/\//i.test(file)) return;
   const path = file
     .slice(0, 1024)
     .replaceAll('\\', '/')
-    .replace(
-      /^(?:file:\/\/)?(?:[a-z]:)?\/(?:.*\/)?(?:_work|work|a)\/([^/]+)\/\1\//i,
-      '',
-    )
+    .replace(/^(?:[a-z]:)?\/(?:.*\/)?(?:_work|work|a)\/([^/]+)\/\1\//i, '')
     .replace(/^\.\//, '')
     .replace(/[:(]\d+(?:[:,]\d+)?\)?$/, '');
   if (
@@ -42,6 +39,32 @@ function stable(text: string) {
     )
     .replace(/\s+/g, ' ')
     .trim();
+}
+// Only error records are diagnostics. Runner metadata and successful
+// test titles often contain filenames, numbers or words like "disk full".
+export function errorLines(text: string) {
+  return text
+    .slice(-65536)
+    .split('\n')
+    .slice(text.length > 65536 && text.at(-65537) !== '\n' ? 1 : 0)
+    .map((line) =>
+      line
+        .slice(0, 1024)
+        .replace(/\p{Cc}\[[\d;]*m/gu, '')
+        .trim()
+        .replace(
+          /^(?:\d{4}-\d\d-\d\d[T ][\d:.+-]+Z?|\d\d:\d\d:\d\d(?:\.\d+)?)\s+/,
+          '',
+        ),
+    )
+    .filter(
+      (line) =>
+        /^(?:##\[error\]|FAIL\s)/.test(line) ||
+        /^(?:fatal error:|out of memory\b|oomkilled\b|enospc\b|disk full\b|no space left on device\b|runner lost communication\b|lost communication with the (?:hosted )?runner\b)/i.test(
+          line,
+        ),
+    )
+    .slice(-20);
 }
 export function signature(step: string, lines: (string | Diagnostic)[]) {
   let fallback: string | undefined;

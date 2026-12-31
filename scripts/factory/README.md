@@ -339,23 +339,22 @@ Named resource failures and runner disconnects can match across files.
 Other errors need a repository-relative file or test title.
 The digest includes that location and the diagnostic or error code, omitting runner paths, temporary names, line numbers, times and IDs.
 It ignores a bare exit code, incomplete evidence, shared commits and overlapping paths.
-It reports the job, signature, affected pulls and job minutes once to the lead and tells their owners.
-The watcher looks up the default branch tip at the workflow creation time, including on retries because GitHub can retain an older base revision in the pull request response.
-A landing starts a fresh comparison for new faults.
-An open match keeps its alert and marked fix across revisions.
-The alert includes the number of successful jobs with the same name observed since the first failure.
-The lead runs `crewmill-task shared-check <id> pr:N` to mark a fix or `crewmill-task shared-check <id> dismiss` to dismiss the diagnosis.
-After the fix merges into the default branch, the watcher tells the current owners of affected open pulls once to merge that branch.
-A separate 24-hour record rejects late evidence across base changes after a merge or dismissal.
-Check requests continue through their ordinary route.
+The lead receives one alert with the job, signature, affected pulls and job minutes.
+When the watcher reads workflow jobs, the alert includes distinct successes of that job seen since the first failure.
+The required-check route has no job list and omits the count.
+Only the first eligible failed job in a run supplies evidence, so a simultaneous failure can be missed.
+The watcher uses workflow creation time to look up the default branch revision even on a rerun.
+A new revision splits unmatched evidence.
+Later observations of an open match across landings keep its original alert until a full day passes without another sample.
+The lead can run `crewmill-task shared-check <id> dismiss` to mute that check and signature across revisions for 24 hours.
+The ordinary verdict, request and queue paths continue independently.
 
 The detector examines up to three failed jobs per pass.
 The delivery record carries the job identity to the next pass if the budget runs out and permits at most three attempts after API read errors, independent of the ordinary owner notice.
 Each reads at most the Actions job, one annotation page, one bounded log, one commit at run creation, one changed-file page and one commit page.
 A check identified by job ID may need one workflow run read for its creation time.
 A missing or incomplete list, a log without a diagnostic or an unreadable API response leaves that observation out.
-The lead hears once if a marked fix cannot be read, while the watcher continues checking other fixes.
-The watcher also reads up to three marked fixes per repository.
+The delivery record saves the last examined job even if the ordinary verdict cannot reach its owner.
 It uses the existing notice lock to serialize notices and stores signatures and hashed file names privately in the installation home.
 
 ### Wait for the pull request checks

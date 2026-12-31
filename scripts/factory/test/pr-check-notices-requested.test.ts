@@ -3,7 +3,7 @@
 // (the heavy jobs) report through one gate job is green on a head only when
 // the requested checks passed on it. A run that failed on its own is told at
 // once, even while a newer run of the head is pending (issue 73).
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
@@ -85,6 +85,8 @@ function fixture(settings: CheckRequestSettings | null = label) {
   const listing = { omitted: 0 };
   const delivery: { result: boolean | 'absent' } = { result: true };
   let annotationReads = 0;
+  const log = { text: '', code: 0, reads: 0 };
+
   const run = vi.fn<Runner>((command, args) => {
     expect(command).toBe('gh');
     const path = args[1]!;
@@ -98,7 +100,18 @@ function fixture(settings: CheckRequestSettings | null = label) {
       return answer([]);
     const at = path.slice(`repos/${PRODUCT.repo}/`.length);
     if (at === 'actions/jobs/541') return answer(runs[0]!.jobs[0]);
+    if (at === 'actions/jobs/541/logs') {
+      log.reads++;
+      return { code: log.code, stderr: '', stdout: log.text };
+    }
     if (at.startsWith('check-runs/541/annotations')) {
+      if (log.text || log.code)
+        return answer([
+          {
+            annotation_level: 'failure',
+            message: 'Process completed with exit code 1.',
+          },
+        ]);
       if (annotationReads++ === 0) throw new Error('temporary failure');
       return answer([
         { annotation_level: 'failure', message: 'Out of memory' },
@@ -224,6 +237,7 @@ function fixture(settings: CheckRequestSettings | null = label) {
   return {
     runs,
     notices,
+    log,
     owners,
     sleepers,
     reloads,
@@ -979,20 +993,7 @@ test('silencing the same pending cause does not silence a later description edit
 });
 
 test('a requested workflow job outside the built-in list uses the base at run start and retries just the evidence', () => {
-  const w = fixture();
-  const paths = w.evidenceRoot();
-  mkdirSync(paths.root, { recursive: true });
-  const red = requested(73, 'failure');
-  red.attempt = 2;
-  red.jobs = [
-    {
-      ...job('Heavy suite', 'failure'),
-      id: 541,
-      started_at: new Date(Date.now() - 60000).toISOString(),
-      steps: [{ name: 'Compile', conclusion: 'failure' }],
-    } as Job,
-  ];
-  w.runs.push(red);
+  const { w, paths } = failedCustomJob();
   expect(w.tick(paths)).toBe(true);
   expect(w.notices[0]).toContain('red');
   expect(w.tick(paths)).toBe(true);
@@ -1008,4 +1009,66 @@ test('a requested workflow job outside the built-in list uses the base at run st
   ]);
   expect(ledger).toContain('c'.repeat(40));
   expect(ledger).not.toContain('b'.repeat(40));
+});
+
+function failedCustomJob() {
+  const w = fixture();
+  const paths = w.evidenceRoot();
+  mkdirSync(paths.root, { recursive: true });
+  const red = requested(73, 'failure');
+  red.attempt = 2;
+  red.jobs = [
+    {
+      ...job('Heavy suite', 'failure'),
+      id: 541,
+      started_at: new Date(Date.now() - 60000).toISOString(),
+      steps: [{ name: 'Compile', conclusion: 'failure' }],
+    } as Job,
+  ];
+  w.runs.push(red);
+  return { w, paths };
+}
+test.each([
+  ['command not found', false],
+  ['fail when disk full', false],
+  ['TS2322 https://example.org/build.ts', false],
+  ['PASS /work/app/app/test.js warns when disk full', false],
+  ['could not resolve host', false],
+  [' ✓ warns when disk full', false],
+  ['PASS warns when disk full', false],
+  ['FATAL ERROR: Reached heap limit Allocation failed', true],
+  ['FAIL src/cart.test.ts', true],
+  ['##[error]No space left on device', true],
+  ['##[error]https://example.org/path/spec.js:7:4 error TS2322', false],
+] as const)(
+  'watcher selects only diagnostic log records for %s',
+  (line, expected) => {
+    const { w, paths } = failedCustomJob();
+    w.delivery.result = 'absent';
+    w.log.text = [
+      '2026-12-30T05:21:01.151Z Included Software: https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md',
+      '2026-12-30T05:21:02.151Z ' + line,
+      '##[error]Process completed with exit code 1.',
+    ].join('\n');
+    for (let attempt = 0; attempt < 6; attempt++) w.tick(paths);
+    expect(w.log.reads).toBe(1);
+    expect(w.notices).toHaveLength(0);
+    const path = join(paths.root, 'shared-checks.json');
+    const ledger = existsSync(path) ? readFileSync(path, 'utf8') : '';
+    expect(ledger.includes('Heavy suite')).toBe(expected);
+    expect(ledger).not.toContain('runner-images');
+    w.delivery.result = true;
+    expect(w.tick(paths)).toBe(true);
+    expect(w.notices).toHaveLength(1);
+    expect(w.log.reads).toBe(1);
+  },
+);
+test('an unreadable log is tried three times even while the usual notice cannot reach the owner', () => {
+  const { w, paths } = failedCustomJob();
+  w.log.code = 1;
+  w.delivery.result = 'absent';
+  for (let attempt = 0; attempt < 8; attempt++) w.tick(paths);
+  expect(w.log.reads).toBe(3);
+  expect(w.notices).toHaveLength(0);
+  expect(existsSync(join(paths.root, 'shared-checks.json'))).toBe(false);
 });

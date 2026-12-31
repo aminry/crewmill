@@ -22,7 +22,6 @@ import { run as task } from '../task-main.ts';
 import {
   observeFailure,
   maintainFaults,
-  decideFault,
   type ReadGitHub,
 } from '../shared-checks.ts';
 import { signature } from '../check-signature.ts';
@@ -1247,7 +1246,6 @@ const oom =
 function scenario() {
   const world = fixture();
   const leads: string[] = [];
-  const builders: string[] = [];
   const { root } = world.paths;
   const repo = PRODUCT.repo;
   const base = 'b'.repeat(40);
@@ -1293,51 +1291,39 @@ function scenario() {
       },
     });
   }
-  const pass = (now = when, merged = false, broken = 0, open = [1, 2]) =>
+  const pass = (now = when, jobs = true) =>
     maintainFaults({
-      branch: PRODUCT.base,
-      owners: new Map(open.map((pr) => [pr, 'seat' + pr])),
-      successes: [
-        { id: 8, name: 'Heavy suite', at: when - 500 },
-        { id: 8, name: 'Heavy suite', at: when - 500 },
-        { id: 7, name: 'Other', at: when - 500 },
-      ],
+      successes: jobs
+        ? [
+            { id: 8, name: 'Heavy suite', at: when - 500 },
+            { id: 8, name: 'Heavy suite', at: when - 500 },
+            { id: 7, name: 'Other', at: when - 500 },
+          ]
+        : undefined,
       root,
       repo,
       now,
-      api: <T>(url: string) => {
-        if (url === 'pulls/' + broken) throw new Error('unreadable');
-        return {
-          merged,
-          merge_commit_sha: base,
-          base: { ref: PRODUCT.base },
-        } as T;
-      },
       lead: (m) => !!leads.push(m),
-      tell: (_, m) => !!builders.push(m),
     });
   const faults = () =>
     JSON.parse(readFileSync(join(root, 'shared-checks.json'), 'utf8')).faults;
   const ids = () => {
     const state = faults() as Record<
       string,
-      { opened?: number; dismissed?: boolean; landed?: number }
+      { opened?: number; mutedUntil?: number }
     >;
     return Object.keys(state).filter((id) => {
       const f = state[id]!;
-      return f.opened && !f.dismissed && !f.landed;
+      return f.opened && !f.mutedUntil;
     });
   };
   return {
     ...world,
     fail,
     leads,
-    builders,
     pass,
     ids,
     faults,
-    decide: (fix: number | null, id = ids()[0]!) =>
-      decideFault(root, id, fix, when),
   };
 }
 test('independent heap failures alert once with distinct observed passes and leave requests alone', () => {
@@ -1350,32 +1336,48 @@ test('independent heap failures alert once with distinct observed passes and lea
   expect(w.leads[0]).toContain('1 job minute');
   expect(w.leads[0]).toContain('1 observed pass since');
   expect(w.leads[0]).not.toContain(oom);
-  expect(w.builders).toHaveLength(2);
   expect(w.ask(label)).toBe(0);
   expect(writes(w.calls)).toHaveLength(1);
-  expect(w.decide(3)).toBe(true);
-  w.pass(when + 100, true);
-  w.pass(when + 200);
-  w.pass(when + 300);
-  expect(w.builders.filter((m) => m.includes('Merge'))).toHaveLength(2);
-  expect(w.builders.at(-1)).toContain('pr:3');
-  expect(w.builders.at(-1)).toContain(PRODUCT.base);
-
-  expect(w.leads).toHaveLength(1);
 });
-test('the landed fix reaches only owners of affected open pulls', () => {
+test('a check-run verdict without workflow jobs omits the success count', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass(when, false);
+  expect(w.leads).toHaveLength(1);
+  expect(w.leads[0]).not.toContain('observed pass');
+});
+test('after a quiet day the same diagnosis needs two fresh pulls and sends a fresh alert', () => {
   const w = scenario();
   w.fail(1);
   w.fail(2);
   w.pass();
-  expect(w.decide(4)).toBe(true);
-  w.pass(when + 100, true);
-  w.pass(when + 200, false, 0, [1, 3]);
-  w.pass(when + 300, false, 0, [1, 3]);
-  const notes = w.builders.filter((m) => m.includes('Merge'));
-  expect(notes).toHaveLength(1);
-  expect(notes[0]).toContain('pr:1');
-  expect(notes[0]).not.toContain('pr:2');
+  const later = when + 59 * 86400000;
+  const add = (n: number) =>
+    w.fail(
+      n,
+      oom,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      when - 50000,
+      undefined,
+      later,
+    );
+  add(3);
+  w.pass(later + 30000);
+  expect(w.ids()).toEqual([]);
+  expect(w.leads).toHaveLength(1);
+  add(4);
+  w.pass(later + 30000);
+  w.pass(later + 40000);
+  expect(w.leads).toHaveLength(2);
+  expect(w.leads[1]).toContain('pr:3');
+  expect(w.leads[1]).toContain('pr:4');
+  expect(w.leads[1]).not.toContain('pr:1');
+  w.pass(later + 86400000);
+  expect(w.ids()).toEqual([]);
 });
 test.each(['different', 'stack', 'file', 'owner', 'exit', 'empty'])(
   'no shared fault for %s',
@@ -1443,7 +1445,7 @@ test('normalize workspace prefixes and revisions but retain the relative file', 
   expect(signature('test', ['ENOSPC'])).toMatch(/^disk-full/);
 });
 
-test('a builder cannot mark a fix or dismiss a shared failure', () => {
+test('a builder cannot dismiss a shared failure', () => {
   const w = scenario();
   w.fail(1);
   w.fail(2);
@@ -1477,22 +1479,55 @@ test('a builder cannot mark a fix or dismiss a shared failure', () => {
       env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
     }),
   ).toBe(2);
-  expect(w.faults()[id].fix).toBeUndefined();
-  expect(
-    task(['shared-check', id, 'pr:7'], {
-      ...common,
-      env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
-    }),
-  ).toBe(2);
-  expect(w.faults()[id].fix).toBeUndefined();
+  expect(w.ids()).toEqual([id]);
   expect(errors.join(' ')).toContain('Only the current lead');
   expect(task(['shared-check', id, 'pr:7'], { ...common, env: leader })).toBe(
-    0,
+    2,
   );
-  expect(w.faults()[id].fix).toBe(7);
   expect(
     task(['shared-check', id, 'dismiss'], { ...common, env: leader }),
   ).toBe(0);
+  expect(w.ids()).toEqual([]);
+  expect(w.faults()[id].mutedUntil).toBe(when + 86400000);
+  for (const pr of [3, 4])
+    w.fail(pr, oom, undefined, undefined, undefined, 'f'.repeat(40));
+  w.pass(when + 1000);
+  expect(w.leads).toHaveLength(1);
+  for (const pr of [5, 6])
+    w.fail(
+      pr,
+      oom,
+      undefined,
+      undefined,
+      undefined,
+      'e'.repeat(40),
+      when + 1,
+      undefined,
+      when + 86400001,
+    );
+  w.pass(when + 86500000);
+  expect(w.leads).toHaveLength(2);
+});
+test('a new sample extends an open alert without repeating it', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  w.fail(
+    3,
+    oom,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    when - 50000,
+    undefined,
+    when + 23 * 3600000,
+  );
+  w.pass(when + 25 * 3600000);
+  expect(w.leads).toHaveLength(1);
+  expect(w.ids()).toHaveLength(1);
+  w.pass(when + 47 * 3600000);
   expect(w.ids()).toEqual([]);
 });
 test('a landing splits the history even for the same failure', () => {
@@ -1514,81 +1549,17 @@ test.each([
   expect(signature('Run', [line])).toBeUndefined();
   expect(signature('Run', [line, 'Out of memory'])).toMatch(/^out-of-memory/);
 });
-test('a marked fault keeps its identity across a landing', () => {
+test('an open fault keeps its identity across a landing', () => {
   const w = scenario();
   w.fail(1);
   w.fail(2);
   w.pass();
   const ids = w.ids();
-  expect(w.decide(7)).toBe(true);
   for (const pr of [3, 4])
     w.fail(pr, oom, undefined, undefined, undefined, 'c'.repeat(40));
   w.pass();
   expect(w.leads).toHaveLength(1);
   expect(w.ids()).toEqual(ids);
-});
-test('an unreadable marked fix warns once and does not prevent a dismissal', () => {
-  const w = scenario();
-  w.fail(1);
-  w.fail(2);
-  w.pass();
-  const fault = w.ids()[0]!;
-  expect(w.decide(4601)).toBe(true);
-  w.fail(3, 'no space left on device');
-  w.fail(4, 'no space left on device');
-  w.pass(when + 10, false, 4601);
-  const other = w.ids().find((id) => id !== fault)!;
-  expect(w.decide(null, other)).toBe(true);
-  w.pass(when + 20, false, 4601);
-  expect(
-    w.leads.filter((m) => m.includes(fault) && m.includes('cannot read')),
-  ).toHaveLength(1);
-});
-
-test.each(['landed', 'other base', 'dismissed'])(
-  'late evidence on %s cannot recreate a closed fault',
-  (mode) => {
-    const w = scenario();
-    w.fail(1);
-    w.fail(2);
-    w.pass();
-    expect(w.decide(mode === 'dismissed' ? null : 7)).toBe(true);
-    w.pass(when + 1000, mode !== 'dismissed');
-    for (const pr of [3, 4])
-      w.fail(
-        pr,
-        oom,
-        undefined,
-        undefined,
-        undefined,
-        mode === 'landed' ? undefined : 'f'.repeat(40),
-      );
-    w.pass(when + 1100);
-    expect(w.leads).toHaveLength(1);
-    expect(w.ids()).toEqual([]);
-  },
-);
-test('a new post-merge run on a new base can expose a regression', () => {
-  const w = scenario();
-  w.fail(1);
-  w.fail(2);
-  w.pass();
-  w.decide(7);
-  w.pass(when + 1000, true);
-  for (const pr of [3, 4])
-    w.fail(
-      pr,
-      oom,
-      undefined,
-      undefined,
-      undefined,
-      'e'.repeat(40),
-      when + 1100,
-      undefined,
-      when + 1200,
-    );
-  w.pass(when + 30000);
-  expect(w.leads).toHaveLength(2);
 });
 test.each([
   '2026-12-30T07:08:09.000Z ##[error]The operation was canceled.',

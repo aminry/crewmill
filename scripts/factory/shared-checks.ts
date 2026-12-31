@@ -25,33 +25,11 @@ interface Fault {
   key: string;
   samples: Sample[];
   opened?: number;
-  fix?: number;
-  dismissed?: boolean;
-  landed?: number;
-  updated?: string[];
-  unreadable?: number;
-  lastRead?: number;
+  mutedUntil?: number;
   told?: boolean;
-  builders?: string[];
-}
-// Small independent replay guards survive sample and proof collection.
-// The key deliberately excludes the base, since in-flight jobs can span
-// several base revisions before their evidence reaches the watch.
-interface Closure {
-  until: number;
-  through?: number;
-}
-const faultKey = (repo: string, check: string, key: string) =>
-  digest(JSON.stringify([repo, check, key]));
-function close(book: Book, f: Fault, now: number, through?: number) {
-  (book.closed ??= {})[faultKey(f.repo, f.check, f.key)] = {
-    until: now + day,
-    through,
-  };
 }
 interface Book {
   passes?: Record<string, Record<string, number>>;
-  closed?: Record<string, Closure>;
   faults: Record<string, Fault>;
 }
 const file = (root: string) => join(root, 'shared-checks.json');
@@ -79,30 +57,20 @@ function unrelated(a: Sample, b: Sample) {
     !a.commits.some((commit) => b.commits.includes(commit))
   );
 }
-function active(f: Fault) {
-  return !!f.opened && !f.dismissed && !f.landed;
+// Expire during ingestion too. A new job can arrive before the next
+// maintenance pass has collected yesterday's incident.
+function current(f: Fault, now: number) {
+  return f.mutedUntil !== undefined
+    ? f.mutedUntil > now
+    : f.samples.some((s) => s.at > now - day);
 }
-export function decideFault(
-  root: string,
-  id: string,
-  fix: number | null,
-  now: number,
-) {
+export function dismissFault(root: string, id: string, now: number) {
   return change(root, (book) => {
     const fault = book.faults[id];
-    if (
-      !fault ||
-      !active(fault) ||
-      (fix !== null && (!Number.isSafeInteger(fix) || fix < 1))
-    )
+    if (!fault?.opened || fault.mutedUntil || !current(fault, now))
       return false;
-    delete fault.unreadable;
-    if (fix === null) {
-      close(book, fault, now);
-      fault.dismissed = true;
-      fault.samples = [];
-      delete fault.builders;
-    } else fault.fix = fix;
+    fault.mutedUntil = now + day;
+    fault.samples = [];
     return true;
   });
 }
@@ -218,22 +186,17 @@ export function observeFailure(
   // transitive inputs outside the directories that name the failed job.
   const id = digest(JSON.stringify([repo, base, job.name, evidence]));
   change(root, (book) => {
-    const key = faultKey(repo, job.name, evidence);
-    const closed = book.closed?.[key];
-    if (
-      closed &&
-      closed.until > now &&
-      (closed.through === undefined || started <= closed.through)
-    )
-      return;
-    // A new base starts a new comparison, but cannot revoke an open
-    // incident's fix marker or redeliver its alert.
+    // Once proved, a diagnosis spans landings until a full quiet day.
+    // An unmatched sample still requires another patch at its own base.
+    const previous = book.faults[id];
+    if (previous && !current(previous, now)) delete book.faults[id];
     const ongoing = Object.values(book.faults).find(
       (f) =>
         f.repo === repo &&
         f.check === job.name &&
         f.key === evidence &&
-        active(f),
+        f.opened &&
+        current(f, now),
     );
     const fault =
       ongoing ??
@@ -243,7 +206,7 @@ export function observeFailure(
         key: evidence,
         samples: [],
       });
-    if (fault.landed || fault.dismissed) return;
+    if (fault.mutedUntil) return;
     if (fault.samples.some((s) => s.job === sample.job)) return;
     fault.samples = fault.samples.filter((s) => s.at > now - day).slice(-99);
     if (!fault.opened && fault.samples.some((s) => unrelated(s, sample)))
@@ -253,18 +216,14 @@ export function observeFailure(
 }
 
 export interface SharedPass {
-  branch: string;
   root: string;
   repo: string;
-  api: ReadGitHub;
   now: number;
-  owners?: ReadonlyMap<number, string>;
   successes?: { id: number; name: string; at: number }[];
   lead: (text: string) => boolean;
-  tell: (owner: string, text: string) => boolean;
 }
 export function maintainFaults(pass: SharedPass) {
-  const { root, repo, now, lead, tell, api } = pass;
+  const { root, repo, now, lead } = pass;
   // Count only successes already visible to the watcher. Job IDs
   // deduplicate retries of a delivery without a second GitHub query.
   const successes = pass.successes ?? [];
@@ -277,78 +236,16 @@ export function maintainFaults(pass: SharedPass) {
         if (at <= now - day) delete seen[key];
     });
   const book = read(root);
-  const closed = Object.entries(book.closed ?? {}).filter(
-    ([, c]) => c.until <= now,
-  );
-  if (closed.length)
-    change(root, (b) => {
-      for (const [id] of closed)
-        if (b.closed?.[id] && b.closed[id].until <= now) delete b.closed[id];
-    });
-  const all = Object.entries(book.faults);
-  const marked = all.filter(([, f]) => f.repo === repo && f.fix && active(f));
-  // Rotate using actual attempts. A two-minute interval must work even
-  // with four fixes, one of which returns 404 indefinitely.
-  const due = new Set(
-    marked
-      .sort(([, a], [, b]) => (a.lastRead ?? 0) - (b.lastRead ?? 0))
-      .slice(0, 3)
-      .map(([id]) => id),
-  );
-  if (marked.length > 3)
-    change(root, (book) => {
-      for (const id of due) book.faults[id]!.lastRead = now;
-    });
-  for (const [id, f] of all) {
+  for (const [id, f] of Object.entries(book.faults)) {
     if (f.repo !== repo) continue;
-    if (f.landed) {
-      const owners = new Map<string, Set<number>>();
-      for (const { pr } of f.samples) {
-        const owner = pass.owners?.get(pr);
-        if (!owner || pr === f.fix) continue;
-        const pulls = owners.get(owner) ?? new Set<number>();
-        pulls.add(pr);
-        owners.set(owner, pulls);
-      }
-      for (const [owner, pulls] of owners) {
-        if (f.updated?.includes(owner)) continue;
-        if (
-          tell(
-            owner,
-            'Shared failure ' +
-              id +
-              ' in ' +
-              repo +
-              ' was fixed by pr:' +
-              f.fix +
-              '. Merge ' +
-              pass.branch +
-              ' into ' +
-              [...pulls].map((pr) => 'pr:' + pr).join(', ') +
-              '.',
-          )
-        ) {
-          change(root, (b) => {
-            (b.faults[id]!.updated ??= []).push(owner);
-          });
-        }
-      }
-      if (
-        [...owners.keys()].every((owner) => f.updated?.includes(owner)) ||
-        now - f.landed >= day
-      )
-        change(root, (b) => {
-          delete b.faults[id];
-        });
+    if (!current(f, now)) {
+      change(root, (b) => {
+        const latest = b.faults[id];
+        if (latest && !current(latest, now)) delete b.faults[id];
+      });
       continue;
     }
-    if (!f.opened || f.dismissed) {
-      if (f.samples.every((s) => s.at <= now - day))
-        change(root, (b) => {
-          delete b.faults[id];
-        });
-      continue;
-    }
+    if (!f.opened || f.mutedUntil || f.told) continue;
     const first = Math.min(...f.samples.map((s) => s.at));
     const prefix = digest(f.check) + ':';
     const passed = Object.entries(book.passes?.[repo] ?? {}).filter(
@@ -368,7 +265,6 @@ export function maintainFaults(pass: SharedPass) {
       ' ' +
       f.key;
     if (
-      !f.told &&
       lead(
         summary +
           ' on ' +
@@ -376,11 +272,12 @@ export function maintainFaults(pass: SharedPass) {
           ' (' +
           minutes +
           (minutes === 1 ? ' job minute). ' : ' job minutes). ') +
-          passed +
-          (passed === 1 ? ' observed pass' : ' observed passes') +
-          ' since the first failure. Mark the fix with crewmill-task shared-check ' +
-          id +
-          ' pr:N or dismiss with crewmill-task shared-check ' +
+          (pass.successes === undefined
+            ? ''
+            : passed +
+              (passed === 1 ? ' observed pass' : ' observed passes') +
+              ' since the first failure. ') +
+          'Dismiss with crewmill-task shared-check ' +
           id +
           ' dismiss.',
       )
@@ -388,86 +285,5 @@ export function maintainFaults(pass: SharedPass) {
       change(root, (b) => {
         b.faults[id]!.told = true;
       });
-    for (const owner of new Set(f.samples.map((s) => s.owner))) {
-      if (
-        !f.builders?.includes(owner) &&
-        tell(
-          owner,
-          summary +
-            ' affects ' +
-            prs +
-            '. You need not investigate this failure in your patch.',
-        )
-      )
-        change(root, (b) => {
-          (b.faults[id]!.builders ??= []).push(owner);
-        });
-    }
-    if (f.fix && due.has(id)) {
-      let fix;
-      try {
-        fix = api<{
-          state?: string;
-          merged: boolean;
-          merged_at?: string;
-          merge_commit_sha: string;
-          base: { ref: string };
-        }>('pulls/' + f.fix);
-      } catch {
-        if (
-          f.unreadable !== f.fix &&
-          lead(
-            summary +
-              ' cannot read pr:' +
-              f.fix +
-              '. Verify its number, mark a different fix or dismiss the fault.',
-          )
-        )
-          change(root, (b) => {
-            const saved = b.faults[id]!;
-            if (saved.fix === f.fix) saved.unreadable = f.fix;
-          });
-        continue;
-      }
-      const reason =
-        !fix.merged && fix.state === 'closed'
-          ? 'closed without merging'
-          : fix.merged && fix.base?.ref !== pass.branch
-            ? 'landed on another branch'
-            : undefined;
-      if (reason) {
-        if (
-          lead(
-            summary +
-              ' fix ' +
-              reason +
-              '. Choose a fix for the default branch or dismiss the fault.',
-          )
-        )
-          change(root, (b) => {
-            const current = b.faults[id]!;
-            if (current.fix === f.fix) delete current.fix;
-          });
-        continue;
-      }
-      if (
-        fix.merged &&
-        fix.base?.ref === pass.branch &&
-        sha.test(fix.merge_commit_sha)
-      )
-        change(root, (b) => {
-          const current = b.faults[id]!;
-          if (current.fix === f.fix) {
-            const mergedOn = Date.parse(fix.merged_at ?? '');
-            close(
-              b,
-              current,
-              now,
-              Number.isFinite(mergedOn) && mergedOn <= now ? mergedOn : now,
-            );
-            current.landed = now;
-          }
-        });
-    }
   }
 }

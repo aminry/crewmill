@@ -18,6 +18,7 @@ import {
   lostRunner,
   mayHaveHitItsLimit,
 } from './ci-jobs.ts';
+import { errorLines } from './check-signature.ts';
 import { observeFailure, maintainFaults } from './shared-checks.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
@@ -231,6 +232,7 @@ interface EvidenceRead {
 interface Delivery {
   // Deferred probes are independent of the owner's delivered verdict.
   evidence?: EvidenceRead;
+  examinedJob?: number;
 
   sizeReceipts?: SizeReceipts;
   head: string;
@@ -1402,8 +1404,6 @@ export function prCheckNotices(deps: Deps): boolean {
       json(read, 'gh', ['api', `repos/${config.repo}/${path}`]);
     const project = config.repo === PRODUCT.repo;
     const branch = project ? PRODUCT.base : FACTORY.base;
-    const tell = (owner: string, message: string) =>
-      deps.notify(owner, message, true) === true;
     const baseTip = liveBaseTips(read, config.repo);
     const requested = requestedOn(config, settings);
     // The checks read in place of the workflow's runs: known at once, or
@@ -1431,7 +1431,7 @@ export function prCheckNotices(deps: Deps): boolean {
           );
         }
       }
-      const owners = new Map<number, string>();
+      let sawJobs = false;
       const successes: { id: number; name: string; at: number }[] = [];
       const open = new Set(
         pulls.map((pull) => `${config.repo}#${pull.number}`),
@@ -1485,7 +1485,6 @@ export function prCheckNotices(deps: Deps): boolean {
           Boolean(config.isQueueDraft?.(pull.headRefName))
         )
           continue;
-        owners.set(pull.number, owner);
         const subject = `${config.repo}#${pull.number}`;
         const delivered = deliveries[subject];
         const previous =
@@ -1511,7 +1510,8 @@ export function prCheckNotices(deps: Deps): boolean {
           unrequested: priorHead?.unrequested,
           unfinished: priorOwner?.unfinished,
           workflow: priorOwner?.workflow,
-          evidence: priorOwner?.evidence,
+          evidence: priorHead?.evidence,
+          examinedJob: priorHead?.examinedJob,
           diagnostic: priorOwner?.diagnostic,
           // A streak of failed checks spans pushes, since its cause may.
           failedTicks: delivered?.failedTicks,
@@ -1656,6 +1656,7 @@ export function prCheckNotices(deps: Deps): boolean {
                 check.workflow,
                 true,
               );
+          if (notice?.jobs.length) sawJobs = true;
           for (const job of notice?.jobs ?? []) {
             const at = Date.parse(job.completed_at ?? '');
             if (
@@ -1925,6 +1926,7 @@ export function prCheckNotices(deps: Deps): boolean {
               : check.evidence;
             if (
               candidate &&
+              candidate.id !== check.examinedJob &&
               validId(candidate.id) &&
               names.has(candidate.name)
             ) {
@@ -1959,15 +1961,7 @@ export function prCheckNotices(deps: Deps): boolean {
                         if (reply.code !== 0)
                           throw new Error('job log unavailable');
                         if (reply.truncated) return [];
-                        return reply.stdout
-                          .slice(-65536)
-                          .split('\n')
-                          .filter((line) =>
-                            /##\[error\]|\bFAIL\s|\b[A-Z]{1,6}\d{3,6}\b|fatal error:|out of memory|heap limit|oomkilled|enospc|disk full|runner lost communication|lost communication with the (?:hosted )?runner|no space left on device/i.test(
-                              line,
-                            ),
-                          )
-                          .slice(-20);
+                        return errorLines(reply.stdout);
                       },
                       branch,
                       runStart:
@@ -1980,9 +1974,13 @@ export function prCheckNotices(deps: Deps): boolean {
                       job: proof,
                       now,
                     });
+                  check.examinedJob = candidate.id;
                   check.evidence = undefined;
                 } catch {
-                  if (++candidate.failures >= 3) check.evidence = undefined;
+                  if (++candidate.failures >= 3) {
+                    check.examinedJob = candidate.id;
+                    check.evidence = undefined;
+                  }
                   deps.out(
                     'pr-check-notices: shared failure evidence unavailable for ' +
                       subject,
@@ -2187,15 +2185,11 @@ export function prCheckNotices(deps: Deps): boolean {
       if (deps.paths) {
         try {
           maintainFaults({
-            owners,
-            successes,
-            branch,
+            successes: sawJobs ? successes : undefined,
             root: deps.paths.root,
             repo: config.repo,
             now,
-            api,
             lead: (message) => deps.notifyLead?.(message) === true,
-            tell,
           });
         } catch {
           deps.out(
