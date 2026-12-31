@@ -24,9 +24,8 @@ import { isBuilderRole } from './builders.ts';
 import type { Role } from './product.ts';
 import { ROLE_LABEL, ROLE_NAMES } from './send.ts';
 
-export const SEAT_STATE = 'seat-state.json';
-export const ROSTER_FILE = 'roster.md';
-export const HANDOVER_DIR = 'handover';
+import { HANDOVER_DIR, ROSTER_FILE, SEAT_STATE } from './seat-files.ts';
+export { HANDOVER_DIR, ROSTER_FILE, SEAT_STATE };
 export const seatStateLockPath = (root: string) =>
   join(root, 'seat-state.lock');
 export const rosterLockPath = (root: string) => join(root, 'roster.lock');
