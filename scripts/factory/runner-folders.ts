@@ -727,6 +727,16 @@ function* reviewPackages(top: string, device: number, until: number) {
   }
 }
 
+// This probe can only avoid a redundant full inspection. The pruning
+// pass discovers candidates again and proves each one independently.
+export function hasReviewDownloads(path: string) {
+  const until = Date.now() + 8000;
+  for (const { child } of reviewPackages(path, lstatSync(path).dev, until)) {
+    if (lstatSync(child, { throwIfNoEntry: false })?.isDirectory()) return true;
+  }
+  return false;
+}
+
 // Only direct, reproducible directories in an idle review. A failed inspection
 // never licenses dropping a checkout, even one hidden inside a download.
 export function pruneReviewDownloads(

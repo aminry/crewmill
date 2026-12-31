@@ -20,6 +20,7 @@ import {
   ReviewChanges,
 } from '../sweep-reviews.ts';
 import { walk } from '../scratch-tree.ts';
+import { retiredFolder } from '../review-cleanup.ts';
 import { inspectFolders } from '../runner-folders.ts';
 import * as reviewInspection from '../runner-review.ts';
 import * as reviewArchives from '../review-archive.ts';
@@ -3719,9 +3720,7 @@ test.each([1, 2])(
   },
 );
 
-test('a detached shortlist reproduces packed and reflog-only tips, then refuses a dirty index', () => {
-  const t = setup();
-  const dir = t.folder('review-' + randomUUID(), { file: 'clean' });
+function reviewGit(dir: string) {
   const git = (...args: string[]) =>
     execFileSync(
       'git',
@@ -3736,6 +3735,96 @@ test('a detached shortlist reproduces packed and reflog-only tips, then refuses 
       ],
       { encoding: 'utf8' },
     ).trim();
+  return git;
+}
+
+test.each(['hourly', 'immediate'])(
+  'an unconfirmed checkout still loses only its ignored dependencies on %s cleanup',
+  (kind) => {
+    const { t, rows, add } = reviewBacklog();
+    const folder = add();
+    const dir = join(folder, 'code');
+    const packages = join(dir, 'node_modules');
+    mkdirSync(packages, { recursive: true });
+    const git = reviewGit(dir);
+    git('init', '-q', '-b', 'main');
+    git(
+      'remote',
+      'add',
+      'origin',
+      'https://github.com/' + PRODUCT_REPO + '.git',
+    );
+    writeFileSync(join(dir, '.gitignore'), 'node_modules/\n');
+    git('add', '.gitignore');
+    git('commit', '-qm', 'saved');
+    writeFileSync(join(packages, 'large'), 'disposable');
+    writeFileSync(join(dir, 'draft'), 'keep');
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    t.world.now += HOUR;
+    afterReviewSetup(t.world.now, () => {
+      if (kind === 'hourly') t.pass();
+      else
+        retiredFolder(
+          {
+            home: t.home,
+            root: t.root,
+            active: [],
+            cwd: t.base,
+            check: { uid: process.getuid!(), home: join(t.base, 'user-home') },
+            authorize: () => true,
+            run: t.run,
+            out: (line) => t.out.push(line),
+            repositories: new Set([PRODUCT_REPO.toLowerCase()]),
+          },
+          rows[0] as Parameters<typeof retiredFolder>[1],
+        );
+    });
+    expect(t.out.join(' ')).toContain('unconfirmed commit');
+    expect(existsSync(packages)).toBe(false);
+    expect(readFileSync(join(dir, 'draft'), 'utf8')).toBe('keep');
+  },
+);
+
+test('a second checkout found after confirmation prevents hourly removal with its own reason', () => {
+  const { t, rows, add } = reviewBacklog();
+  const folder = add();
+  const outer = join(folder, 'outer');
+  const nested = join(outer, 'nested');
+  mkdirSync(nested, { recursive: true });
+  for (const dir of [outer, nested]) {
+    const git = reviewGit(dir);
+    git('init', '-q', '-b', 'main');
+    git(
+      'remote',
+      'add',
+      'origin',
+      'https://github.com/' + PRODUCT_REPO + '.git',
+    );
+    git('commit', '--allow-empty', '-qm', dir === outer ? 'outer' : 'nested');
+  }
+  const head = reviewGit(outer)('rev-parse', 'HEAD');
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  const run: Runner = (cmd, args, opts) => {
+    if (cmd !== 'gh') return t.run(cmd, args, opts);
+    const meter = { remaining: 4500, limit: 5000 };
+    const reply =
+      args[1] === 'graphql'
+        ? { data: { r0: { object: { oid: head } } } }
+        : { resources: { core: meter, graphql: meter } };
+    return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+  };
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+  expect(existsSync(nested)).toBe(true);
+  expect(t.out.join(' ')).toContain(
+    'additional checkout found during full inspection',
+  );
+});
+
+test('a detached shortlist reproduces packed and reflog-only tips, then refuses a dirty index', () => {
+  const t = setup();
+  const dir = t.folder('review-' + randomUUID(), { file: 'clean' });
+  const git = reviewGit(dir);
   git('init', '-q', '-b', 'main');
   git('remote', 'add', 'origin', 'https://github.com/' + PRODUCT_REPO + '.git');
   git('add', 'file');
@@ -3759,6 +3848,14 @@ test('a detached shortlist reproduces packed and reflog-only tips, then refuses 
   const proposed = read(true);
   expect(proposed.reading.clones[0]?.commits).toContain(privateTip);
   expect(read(false)).toEqual(proposed);
+  git('tag', '-a', '-m', 'tagged', 'annotated');
+  const tagged = read(true);
+  expect(tagged.reading.clones).toHaveLength(1);
+  expect(tagged.reading.clones[0]?.commits).not.toContain(
+    git('rev-parse', 'refs/tags/annotated'),
+  );
+  expect(read(false)).toEqual(tagged);
+  git('tag', '-d', 'annotated');
   git('update-index', '--skip-worktree', 'file');
   expect(read(true)).toEqual(proposed);
   expect(read(false).reason).toContain('unsaved');

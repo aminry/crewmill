@@ -11,6 +11,7 @@ import { MISSING_INDEX } from './checkout-state.ts';
 import { inspectionError } from './scratch-tree.ts';
 import { finishedReview } from './sweep-reviews.ts';
 import {
+  hasReviewDownloads,
   inspectFolders,
   pruneReviewDownloads,
   type FolderReading,
@@ -95,9 +96,7 @@ function release(
         clone.commits.some((oid) => !proof.check(clone.repository, oid)),
       )
     ) {
-      // A pending hourly tip gets no full walk. The daily pass can still
-      // inspect refused clones for disposable dependencies.
-      if (!item.needsCompletion) downloads(item.path);
+      downloads(item.path);
       deps.out('kept ' + name + ': unconfirmed commit');
       continue;
     }
@@ -169,6 +168,14 @@ function cleanLocalReviews(
         deps.out('recheck kept ' + basename(item.path) + ': ' + again.keep);
         throw Error('scratch changed');
       }
+      if ((again?.clones?.length ?? 0) > (item.clones?.length ?? 0)) {
+        deps.out(
+          'recheck kept ' +
+            basename(item.path) +
+            ': additional checkout found during full inspection',
+        );
+        throw Error('scratch changed');
+      }
       if (!again || JSON.stringify(again) !== JSON.stringify(item))
         throw Error('scratch changed');
       if (!safe() || dirname(realpathSync(item.path)) !== realpathSync(root))
@@ -179,6 +186,7 @@ function cleanLocalReviews(
     (path) => {
       // A partial listing cannot grant permission to prune downloads.
       if (hourly) {
+        if (!hasReviewDownloads(path)) return;
         const full = inspect([path])[0];
         if (!full || full.reserved || (full.keep && !full.disposableDownloads))
           return;

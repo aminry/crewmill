@@ -106,7 +106,11 @@ function proposedTips(source: string, identity: string, until: number) {
         }
         const content = read(file);
         if (folder === 'refs') {
-          refs.set(file.slice(source.length + 1), content);
+          // A loose tag can point at an annotated tag object. Only Git
+          // can peel that object to the commit required by the proof.
+          const name = file.slice(source.length + 1);
+          if (name.startsWith('refs/tags/')) return;
+          refs.set(name, content);
         } else {
           // A reset can leave the only copy of a tip on either side of
           // the transition. Never parse identities or messages as tips.
