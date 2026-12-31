@@ -1429,6 +1429,47 @@ test('the hosted and self-hosted job errors identify a lost runner regardless of
     expect(signature('build', records)).toMatch(/^runner-lost/);
   }
 });
+test.each([
+  [
+    'Worker terminated due to reaching memory limit: JS heap out of memory',
+    'out-of-memory',
+  ],
+  [
+    'FATAL ERROR: CALL_AND_RETRY_LAST Allocation failed - JavaScript heap out of memory',
+    'out-of-memory',
+  ],
+  [
+    'FATAL ERROR: MarkCompactCollector: young object promotion failed Allocation failed - JavaScript heap out of memory',
+    'out-of-memory',
+  ],
+  ['fatal error: runtime: out of memory', 'out-of-memory'],
+  ['write /work/output: no space left on device', 'disk-full'],
+  ['System.IO.IOException: No space left on device', 'disk-full'],
+])(
+  'the watcher recognizes the diagnostic %s without classifying test text',
+  (message, kind) => {
+    const annotation = signature('test', [{ message, path: 'one.ts' }]);
+    expect(annotation).toMatch(new RegExp('^' + kind + '-'));
+    expect(signature('test', errorLines(message))).toEqual(annotation);
+    expect(signature('test', [{ path: 'two.ts', message }])).toEqual(
+      annotation,
+    );
+    for (const text of [
+      'FAIL src/resource.test.ts > ' + message,
+      'expected value: ' + message,
+      "expected 'ok' to be '" + message + "'",
+    ]) {
+      expect(
+        signature('test', [
+          { message: text, path: 'one.ts', title: 'reports a warning' },
+        ]),
+      ).toMatch(/^error-/);
+      expect(signature('test', errorLines('##[error]' + text))).not.toBe(
+        annotation,
+      );
+    }
+  },
+);
 test('assertions that quote disk errors retain their file and title', () => {
   const w = scenario();
   const assertion = (

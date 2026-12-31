@@ -44,6 +44,13 @@ function stable(text: string) {
 const lostRunner =
   /^the (?:self-)?hosted runner: .+? lost communication with the server\b/i;
 
+// Keep the prefix as part of the match. The same words at the end
+// of an assertion or a FAIL title describe what the test was checking.
+const memoryDiagnostic =
+  /^(?:worker terminated due to reaching memory limit: JS heap out of memory|fatal error: (?:runtime: out of memory|(?:CALL_AND_RETRY_LAST|MarkCompactCollector: young object promotion failed) Allocation failed - JavaScript heap out of memory))[.!]?$/i;
+const writeFailure =
+  /^(?:write [^\r\n]+|System\.IO\.IOException): no space left on device[.!]?$/i;
+
 // Only error records are diagnostics. Runner metadata and successful
 // test titles often contain filenames, numbers or words like "disk full".
 export function errorLines(text: string) {
@@ -63,6 +70,8 @@ export function errorLines(text: string) {
     )
     .filter(
       (line) =>
+        memoryDiagnostic.test(line) ||
+        writeFailure.test(line) ||
         lostRunner.test(line) ||
         /^(?:##\[error\]|FAIL\s)/.test(line) ||
         /^(?:fatal error:|out of memory\b|oomkilled\b|enospc\b|disk full\b|no space left on device\b|runner lost communication\b|lost communication with the (?:hosted )?runner\b)/i.test(
@@ -95,14 +104,16 @@ export function signature(step: string, lines: (string | Diagnostic)[]) {
     )
       continue;
     // An assertion can quote these diagnostics and a failed test can
-    // name them. Keep its source and title unless the cause leads the record.
+    // name them. Use only known diagnostic forms for a named cause.
     const cause = line.replace(/^(?:fatal )?error:\s*/i, '');
     const kind =
+      memoryDiagnostic.test(line) ||
       /^(?:out of memory|heap limit|oomkilled|(?:reached|ineffective mark-compacts near) heap limit|(?:allocation failed - )?javascript heap out of memory)\b/i.test(
         cause,
       )
         ? 'out-of-memory'
-        : /^(?:no space left on device|enospc|disk full)\b/i.test(cause)
+        : writeFailure.test(line) ||
+            /^(?:no space left on device|enospc|disk full)\b/i.test(cause)
           ? 'disk-full'
           : lostRunner.test(cause) ||
               /^(?:lost communication with the (?:hosted )?runner|runner lost communication)\b/i.test(
