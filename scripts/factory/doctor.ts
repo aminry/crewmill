@@ -2,6 +2,9 @@
 // committed owner-keys.json (G6 High 2 & Condition C).
 // Lists every registered owner passkey fingerprint so changes are visible, and
 // surfaces any malformed line or unverified owner resolve in events.jsonl.
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { HANDOVER_DIR, SEAT_STATE, missingHandover } from './seat-state.ts';
 import { ownerProjectFor } from './state.ts';
 import { openRepositoryPage, allItems } from './task-store/github.ts';
 import { PRODUCT_REPO } from './project.ts';
@@ -136,6 +139,18 @@ export function runDoctor(options: DoctorOptions): DoctorReport {
     for (const subject of reopenedOwnerDecisions) out.push(`  - ${subject}`);
   }
   const conflicts: string[] = [];
+  const folder = join(options.paths.root, HANDOVER_DIR);
+  try {
+    if (
+      lstatSync(join(options.paths.root, SEAT_STATE), {
+        throwIfNoEntry: false,
+      }) &&
+      !lstatSync(folder, { throwIfNoEntry: false })
+    )
+      conflicts.push(folder + ': ' + missingHandover);
+  } catch {
+    conflicts.push('cannot inspect private handover folder ' + folder);
+  }
   if (options.checkOpen) {
     const listingStart = state.log_lines;
     try {

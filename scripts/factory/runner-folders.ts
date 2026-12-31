@@ -344,6 +344,7 @@ export function inspectFolders(
   scratch = root(home, 'scratch'),
   cwd = process.cwd(),
   listing?: 'shortlist' | { started: number },
+  fullReviewDeadline?: number,
 ) {
   const trees = only ? [] : folders(root(home, 'worktrees'));
   const scratchFolders =
@@ -351,9 +352,14 @@ export function inspectFolders(
   if (!scratchFolders.length) return { scratch: [], worktrees: trees };
   const ps = run('ps', ['-axww', '-o', 'command=']);
   const open = openPaths(run, cwd);
+  // Only a full local review runs outside the runner queue. Use its remaining
+  // time for Git as well, since a background status can exceed five seconds.
   // Scratch shares the runner queue with starts. Bound the whole batch,
   // including traversal of the remaining folders after a slow clone.
-  const until = Date.now() + 8000;
+  const until =
+    fullReviewDeadline === undefined
+      ? Date.now() + 8000
+      : Math.min(fullReviewDeadline, Date.now() + 30_000);
   function inspect(path: string): FolderReading {
     const hold = (keep: string) => ({ path, newest: 0, keep });
     if (inUse(home, active, path)) return hold('a turn is running');
@@ -380,7 +386,14 @@ export function inspectFolders(
         Infinity,
         review
           ? (dir) =>
-              inspectReview(home, dir, reading, until, listing === 'shortlist')
+              inspectReview(
+                home,
+                dir,
+                reading,
+                until,
+                listing === 'shortlist',
+                fullReviewDeadline === undefined ? 5000 : 30_000,
+              )
           : undefined,
         review,
         until,

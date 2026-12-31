@@ -3561,29 +3561,73 @@ test('the hourly sweep checks deferred packages before pruning tools from a refu
   expect(existsSync(join(folders[1]!, 'tools')), t.out.join(' ')).toBe(false);
 });
 
-test('a review taking a whole listing slice cannot stall the next tick', () => {
+test.each(['retirement', 'hourly'])(
+  'a nine-second full %s inspection finishes with fresh evidence',
+  (kind) => {
+    const { t, rows, add } = reviewBacklog();
+    const path = add();
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    t.world.now += HOUR;
+    const time = t.world.now;
+    using clock = vi.spyOn(Date, 'now').mockImplementation(() => time);
+    let reads = 0;
+    const run: Runner = (command, args, opts) => {
+      if (command === 'ps' && ++reads === (kind === 'hourly' ? 3 : 1))
+        clock
+          .mockReturnValueOnce(time)
+          .mockReturnValueOnce(time + 9000)
+          .mockImplementation(() => time + 9000);
+      return t.run(command, args, opts);
+    };
+    if (kind === 'hourly') t.pass('on', { run });
+    else
+      retiredFolder(
+        {
+          home: t.home,
+          root: t.root,
+          active: [],
+          cwd: t.base,
+          check: { uid: process.getuid!(), home: join(t.base, 'user-home') },
+          authorize: () => true,
+          run,
+          out: (line) => t.out.push(line),
+          repositories: new Set([PRODUCT_REPO.toLowerCase()]),
+        },
+        rows[0] as Parameters<typeof retiredFolder>[1],
+      );
+    expect(reads).toBeGreaterThanOrEqual(kind === 'hourly' ? 3 : 1);
+    expect(existsSync(path), t.out.join(' ')).toBe(false);
+  },
+);
+
+test('slow listings resume in the same pass until the deadline and rotate next hour', () => {
   const { t, rows, add } = reviewBacklog();
   const slow = add();
+  const second = add();
   const next = add();
   writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
   const now = Date.now();
   {
-    using clock = vi.spyOn(Date, 'now').mockReturnValue(now + 9000);
+    using clock = vi.spyOn(Date, 'now').mockReturnValue(now);
     let processes = 0;
     const run: Runner = (command, args, opts) => {
-      if (command === 'ps' && ++processes === 2) {
+      if (command === 'ps' && ++processes >= 2) {
+        const start = processes === 2 ? now : now + 9000;
         clock
-          .mockReturnValueOnce(now)
-          .mockReturnValueOnce(now)
-          .mockReturnValueOnce(now);
+          .mockReturnValue(processes === 2 ? now + 9000 : now + 24 * 60_000)
+          .mockReturnValueOnce(start)
+          .mockReturnValueOnce(start)
+          .mockReturnValueOnce(start);
       }
       return t.run(command, args, opts);
     };
     t.world.now += HOUR;
     t.pass('on', { run });
+    expect(processes).toBe(3);
+    expect(existsSync(slow)).toBe(true);
   }
   expect(readFileSync(join(t.home, 'scratch-review-cursor'), 'utf8')).toBe(
-    basename(slow),
+    basename(second),
   );
   expect(existsSync(next)).toBe(true);
   t.world.now += HOUR;
@@ -4235,6 +4279,10 @@ test('busy review queues still drain past refused downloads even when a write ha
   const file = join(t.home, 'review-sessions.json');
   writeFileSync(file, JSON.stringify(rows));
   for (let pass = 0; pass < 2; pass++) {
+    if (pass === 1) {
+      completed.push(...Array.from({ length: 16 }, add));
+      writeFileSync(file, JSON.stringify(rows));
+    }
     let reads = 0;
     const run: Runner = (cmd, args, opts) => {
       if (cmd === 'ps' && ++reads === 3) {
@@ -4250,9 +4298,7 @@ test('busy review queues still drain past refused downloads even when a write ha
     };
     t.world.now += HOUR;
     afterReviewSetup(t.world.now, () => t.pass('on', { run }));
-    expect(completed.filter((path) => existsSync(path))).toHaveLength(
-      pass === 0 ? 16 : 0,
-    );
+    expect(completed.filter((path) => existsSync(path))).toHaveLength(0);
     expect(refused.every((path) => existsSync(path))).toBe(true);
     expect(reads).toBeGreaterThan(3);
   }

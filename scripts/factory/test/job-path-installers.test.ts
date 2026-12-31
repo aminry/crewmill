@@ -214,6 +214,8 @@ test('the installed dry sweep tick resolves gh with only its job environment', (
     (m) => m[1] + '=' + m[2],
   );
   expect(fields).toContain('FACTORY_SWEEP=dry');
+  expect(fields).toContain('FACTORY_SWEEP_WAKE=300');
+  expect(xml).toMatch(/<key>StartInterval<\/key>\s*<integer>300<\/integer>/);
   // Use the installed shell entry point and exercise tool lookup at the CLI
   // boundary without querying a real repository or running a live sweep.
   writeFileSync(
@@ -233,4 +235,52 @@ execFileSync('gh',['api','rate_limit'],{stdio:'inherit'});`,
     { encoding: 'utf8' },
   );
   expect(tick.trim()).toBe('isolated-gh');
+  const stamp = join(env.FACTORY_HOME, 'scratch-sweep.start');
+  const wake = () =>
+    execFileSync(
+      '/usr/bin/env',
+      [
+        '-i',
+        ...fields,
+        '/bin/bash',
+        join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh'),
+      ],
+      { encoding: 'utf8' },
+    ).trim();
+  const started = readFileSync(stamp, 'utf8');
+  // Even an expired timestamp cannot bypass another running pass.
+  writeFileSync(stamp, '0\n');
+  expect(
+    execFileSync(
+      'python3',
+      [
+        '-c',
+        `
+import fcntl, subprocess, sys
+with open(sys.argv[1] + '.lock', 'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    subprocess.run(sys.argv[2:], check=True)
+`,
+        stamp,
+        '/usr/bin/env',
+        '-i',
+        ...fields,
+        '/bin/bash',
+        join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh'),
+      ],
+      { encoding: 'utf8' },
+    ),
+  ).toBe('');
+  expect(readFileSync(stamp, 'utf8')).toBe('0\n');
+  writeFileSync(stamp, started);
+  expect(wake()).toBe('');
+  expect(readFileSync(stamp, 'utf8')).toBe(started);
+  for (const value of [
+    'bad',
+    String(Math.floor(Date.now() / 1000) + 600),
+    String(Math.floor(Date.now() / 1000) - 3600),
+  ]) {
+    writeFileSync(stamp, value + '\n');
+    expect(wake()).toBe('isolated-gh');
+  }
 });

@@ -177,6 +177,39 @@ test('reads historical seat decisions and applies only standing stops', () => {
   expect(readStoppedRoles(t.home)).toEqual(new Set(['g6', 'security']));
 });
 
+test('repair refuses retired roles and existing paths and preserves state', () => {
+  const t = setup();
+  const repair = ['init', '--repair-handover'];
+  const state = join(t.home, 'seat-state.json');
+  writePrivate(
+    state,
+    JSON.stringify({
+      version: 1,
+      decisions: [
+        {
+          role: 'dispatcher',
+          action: 'stop',
+          at: NOW.toISOString(),
+          reason: 'retired',
+        },
+      ],
+    }),
+  );
+  expect(() => t.command(repair)).toThrow('restore private standing handovers');
+  const folder = join(t.home, 'handover');
+  expect(existsSync(folder)).toBe(false);
+  const empty = JSON.stringify({ version: 1, decisions: [] });
+  writeFileSync(state, empty);
+  expect(
+    t.command(repair, { FACTORY_AGENT_ROLE: 'g5', PASEO_AGENT_ID: G5 }),
+  ).toBe(2);
+  expect(existsSync(folder)).toBe(false);
+  expect(t.command(repair)).toBe(0);
+  expect(lstatSync(folder).mode & 0o777).toBe(0o700);
+  expect(readFileSync(state, 'utf8')).toBe(empty);
+  expect(() => t.command(repair)).toThrow('EEXIST');
+});
+
 test('the current lead can initialize state while the generated roster is absent', () => {
   const t = setup();
   expect(

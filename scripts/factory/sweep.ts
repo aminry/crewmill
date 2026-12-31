@@ -50,7 +50,7 @@ import {
 } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { rootFault } from './scratch.ts';
-import { HANDOVER_DIR, SEAT_STATE } from './seat-state.ts';
+import { HANDOVER_DIR, SEAT_STATE, missingHandover } from './seat-state.ts';
 
 export const PASS_EVERY_MS = 24 * 60 * 60_000;
 export const UNCHANGED_MS = 24 * 60 * 60_000;
@@ -192,6 +192,11 @@ export function currentHandovers(program: string, root: string) {
   const initialized = lstatSync(join(root, SEAT_STATE), {
     throwIfNoEntry: false,
   });
+  if (
+    initialized &&
+    !lstatSync(join(root, HANDOVER_DIR), { throwIfNoEntry: false })
+  )
+    throw new Error(missingHandover);
   return (
     handoverText(join(program, HANDOVER_DIR)) +
     handoverText(join(root, HANDOVER_DIR), !initialized)

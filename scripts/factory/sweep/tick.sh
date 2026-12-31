@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
-# One sweep tick, as launchd runs it every hour (sweep/install.sh), from the
+# One sweep tick, as the scheduler wakes it every five minutes (sweep/install.sh), from the
 # factory's own checkout of origin/main, with PATH, the factory home and
 # FACTORY_SWEEP only. Each hour continues any unfinished part of the daily sweep.
 set -euo pipefail
+# Skip early wakes before loading the project or rotating logs.
+recent_start() {
+  local stamp=$1 last now
+  [[ -f $stamp && ! -L $stamp ]] || return 1
+  IFS= read -r last 2>/dev/null <"$stamp" || return 1
+  [[ $last =~ ^[1-9][0-9]{0,10}$ ]] || return 1
+  now=$(date +%s) || return 1
+  ((last <= now && now - last < 3600))
+}
+if [[ -n ${FACTORY_HOME:-} ]] && recent_start "$FACTORY_HOME/scratch-sweep.start"; then
+  exit 0
+fi
 factory_scripts=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=scripts/factory/project-env.sh
 . "$factory_scripts/project-env.sh"
@@ -20,5 +32,40 @@ if command -v taskpolicy >/dev/null; then
 elif command -v ionice >/dev/null; then
   priority=(ionice -c 3 "${priority[@]}")
 fi
-exec "${priority[@]}" node --disable-warning=ExperimentalWarning --experimental-strip-types \
-  "$factory_scripts/factory.ts" sweep
+# Fence concurrent starts and bound the entire job, including the daily sweep.
+exec python3 - "$home" "${priority[@]}" node --disable-warning=ExperimentalWarning --experimental-strip-types \
+  "$factory_scripts/factory.ts" sweep <<'PYTHON'
+import fcntl
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+home = sys.argv[1]
+stamp = os.path.join(home, "scratch-sweep.start")
+with open(stamp + ".lock", "a") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    started = int(time.time())
+    try:
+        with open(stamp, encoding="ascii") as file:
+            previous = int(file.read(32))
+        if 0 <= started - previous < 3600:
+            sys.exit(0)
+    except (OSError, ValueError):
+        pass
+    job = subprocess.Popen(sys.argv[2:], start_new_session=True)
+    try:
+        with tempfile.NamedTemporaryFile(dir=home, delete=False) as temp:
+            temp.write(f"{started}\n".encode())
+        os.replace(temp.name, stamp)
+        sys.exit(job.wait(timeout=29 * 60))
+    finally:
+        if job.poll() is None:
+            os.killpg(job.pid, signal.SIGKILL)
+            job.wait()
+PYTHON

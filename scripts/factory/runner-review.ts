@@ -207,6 +207,7 @@ export function inspectReview(
   reading: ReviewReading | 'dependencies',
   until: number,
   shortlist = false,
+  gitTimeoutMs = 5000,
 ) {
   const source = join(directory, '.git');
   const stat = lstatSync(source, { bigint: true });
@@ -271,7 +272,7 @@ export function inspectReview(
         ],
         {
           input,
-          timeoutMs: Math.min(time, 5000),
+          timeoutMs: Math.min(time, gitTimeoutMs),
           env: {
             PATH: process.env.PATH,
             GIT_CONFIG_NOSYSTEM: '1',

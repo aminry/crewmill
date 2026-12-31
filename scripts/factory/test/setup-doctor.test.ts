@@ -149,6 +149,24 @@ function doctorDeps(
   };
 }
 
+test('doctor identifies the missing private handover directory and explicit repair', async () => {
+  const { checkout, home } = world();
+  writeFileSync(
+    join(home, 'seat-state.json'),
+    JSON.stringify({ version: 1, decisions: [] }),
+  );
+  const { deps, out } = doctorDeps(
+    [createStateStep({ loadKeys: keys, checkout })],
+    home,
+    exposureRunner([]),
+  );
+  expect(await runDoctorSteps(deps)).toBe(1);
+  expect(out.join(' ')).toContain(
+    join(home, 'handover') +
+      ': private handover folder missing: run crewmill seat init --repair-handover',
+  );
+});
+
 test('doctor still reports the project home when the holds directory is unreadable', async () => {
   const { checkout, home } = world();
   writeFileSync(join(home, 'recycle-held-workspaces'), 'invalid');

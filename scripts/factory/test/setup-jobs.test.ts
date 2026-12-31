@@ -56,7 +56,9 @@ function writePlist(
 ) {
   const path = launchdPlistPath(userHome, label);
   mkdirSync(join(userHome, 'Library', 'LaunchAgents'), { recursive: true });
-  const entries = Object.entries(env)
+  const entries = Object.entries(
+    label.endsWith('.sweep') ? { FACTORY_SWEEP_WAKE: '300', ...env } : env,
+  )
     .map(([key, value]) => `    <key>${key}</key><string>${value}</string>`)
     .join('\n');
   writeFileSync(
@@ -1245,6 +1247,20 @@ describe('jobs validation and crewmill doctor', () => {
       writeFileSync(path, 'private test line');
     for (const path of [outside, other, link, directory])
       expect(await diagnose(path)).not.toContain('private test line');
+  });
+
+  test('doctor flags the old hourly scratch scheduler without changing its mode', async () => {
+    const w = mockWorld();
+    preinstallCollect(w);
+    const label = 'io.github.crewmill.sweep';
+    writePlist(w.userHome, label, {
+      FACTORY_SWEEP: 'dry',
+      FACTORY_SWEEP_WAKE: '',
+    });
+    w.loaded.add(label);
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join(' ')).toContain('scratch sweep job is out of date');
+    expect(w.out.join(' ')).toContain('sweep/install.sh dry');
   });
 
   test('doctor reports switches, pause files, missing reviews, unloaded optional plists, and non-looping fixes', async () => {

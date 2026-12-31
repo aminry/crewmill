@@ -6,7 +6,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { writePrivate } from './seat-state.ts';
+import { missingHandover, writePrivate } from './seat-state.ts';
 import { MISSING_INDEX } from './checkout-state.ts';
 import { inspectionError } from './scratch-tree.ts';
 import { finishedReview } from './sweep-reviews.ts';
@@ -26,6 +26,10 @@ import type { AgentRuntime } from './runtime/runtime.ts';
 // A newly unreadable store during pruning or removal can conceal a conflict.
 // Abort this batch without advancing the cursor on stale evidence.
 export class ReviewStoreChanged extends Error {}
+
+// Local retirement runs outside the dispatch lock. Leave the shared runner
+// queue and the cheap shortlist on their original eight-second slices.
+const REVIEW_PASS_MS = 24 * 60_000;
 
 interface Cleanup {
   home: string;
@@ -48,6 +52,7 @@ function release(
   ready: (name: string) => boolean,
   remove: (entry: FolderReading) => void,
   prune: (path: string) => void,
+  deadline = Infinity,
 ) {
   const proof = new CommitProof(
     deps.run,
@@ -56,6 +61,7 @@ function release(
   const downloads = (path: string) => {
     try {
       if (
+        Date.now() < deadline &&
         ready(basename(path)) &&
         !existsSync(join(deps.home, 'scratch-sweep.off'))
       )
@@ -87,9 +93,11 @@ function release(
       for (const oid of clone.commits) proof.check(clone.repository, oid);
     return true;
   });
+  if (Date.now() >= deadline && candidates.length) return candidates[0]!.path;
   proof.resolve();
   proof.persist();
   for (const item of candidates) {
+    if (Date.now() >= deadline) return item.path;
     const name = basename(item.path);
     if (
       item.clones?.some((clone) =>
@@ -122,6 +130,7 @@ function cleanLocalReviews(
   paths: string[],
   ready: (name: string) => boolean,
   hourly = false,
+  deadline = Infinity,
 ) {
   const { root, home, active, run } = deps;
   const safe = () =>
@@ -144,7 +153,16 @@ function cleanLocalReviews(
     paths: string[],
     listing?: 'shortlist' | { started: number },
   ) =>
-    inspectFolders(home, active, run, paths, root, deps.cwd, listing).scratch;
+    inspectFolders(
+      home,
+      active,
+      run,
+      paths,
+      root,
+      deps.cwd,
+      listing,
+      listing === 'shortlist' ? undefined : deadline,
+    ).scratch;
   const started = Date.now();
   const reached = inspect(paths, hourly ? 'shortlist' : undefined);
   if (hourly) {
@@ -157,7 +175,7 @@ function cleanLocalReviews(
     deps.out(
       `scratch listing time exhausted: ${paths.length - reached.length} review folders not reached`,
     );
-  release(
+  const deferred = release(
     deps,
     reached,
     ready,
@@ -196,11 +214,19 @@ function cleanLocalReviews(
           allowed(path),
         );
     },
+    deadline,
   );
+  if (deferred)
+    return reached[reached.findIndex((item) => item.path === deferred) - 1]
+      ?.path;
   return reached.at(-1)?.path;
 }
 
-export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
+export function retiredFolder(
+  deps: Cleanup,
+  row: ReviewRequest,
+  deadline = Infinity,
+) {
   const name = 'review-' + row.id;
   if (!REVIEW_FOLDER.test(name) || !finishedReview(row, row.host)) return;
   let check = 'local authorization';
@@ -236,7 +262,7 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
       const path = join(deps.root, name);
       if (existsSync(path) && deps.authorize(name)) {
         check = 'local inspection';
-        cleanLocalReviews(deps, [path], ready);
+        cleanLocalReviews(deps, [path], ready, false, deadline);
       }
     }
   } catch (error) {
@@ -246,7 +272,9 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
         ': review inspection unavailable: ' +
         check +
         ': ' +
-        inspectionError(error),
+        (error instanceof Error && error.message === missingHandover
+          ? missingHandover
+          : inspectionError(error)),
     );
   }
 }
@@ -263,7 +291,7 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     deps.out(`review folders kept for ${MISSING_INDEX}: 0`);
     return;
   }
-  const perHour = 4 * CHECKOUTS_PER_TICK;
+  const deadline = Date.now() + REVIEW_PASS_MS;
   const file = join(deps.home, 'scratch-review-cursor');
   let cursor = '';
   try {
@@ -275,18 +303,24 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     0,
     paths.findIndex((name) => name > cursor),
   );
-  const batch = paths
-    .slice(start)
-    .concat(paths.slice(0, start))
-    .slice(0, perHour);
-  let last: string | undefined;
+  const rotation = paths.slice(start).concat(paths.slice(0, start));
+  let offset = 0;
   try {
-    last = cleanLocalReviews(
-      deps,
-      batch.map((name) => join(deps.root, name)),
-      ready,
-      true,
-    );
+    while (offset < rotation.length && Date.now() < deadline) {
+      if (existsSync(join(deps.home, 'scratch-sweep.off'))) break;
+      const batch = rotation.slice(offset, offset + 4 * CHECKOUTS_PER_TICK);
+      const last = cleanLocalReviews(
+        deps,
+        batch.map((name) => join(deps.root, name)),
+        ready,
+        true,
+        deadline,
+      );
+      if (!last) break;
+      const name = basename(last);
+      writePrivate(file, name);
+      offset += batch.indexOf(name) + 1;
+    }
   } catch (error) {
     if (!(error instanceof ReviewStoreChanged)) throw error;
     deps.out(
@@ -294,6 +328,7 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     );
     return;
   }
-  // The next tick can resume even after this folder has been removed.
-  if (last) writePrivate(file, basename(last));
+  deps.out(
+    `hourly review rotation: ${offset} of ${paths.length} folders advanced`,
+  );
 }

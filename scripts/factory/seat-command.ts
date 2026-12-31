@@ -15,6 +15,7 @@ import { projectScope } from './session-listing.ts';
 import { importSeats, writeSeatPointers } from './seat-migration.ts';
 import {
   initSeatState,
+  repairHandover,
   rosterLockPath,
   seatStateLockPath,
   rosterPath,
@@ -46,9 +47,17 @@ export function seatCommand(
     out('crewmill seat: use the owner shell or current lead session');
     return 2;
   }
-  if (action === 'init' && args.length === 1) {
+  if (
+    action === 'init' &&
+    (args.length === 1 || (name === '--repair-handover' && args.length === 2))
+  ) {
     ensureRoot(paths);
     return withLock(seatStateLockPath(paths.root), () => {
+      if (name === '--repair-handover') {
+        repairHandover(paths.root);
+        out('created empty private handover folder');
+        return 0;
+      }
       out(
         initSeatState(paths.root)
           ? 'initialized private factory seat state'
@@ -136,7 +145,7 @@ export function seatCommand(
     return 0;
   }
   out(
-    'usage: crewmill seat init | stop|start <role> --reason <reason> | assign <lead|g5|g6> <session> | launch lead --model <route> | import|pointers <legacy-program>',
+    'usage: crewmill seat init [--repair-handover] | stop|start <role> --reason <reason> | assign <lead|g5|g6> <session> | launch lead --model <route> | import|pointers <legacy-program>',
   );
   return 2;
 }
