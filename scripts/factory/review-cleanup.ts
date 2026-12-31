@@ -17,7 +17,7 @@ import {
 } from './runner-folders.ts';
 import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import { rootFault, type RootCheck } from './scratch-root.ts';
-import { CommitProof } from './sweep-checkout.ts';
+import { CHECKOUTS_PER_TICK, CommitProof } from './sweep-checkout.ts';
 import type { Runner } from './runner.ts';
 import type { ReviewRequest } from './review-request.ts';
 import type { AgentRuntime } from './runtime/runtime.ts';
@@ -95,7 +95,9 @@ function release(
         clone.commits.some((oid) => !proof.check(clone.repository, oid)),
       )
     ) {
-      downloads(item.path);
+      // A pending hourly tip gets no full walk. The daily pass can still
+      // inspect refused clones for disposable dependencies.
+      if (!item.needsCompletion) downloads(item.path);
       deps.out('kept ' + name + ': unconfirmed commit');
       continue;
     }
@@ -253,7 +255,7 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     deps.out(`review folders kept for ${MISSING_INDEX}: 0`);
     return;
   }
-  const perHour = 64;
+  const perHour = 4 * CHECKOUTS_PER_TICK;
   const file = join(deps.home, 'scratch-review-cursor');
   let cursor = '';
   try {

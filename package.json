@@ -58,6 +58,7 @@
     "@getpaseo/client": "0.22.4",
     "ajv": "8.20.0",
     "esbuild-wasm": "0.28.1",
+    "graphql": "^16.16.0",
     "lucide-preact": "0.548.0",
     "preact": "10.29.8",
     "smol-toml": "1.9.1",

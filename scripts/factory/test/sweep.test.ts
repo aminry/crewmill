@@ -1902,7 +1902,7 @@ describe('checkout evidence in the marked root', () => {
       const key = id.slice(0, -1) + String(5 + i);
       const dir = t.folder('review-' + key);
       if (name === 'withdrawn')
-        git(t.source, 'clone', '-q', t.source, join(dir, 'code'));
+        git(t.source, 'clone', '-q', '--no-local', t.source, join(dir, 'code'));
       return {
         dir,
         row: {
@@ -3719,6 +3719,151 @@ test.each([1, 2])(
   },
 );
 
+test('a detached shortlist reproduces packed and reflog-only tips, then refuses a dirty index', () => {
+  const t = setup();
+  const dir = t.folder('review-' + randomUUID(), { file: 'clean' });
+  const git = (...args: string[]) =>
+    execFileSync(
+      'git',
+      [
+        '-C',
+        dir,
+        '-c',
+        'user.email=test@example.org',
+        '-c',
+        'user.name=Test',
+        ...args,
+      ],
+      { encoding: 'utf8' },
+    ).trim();
+  git('init', '-q', '-b', 'main');
+  git('remote', 'add', 'origin', 'https://github.com/' + PRODUCT_REPO + '.git');
+  git('add', 'file');
+  git('commit', '-qm', 'base');
+  git('pack-refs', '--all');
+  git('checkout', '-q', '--detach');
+  git('commit', '--allow-empty', '-qm', 'private');
+  const privateTip = git('rev-parse', 'HEAD');
+  git('reset', '-q', '--hard', 'HEAD~1');
+  const read = (shortlist: boolean) => {
+    const reading: reviewInspection.ReviewReading = { clones: [] };
+    const reason = reviewInspection.inspectReview(
+      t.home,
+      dir,
+      reading,
+      Date.now() + 8000,
+      shortlist,
+    );
+    return { reading, reason };
+  };
+  const proposed = read(true);
+  expect(proposed.reading.clones[0]?.commits).toContain(privateTip);
+  expect(read(false)).toEqual(proposed);
+  git('update-index', '--skip-worktree', 'file');
+  expect(read(true)).toEqual(proposed);
+  expect(read(false).reason).toContain('unsaved');
+});
+
+test('the hourly shortlist batches 96 distinct tips and rechecks confirmed clones with Git', () => {
+  const { t, rows, add } = reviewBacklog();
+  const folders = Array.from({ length: 97 }, add);
+  for (const [i, path] of folders.entries()) {
+    const meta = join(path, 'code', '.git');
+    mkdirSync(join(meta, 'objects'), { recursive: true });
+    const tip = (i + 1).toString(16).padStart(40, '0');
+    writeFileSync(join(meta, 'HEAD'), tip + '\n');
+    writeFileSync(
+      join(meta, 'config'),
+      '[remote "origin"]\n url = https://github.com/' + PRODUCT_REPO + '.git\n',
+    );
+    // A regular index file suffices only to propose a tip.
+    writeFileSync(join(meta, 'index'), 'damaged');
+  }
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  let calls = 0;
+  const run: Runner = (cmd, args, opts) => {
+    if (cmd !== 'gh') return t.run(cmd, args, opts);
+    const meter = { remaining: 4500, limit: 5000 };
+    if (args[1] === 'rate_limit')
+      return {
+        code: 0,
+        stdout: JSON.stringify({ resources: { core: meter, graphql: meter } }),
+        stderr: '',
+      };
+    calls++;
+    const keys = [...args.at(-1)!.matchAll(/object\(oid:"([a-f0-9]{40})"\)/g)];
+    expect(keys).toHaveLength(96);
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        data: { r0: { object: { oid: keys[0]![1] } } },
+      }),
+      stderr: '',
+    };
+  };
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+  expect(calls).toBe(1);
+  expect(t.out.join(' ')).toContain('recheck kept');
+  expect(folders.every(existsSync)).toBe(true);
+});
+
+test('a local clone sharing Git objects outside the review stays', () => {
+  const { t, add } = reviewBacklog();
+  const path = add();
+  const repo = join(t.base, 'source');
+  execFileSync('git', ['init', '-q', repo]);
+  execFileSync('git', [
+    '-C',
+    repo,
+    '-c',
+    'user.email=test@example.org',
+    '-c',
+    'user.name=Test',
+    'commit',
+    '--allow-empty',
+    '-qm',
+    'initial',
+  ]);
+  execFileSync('git', ['clone', '-q', '--local', repo, join(path, 'code')]);
+  const tree = walk(
+    { lstat: lstatSync },
+    t.root,
+    path,
+    Infinity,
+    () => undefined,
+    true,
+    Infinity,
+    true,
+    true,
+  );
+  expect(tree).toEqual({
+    keep: 'review file linked outside its folder',
+    disposableDownloads: true,
+  });
+  expect(existsSync(path)).toBe(true);
+});
+
+test('without cost only a finished review with a posted verdict qualifies', () => {
+  const { t, rows, add } = reviewBacklog();
+  const finished = add();
+  const unposted = add();
+  writeFileSync(
+    join(t.home, 'review-sessions.json'),
+    JSON.stringify(
+      rows.map((one, i) => ({
+        ...(one as object),
+        cost: undefined,
+        ...(i === 1 ? { verdict: undefined } : {}),
+      })),
+    ),
+  );
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass());
+  expect(existsSync(finished)).toBe(false);
+  expect(existsSync(unposted)).toBe(true);
+});
+
 test('an interrupted clone and a checkout without origin retain their work', () => {
   const { t, rows, add } = reviewBacklog();
   const missing = add();
@@ -3829,7 +3974,7 @@ test.each(['linked', 'malformed'])(
 test('busy review queues still drain past refused downloads even when a write happens on every pass', () => {
   const { t, rows, add } = reviewBacklog();
   const refused = Array.from({ length: 10 }, add);
-  const completed = Array.from({ length: 70 }, add);
+  const completed = Array.from({ length: 390 }, add);
   for (const path of refused) {
     mkdirSync(join(path, 'code'));
     writeFileSync(join(path, 'code', '.git'), 'invalid');
@@ -4188,7 +4333,7 @@ test('review disk notice compares the total with available bytes', () => {
   ).toContain('2 review folders');
 });
 
-test('a targeted proof needs a unique host and comment, posted verdict, archive and cost', () => {
+test('a targeted proof needs a unique host and comment, posted verdict, archive even without cost', () => {
   const t = setup();
   const id = randomUUID();
   const now = new Date().toISOString();
@@ -4221,8 +4366,9 @@ test('a targeted proof needs a unique host and comment, posted verdict, archive 
       'runner-1',
     ),
   ).toBe(false);
+  expect(finishedReview({ ...row, cost: undefined }, 'runner-1')).toBe(true);
   for (const bad of [
-    { cost: undefined },
+    { cost: undefined, verdict: undefined },
     { ended: 'agent-lost' },
     { archivedAt: undefined },
     { verdict: undefined },

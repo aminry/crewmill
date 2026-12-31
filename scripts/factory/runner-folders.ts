@@ -378,7 +378,10 @@ export function inspectFolders(
         scratch,
         path,
         Infinity,
-        review ? (dir) => inspectReview(home, dir, reading, until) : undefined,
+        review
+          ? (dir) =>
+              inspectReview(home, dir, reading, until, listing === 'shortlist')
+          : undefined,
         review,
         until,
         review,

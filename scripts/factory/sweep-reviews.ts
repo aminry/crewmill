@@ -22,7 +22,6 @@ export function finishedReview(row: ReviewRequest, host?: string) {
     row.status === 'finished' &&
     !row.ended &&
     retired(row) &&
-    !!row.cost &&
     !!verdict &&
     ['APPROVE', 'CHANGES', 'WITHDRAWN'].includes(verdict.word) &&
     Number.isSafeInteger(verdict.id) &&

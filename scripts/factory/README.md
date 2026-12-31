@@ -2991,12 +2991,14 @@ The private commit cache has an integrity digest and a damaged or unreadable fil
 The cache cannot prove that a folder is inactive or unchanged.
 A clean two-parent merge also qualifies when Git reproduces its exact tree and both parents are saved.
 It keeps the folder on uncertain evidence.
-The review job checks a finished review's own folder immediately after its verdict, archive and cost are recorded.
+The review job checks a finished review's own folder immediately after its verdict and archive are recorded.
 It rechecks idle processes, folder ownership and contents, and requires upstream confirmation of every checkout tip including reflog entries.
-Loose files, folders, links and untracked checkout files are scratch once the review has a posted verdict, archived session and recorded cost.
+Loose files, folders, links and untracked checkout files are scratch once the review has a posted verdict and archived session.
 The sweep removes links without following them.
 If checkout proof fails, the job can still prune idle downloads directly under the review and ignored node_modules inside a checkout when neither HEAD nor the index tracks them.
-The armed hourly scratch sweep retries up to 64 finished reviews separately from its daily listing, without the quiet day or listing delay.
+The armed hourly scratch sweep retries up to 384 finished reviews separately from its daily listing, without the quiet day or listing delay.
+The shortlist collects Git tips before checking the index and working tree, so one GitHub request can confirm up to 96 distinct commits.
+Only a full inspection with matching checkout evidence can authorize removal.
 The pass reads the review records once and checks file identities, sizes and change times again before removal.
 The sweep rereads only changed files, at most 128 times per file per pass.
 A change to a folder's own records or a conflicting owner defers that folder alone.
