@@ -21,6 +21,7 @@
 //   crewmill cost escapes [<first UTC day> [<last UTC day>]]
 //   crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
 //   crewmill dependency-notices
+//   crewmill doctor --first-app <org/repo> <passing-sha> <failing-sha>  register the first Review gates App in an owner terminal
 //   crewmill doctor --publisher <owner/repo> <passing-sha> <failing-sha>  verify the existing Review gates App before setup
 //   crewmill doctor --auto             the watch job's repair pass: every 10 minutes, with watch.repairs (watchRepairs in config apply) dry it logs the lead-safe repairs it would make to repairs.log in the project home, and on it applies them, logs each one and tells the lead; off does nothing
 //   crewmill doctor [--fix] [--dry-run]  preview repairs with --dry-run, confirm each with --fix (owner-only repairs require an owner shell), or run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved

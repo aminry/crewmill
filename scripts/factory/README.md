@@ -86,6 +86,7 @@ crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
 crewmill dependency-notices
+crewmill doctor --first-app <org/repo> <passing-sha> <failing-sha>  register the first Review gates App in an owner terminal
 crewmill doctor --publisher <owner/repo> <passing-sha> <failing-sha>  verify the existing Review gates App before setup
 crewmill doctor --auto             the watch job's repair pass: every 10 minutes, with watch.repairs (watchRepairs in config apply) dry it logs the lead-safe repairs it would make to repairs.log in the project home, and on it applies them, logs each one and tells the lead; off does nothing
 crewmill doctor [--fix] [--dry-run]  preview repairs with --dry-run, confirm each with --fix (owner-only repairs require an owner shell), or run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
@@ -331,6 +332,31 @@ Only the command prints the annotation.
 If the run cannot be read the result is unknown.
 After the grace the command names the missing checks when no matching run started or a run ended without a failure and left a check unrun.
 Until the requested checks passed, `crewmill review` refuses a builder's request for that head.
+
+### Shared check failures
+
+The notice pass looks back 24 hours for the same failed job, step and normalized diagnostic on different owners' pull requests against one base revision.
+Named resource failures and runner disconnects can match across files.
+Other errors need a repository-relative file or test title.
+The digest includes that location and the diagnostic or error code, omitting runner paths, temporary names, line numbers, times and IDs.
+It ignores a bare exit code, incomplete evidence, shared commits and overlapping paths.
+The lead receives one alert with the job, signature, affected pulls and job minutes.
+When the watcher reads workflow jobs, the alert includes distinct successes of that job seen since the first failure.
+The required-check route has no job list and omits the count.
+Only the first eligible failed job in a run supplies evidence, so a simultaneous failure can be missed.
+The watcher uses workflow creation time to look up the default branch revision even on a rerun.
+A new revision splits unmatched evidence.
+Later observations of an open match across landings keep its original alert until a full day passes without another sample.
+The lead can run `crewmill-task shared-check <id> dismiss` to mute that check and signature across revisions for 24 hours.
+The ordinary verdict, request and queue paths continue independently.
+
+The detector examines up to three failed jobs per pass.
+The delivery record carries the job identity to the next pass if the budget runs out and permits at most three attempts after API read errors, independent of the ordinary owner notice.
+Each reads at most the Actions job, one annotation page, one bounded log, one commit at run creation, one changed-file page and one commit page.
+A check identified by job ID may need one workflow run read for its creation time.
+A missing or incomplete list, a log without a diagnostic or an unreadable API response leaves that observation out.
+The delivery record saves the last examined job even if the ordinary verdict cannot reach its owner.
+It uses the existing notice lock to serialize notices and stores signatures and hashed file names privately in the installation home.
 
 ### Wait for the pull request checks
 
@@ -1322,6 +1348,54 @@ Both observations must come from the last day and follow the latest key and ID u
 If verification fails, inspect the App installation, environment and pins manually and repeat with fresh heads after repair.
 Check for a partially registered App before considering first installation.
 Only the owner should repair or replace an existing App.
+
+### First Review gates App (owner terminal)
+
+Use a trusted checkout on the owner's machine with a current GitHub CLI signed in to github.com as the organization owner.
+Use the machine's own browser and disable session recording, shell tracing and debug logging.
+Stop for manual inspection if registration, installation, a key, a variable or any pin already exists.
+A working publisher passes `crewmill doctor --publisher` on two fresh disposable heads and needs no new registration.
+
+Prepare the organization repository on protected main with landing disabled.
+Require a pull request and the first configured status check pinned to its integration in an active main ruleset with an empty bypass list.
+Use one owner for rehearsal.
+Keep any existing code owner requirement.
+Create an empty review-gates environment with administrator bypass disabled and exactly one deployment branch named main.
+Review all workflows that can use this environment and the code they execute at the displayed commit.
+Require G6 and G6 risk in main's explicit review policy on the project, queue, publisher, workflows, CODEOWNERS and proof harnesses.
+Include non-test sources under `scripts/factory/` and `scripts/train/`, all of `scripts/ci/`, `package.json`, `pnpm-lock.yaml` and `.nvmrc` in that protection.
+Repair any listed paths manually before retrying.
+Pin the intended unused lowercase App slug in the queue and project, with ID 1 as the unconfigured placeholder, and the publish job as in the Review gates workflow.
+
+1. In the owner terminal run `crewmill doctor --first-app <org/repo> <passing-sha> <failing-sha>` with distinct 40-character disposable heads.
+   Check the organization and repository IDs, slug, commit, grants and environment writes, then type `register <org/repo>`.
+2. Sign in to github.com as the organization owner in a private browser window before opening the link.
+   Open the one-use loopback link there within ten minutes and submit the form once.
+   Check the organization and unchanged App name before accepting.
+   Close the returned tab and use the terminal's organization settings link.
+3. Leave the generated client secret in place.
+   GitHub requires the last client secret to stay, and the command discards its copy immediately.
+   The publisher never uses it.
+   Stop if you see a second or unrecognized client secret.
+   Check that the App is private, webhook inactive, callback list empty and user authorization on installation and device flow unchecked.
+   GitHub omits these fields from its App read, so the owner must inspect each in Settings and type `verified <app-id>` only when all are visible and correct.
+4. Install with Only select repositories and exactly the approved repository.
+   Stop on any OAuth prompt, extra permission or mismatch.
+   Type `upload <org/repo>` after the installation completes.
+   The command checks the actual selected repository ID and protections again, passes the in-memory key through stdin to GitHub CLI for local encryption and environment upload, and creates the App ID variable.
+5. Submit the printed numeric App ID as the sole pin change by protected pull request.
+   Run both probes after that lands, then type `verify`.
+   Require both conclusions from the pinned source, project, workflow and queue pins and main and environment protections before enabling landing separately.
+
+Close the private window and terminal after a stop.
+Keep all links, codes, key material and generated secrets out of logs, shell arguments, tickets and chat.
+Only nonsecret attempt and upload markers live under `~/.local/state/crewmill/publisher/` keyed by repository ID.
+After interruption inspect the App settings, installations and environment key metadata before doing anything else.
+Leave the generated client secret in place and stop if a second or unrecognized client secret appears.
+If no environment key exists, remove the unused App and installation.
+Only after confirmed removal of an unused registration may the owner remove its local registration marker and explicitly start over.
+If the key exists, preserve it, finish any missing ID variable and pins manually and run `crewmill doctor --publisher <org/repo> <passing-sha> <failing-sha>` with fresh runs.
+For trial cleanup disable Actions, remove the environment and installation, delete the disposable App and repository and confirm their absence in organization settings.
 
 ### Setup steps
 
@@ -2997,7 +3071,11 @@ Loose files, folders, links and untracked checkout files are scratch once the re
 The sweep removes links without following them.
 If checkout proof fails, the job can still prune idle downloads directly under the review and ignored node_modules inside a checkout when neither HEAD nor the index tracks them.
 The armed hourly scratch sweep retries up to 384 finished reviews separately from its daily listing, without the quiet day or listing delay.
-The shortlist collects Git tips before checking the index and working tree, so one GitHub request can confirm up to 96 distinct commits.
+For indexed checkouts the shortlist collects Git tips before checking the index and working tree, so one GitHub request can confirm up to 96 distinct commits.
+A checkout without an index requires a complete review record and a readable HEAD tree.
+The inspector accepts an empty working tree or a partial checkout whose remaining files match HEAD in bytes and executable mode.
+It keeps untracked files inside such a checkout, links, missing comparison blobs, locks and uncertain Git state.
+The inspector reads private copies of the refs and reflogs and compares files without creating an index, running filters or fetching missing objects.
 For a review checkout with up to 4,096 distinct tips, each pass skips confirmed commits and asks about the next missing ones.
 After a full batch the next request starts beyond the last tip requested and wraps around, so private commits cannot monopolize a stable listing.
 The checkout stays if any tip lacks confirmation, including when earlier receipts expire before the last batch succeeds.

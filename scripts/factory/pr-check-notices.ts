@@ -18,6 +18,8 @@ import {
   lostRunner,
   mayHaveHitItsLimit,
 } from './ci-jobs.ts';
+import { errorLines } from './check-signature.ts';
+import { observeFailure, maintainFaults } from './shared-checks.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import { readTierCache } from './review-tier-cache.ts';
@@ -179,6 +181,7 @@ interface WorkflowRun {
 }
 
 interface Job {
+  run_id?: number;
   id?: number;
   name: string;
   status: string;
@@ -220,7 +223,17 @@ function conflictsWithBase(pull: LatestPull, repo: string, base: string) {
 }
 
 type Result = 'green' | 'red';
+interface EvidenceRead {
+  id: number;
+  name: string;
+  runStart?: string;
+  failures: number;
+}
 interface Delivery {
+  // Deferred probes are independent of the owner's delivered verdict.
+  evidence?: EvidenceRead;
+  examinedJob?: number;
+
   sizeReceipts?: SizeReceipts;
   head: string;
   owner: string;
@@ -847,6 +860,8 @@ function checkResult(
       run.run_attempt === 1 &&
       isDraftSlotRefusal(jobs);
     if (slotRefusal && pending) continue;
+    // Preserve the ordinary gate summary. The separate evidence probe
+    // below inspects the requested jobs directly, including custom names.
     const named = config.jobs.filter((name) =>
       jobs.some(
         (job) => job.name === name && failures.has(job.conclusion ?? ''),
@@ -1249,7 +1264,7 @@ function failureAnnotation(api: Api, notice: Notice): string {
 
 /** The scheduled watcher calls this under its lock. Persist each successful send. */
 export function prCheckNotices(deps: Deps): boolean {
-  if (deps.owners.size === 0) return true;
+  if (deps.owners.size === 0 && !deps.paths) return true;
   const read: Runner = (command, args) =>
     deps.run(command, args, { timeoutMs: 15_000 });
   const limited = rateProblem(read);
@@ -1379,10 +1394,16 @@ export function prCheckNotices(deps: Deps): boolean {
   };
   const settings =
     deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
+  // Budget detection separately from the normal notice reads. Losing
+  // evidence must not suppress a builder's ordinary result.
+  let observations = 0;
+  const now = Date.now();
   let draftAvailable = false;
   for (const config of watchedRepositories()) {
     const api: Api = (path) =>
       json(read, 'gh', ['api', `repos/${config.repo}/${path}`]);
+    const project = config.repo === PRODUCT.repo;
+    const branch = project ? PRODUCT.base : FACTORY.base;
     const baseTip = liveBaseTips(read, config.repo);
     const requested = requestedOn(config, settings);
     // The checks read in place of the workflow's runs: known at once, or
@@ -1410,6 +1431,8 @@ export function prCheckNotices(deps: Deps): boolean {
           );
         }
       }
+      let sawJobs = false;
+      const successes: { id: number; name: string; at: number }[] = [];
       const open = new Set(
         pulls.map((pull) => `${config.repo}#${pull.number}`),
       );
@@ -1487,6 +1510,8 @@ export function prCheckNotices(deps: Deps): boolean {
           unrequested: priorHead?.unrequested,
           unfinished: priorOwner?.unfinished,
           workflow: priorOwner?.workflow,
+          evidence: priorHead?.evidence,
+          examinedJob: priorHead?.examinedJob,
           diagnostic: priorOwner?.diagnostic,
           // A streak of failed checks spans pushes, since its cause may.
           failedTicks: delivered?.failedTicks,
@@ -1631,6 +1656,18 @@ export function prCheckNotices(deps: Deps): boolean {
                 check.workflow,
                 true,
               );
+          if (notice?.jobs.length) sawJobs = true;
+          for (const job of notice?.jobs ?? []) {
+            const at = Date.parse(job.completed_at ?? '');
+            if (
+              job.id &&
+              validId(job.id) &&
+              job.conclusion === 'success' &&
+              at <= now &&
+              at > now - 86400000
+            )
+              successes.push({ id: job.id, name: job.name, at });
+          }
           const label = byChecks ? requiredChecksLabel : config.label;
           // Keep only this head's listed runs, so the record stays bounded.
           const listed = workflowRuns.runs
@@ -1647,6 +1684,7 @@ export function prCheckNotices(deps: Deps): boolean {
           const askAgain = unfinished && unfinished !== check.unfinished;
           if (
             !notice &&
+            (!check.evidence || observations >= 3) &&
             !askAgain &&
             !inspectConflict &&
             !retry?.cancelNoticePending
@@ -1841,6 +1879,120 @@ export function prCheckNotices(deps: Deps): boolean {
             remember({});
             if (previous === 'green') continue;
           }
+          // A verdict stays delivered even if the evidence budget ran out.
+          // Keep just the job identity for a bounded retry on this same head.
+          if (
+            deps.paths &&
+            latest.base?.ref === branch &&
+            latest.base.repo?.full_name === config.repo &&
+            (notice?.result === 'red' || (!notice && check.evidence))
+          ) {
+            const names = new Set([
+              ...config.jobs,
+              ...(project
+                ? [
+                    ...PRODUCT.queueChecks,
+                    ...(settings?.alsoRequired ?? []),
+                    ...(settings?.checks ?? []),
+                  ]
+                : []),
+            ]);
+            const job = notice?.jobs.find(
+              (j) =>
+                j.conclusion === 'failure' &&
+                names.has(j.name) &&
+                (notice.failedJobs.includes(j.name) ||
+                  requested?.checks.includes(j.name) ||
+                  requested?.alsoRequired?.includes(j.name)),
+            );
+            const failed =
+              job?.name ??
+              notice?.failedJobs
+                .map((name) => name.replace(/ \((?:failure|timed_out)\)$/, ''))
+                .find((name) => names.has(name));
+            const run = workflowRuns.runs.find((r) => r.id === notice?.runId);
+            const id = byChecks ? notice?.runId : job?.id;
+            const candidate = notice
+              ? failed && id && validId(id)
+                ? {
+                    id,
+                    name: failed,
+                    // A rerun keeps the triggering commit and creation time.
+                    runStart: run?.created_at,
+                    failures:
+                      check.evidence?.id === id ? check.evidence.failures : 0,
+                  }
+                : undefined
+              : check.evidence;
+            if (
+              candidate &&
+              candidate.id !== check.examinedJob &&
+              validId(candidate.id) &&
+              names.has(candidate.name)
+            ) {
+              check.evidence = candidate;
+              if (observations < 3) {
+                observations++;
+                try {
+                  const proof = job ?? api<Job>('actions/jobs/' + candidate.id);
+                  if (
+                    proof?.id === candidate.id &&
+                    proof.name === candidate.name &&
+                    proof.conclusion === 'failure'
+                  )
+                    observeFailure(deps.paths.root, api, {
+                      repo: config.repo,
+                      pr: pull.number,
+                      head,
+                      owner,
+                      log: (id) => {
+                        const reply = deps.run(
+                          'gh',
+                          [
+                            'api',
+                            'repos/' +
+                              config.repo +
+                              '/actions/jobs/' +
+                              id +
+                              '/logs',
+                          ],
+                          { timeoutMs: 10000, maxBuffer: 4 * 1024 * 1024 },
+                        );
+                        if (reply.code !== 0)
+                          throw new Error('job log unavailable');
+                        if (reply.truncated) return [];
+                        return errorLines(reply.stdout);
+                      },
+                      branch,
+                      runStart:
+                        candidate.runStart ??
+                        (validId(proof.run_id ?? 0)
+                          ? api<{ created_at?: string }>(
+                              'actions/runs/' + proof.run_id,
+                            ).created_at
+                          : undefined),
+                      job: proof,
+                      now,
+                    });
+                  check.examinedJob = candidate.id;
+                  check.evidence = undefined;
+                } catch {
+                  if (++candidate.failures >= 3) {
+                    check.examinedJob = candidate.id;
+                    check.evidence = undefined;
+                  }
+                  deps.out(
+                    'pr-check-notices: shared failure evidence unavailable for ' +
+                      subject,
+                  );
+                }
+              }
+              remember({});
+            }
+          } else if (check.evidence && notice) {
+            check.evidence = undefined;
+            remember({});
+          }
           if (!notice) continue;
 
           const key = `${notice.runId}/${notice.attempt}`;
@@ -2028,6 +2180,21 @@ export function prCheckNotices(deps: Deps): boolean {
               `pr-check-notices: ${subject}: could not record its failed checks: ${failureReason(error)}`,
             );
           }
+        }
+      }
+      if (deps.paths) {
+        try {
+          maintainFaults({
+            successes: sawJobs ? successes : undefined,
+            root: deps.paths.root,
+            repo: config.repo,
+            now,
+            lead: (message) => deps.notifyLead?.(message) === true,
+          });
+        } catch {
+          deps.out(
+            'pr-check-notices: shared checks unavailable for ' + config.repo,
+          );
         }
       }
       // The contract runs' results on each factory head, from the

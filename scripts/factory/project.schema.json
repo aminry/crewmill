@@ -1343,6 +1343,12 @@
                 }
               }
             },
+            "builderRanking": { "enum": ["projected", "weeklyRemaining"] },
+            "builderFallbackOrder": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/slug" }
+            },
             "builderLastResort": {
               "type": "array",
               "uniqueItems": true,
