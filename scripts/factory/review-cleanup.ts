@@ -572,8 +572,21 @@ function checkWorktreesDir(
         pointer.target,
         true,
       )
-    )
-      return 'worktree registered outside folder';
+    ) {
+      if (hasEmbeddedParent(pointer.target))
+        return 'worktree registration unreadable';
+      const external = isAbsolute(pointer.target)
+        ? resolve(pointer.target)
+        : resolve(wtAdmin, pointer.target);
+      try {
+        lstat(external);
+        return 'worktree registered outside folder';
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR')
+          return 'worktree registered outside folder';
+      }
+    }
   }
 }
 
@@ -613,6 +626,7 @@ function inspectExpiredReview(
     if (top.dev !== rootDev) return { keep: 'holds a mounted volume' };
     realTop = realpathSync(path);
     if (dirname(realTop) !== realRoot) return { keep: 'unsafe scratch path' };
+    if (reservedSession(path)) return { keep: 'reserved for a session' };
   } catch (error) {
     const code = inspectionError(error);
     return {
@@ -620,7 +634,6 @@ function inspectExpiredReview(
       ...(code === 'ENOENT' ? { vanished: true as const } : {}),
     };
   }
-  if (reservedSession(path)) return { keep: 'reserved for a session' };
 
   let newest = 0;
   const stack = [path];
@@ -655,39 +668,50 @@ function inspectExpiredReview(
               lstat,
               dirname(current),
               pointer.target,
+              true,
             );
-            if (!target?.stat?.isDirectory())
+            if (!target)
               return { keep: 'worktree registered from external repository' };
-            const commonFile = join(target.path, 'commondir');
-            let commonStat: Stats | undefined;
-            try {
-              commonStat = lstat(commonFile);
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT')
-                return { keep: 'worktree registration unreadable' };
-            }
-            if (commonStat) {
-              const common = readGitPointer(
-                commonFile,
-                commonStat,
-                rootDev,
-                uid,
-                false,
-              );
-              if (common.error) return { keep: common.error };
-              if (
-                !common.target ||
-                !resolveInsideFolder(
-                  path,
-                  realTop,
+            if (target.stat) {
+              if (!target.stat.isDirectory())
+                return { keep: 'worktree registered from external repository' };
+              const commonFile = join(target.path, 'commondir');
+              let commonStat: Stats | undefined;
+              try {
+                commonStat = lstat(commonFile);
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT')
+                  return { keep: 'worktree registration unreadable' };
+              }
+              if (commonStat) {
+                const common = readGitPointer(
+                  commonFile,
+                  commonStat,
                   rootDev,
                   uid,
-                  lstat,
-                  target.path,
-                  common.target,
-                )?.stat?.isDirectory()
-              )
-                return { keep: 'worktree registered from external repository' };
+                  false,
+                );
+                if (common.error) return { keep: common.error };
+                const commonTarget = common.target
+                  ? resolveInsideFolder(
+                      path,
+                      realTop,
+                      rootDev,
+                      uid,
+                      lstat,
+                      target.path,
+                      common.target,
+                      true,
+                    )
+                  : undefined;
+                if (
+                  !commonTarget ||
+                  (commonTarget.stat && !commonTarget.stat.isDirectory())
+                )
+                  return {
+                    keep: 'worktree registered from external repository',
+                  };
+              }
             }
           }
         } else if (stat.isDirectory()) {
@@ -871,8 +895,22 @@ export function drainReviews(
         deps.out('kept ' + name + ': changed during inspection');
         continue;
       }
-      if (!safe() || dirname(realpathSync(path)) !== realpathSync(deps.root)) {
-        deps.out('kept ' + name + ': changed scratch path');
+      try {
+        if (
+          !safe() ||
+          dirname(realpathSync(path)) !== realpathSync(deps.root)
+        ) {
+          deps.out('kept ' + name + ': changed scratch path');
+          continue;
+        }
+      } catch (error) {
+        const cause = inspectionError(error);
+        deps.out(
+          'kept ' +
+            name +
+            ': changed scratch path' +
+            (cause === 'unknown error' ? '' : ' (' + cause + ')'),
+        );
         continue;
       }
       if (!(safe() && deps.authorize(name) && safe())) continue;

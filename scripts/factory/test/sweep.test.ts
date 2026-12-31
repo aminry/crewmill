@@ -5934,6 +5934,39 @@ describe('finished review folder 7-day retention limit', () => {
     ]);
     writeFileSync(join(selfWorktree.path, 'wt', 'file.txt'), 'dirty wt');
 
+    // A linked worktree whose parent clone inside the same review was deleted.
+    const orphanedInternalWt = finishedFolder(t, rows, createdAt);
+    const deletedClone = join(orphanedInternalWt.path, 'code');
+    initReviewRepo(deletedClone);
+    execFileSync('git', [
+      '-C',
+      deletedClone,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'orphan-wt',
+      join(orphanedInternalWt.path, 'wt'),
+    ]);
+    rmSync(deletedClone, { recursive: true, force: true });
+
+    // A clone whose external worktree was already deleted without git worktree prune.
+    const staleOutboundWt = finishedFolder(t, rows, createdAt);
+    const staleClone = join(staleOutboundWt.path, 'code');
+    initReviewRepo(staleClone);
+    const deletedOutside = join(t.base, 'deleted-outside-wt');
+    execFileSync('git', [
+      '-C',
+      staleClone,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'stale-out-wt',
+      deletedOutside,
+    ]);
+    rmSync(deletedOutside, { recursive: true, force: true });
+
     const recentlyTouched = finishedFolder(t, rows, createdAt);
     makeChangedFile(join(recentlyTouched.path, 'code'));
 
@@ -5946,6 +5979,8 @@ describe('finished review folder 7-day retention limit', () => {
       locked,
       unreadable,
       selfWorktree,
+      orphanedInternalWt,
+      staleOutboundWt,
     ];
     writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
 
@@ -6086,6 +6121,23 @@ describe('finished review folder 7-day retention limit', () => {
       outsideTarget,
     ]);
 
+    const bareOutboundWorktree = finishedFolder(t, rows, createdAt);
+    const bareSource = join(t.base, 'bare-seed');
+    initReviewRepo(bareSource);
+    const bareRepo = join(bareOutboundWorktree.path, 'bare.git');
+    execFileSync('git', ['clone', '--bare', '-q', bareSource, bareRepo]);
+    const bareOutsideTarget = join(t.base, 'bare-outside-wt');
+    execFileSync('git', [
+      '--git-dir',
+      bareRepo,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'bare-out-wt',
+      bareOutsideTarget,
+    ]);
+
     // Folders without a valid finished verdict record stay untouched.
     const noRecordId = '93500000-1234-4234-8234-999999999901';
     const noRecordPath = t.folder('review-' + noRecordId, { 'notes.md': 'x' });
@@ -6184,6 +6236,7 @@ describe('finished review folder 7-day retention limit', () => {
       ['repoWorktree', repoWorktree.path],
       ['externalWorktree', externalWorktree.path],
       ['outboundWorktree', outboundWorktree.path],
+      ['bareOutboundWorktree', bareOutboundWorktree.path],
       ['noRecord', noRecordPath],
       ['noVerdict', noVerdict.path],
       ['notFinished', notFinished.path],
@@ -6198,6 +6251,54 @@ describe('finished review folder 7-day retention limit', () => {
     );
     expect(t.out).toContain(
       `kept review-${workspaceHeld.id}: workspace in use`,
+    );
+    expect(t.out).toContain(
+      `kept review-${bareOutboundWorktree.id}: worktree registered outside folder`,
+    );
+  });
+
+  test('an unreadable or vanishing expired folder does not block later folders in the same pass', () => {
+    const t = setup();
+    t.twice();
+    const rows: unknown[] = [];
+    const createdAt = Date.now();
+
+    const unsearchable = finishedFolder(t, rows, createdAt);
+    makeLocalCommit(join(unsearchable.path, 'code'));
+    // Only notes.md inside vanished, so deleting it on the 2nd lstat hits the
+    // realpathSync check right after the second walk completes.
+    const vanished = finishedFolder(t, rows, createdAt);
+    const removable = finishedFolder(t, rows, createdAt);
+    makeLocalCommit(join(removable.path, 'code'));
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+
+    chmodSync(unsearchable.path, 0o600);
+    onTestFinished(() => {
+      if (existsSync(unsearchable.path)) chmodSync(unsearchable.path, 0o700);
+    });
+
+    let vanishedReads = 0;
+    const lstat: SweepDeps['lstat'] = (path) => {
+      const stat = lstatSync(path);
+      if (path === join(vanished.path, 'notes.md') && ++vanishedReads === 2)
+        rmSync(vanished.path, { recursive: true, force: true });
+      return stat;
+    };
+
+    t.world.now = createdAt + 10 * DAY;
+    afterReviewSetup(t.world.now, () => t.pass('on', { lstat }));
+
+    expect(existsSync(unsearchable.path)).toBe(true);
+    expect(existsSync(vanished.path)).toBe(false);
+    expect(existsSync(removable.path), t.out.join('\n')).toBe(false);
+    expect(t.out).toContain(
+      `kept review-${unsearchable.id}: folder stat failed: EACCES`,
+    );
+    expect(t.out).toContain(
+      `kept review-${vanished.id}: changed scratch path (ENOENT)`,
+    );
+    expect(t.out).toContain(
+      `removed finished review-${removable.id}: past the 7-day limit`,
     );
   });
 
