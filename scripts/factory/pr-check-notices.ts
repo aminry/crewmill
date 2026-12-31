@@ -766,6 +766,7 @@ function checkResult(
   request?: Requested & { unrequested: Set<string> },
   last?: Delivery['workflow'],
   reportRunning = false,
+  requireAdmission = false,
 ): Notice | null {
   // The listing is scoped to one workflow and head, newest first. Only
   // retire a stored red when this listing proves its exact attempt was
@@ -847,7 +848,9 @@ function checkResult(
     if (
       result === 'green' &&
       request &&
-      !requestedPassed(jobs, request.checks)
+      !(requireAdmission
+        ? admissionPassed(jobs, config.requiredJobs, request.checks)
+        : requestedPassed(jobs, request.checks))
     ) {
       request.unrequested.add(key);
       continue;
@@ -1058,10 +1061,13 @@ function admissionPassed(
 export interface PreQueueChecks {
   runId: number;
   attempt: number;
+  /** Newest workflow run observed on the head, even if it skipped required jobs. */
+  latestRunId?: number;
+  latestAttempt?: number;
   jobs: Job[];
-  /** A cheap or unfinished newer run must not inherit a previous pass after a landing. */
+  /** True when a complete decisive run (not a cancellation or partial run) exists on the head. */
   completeRun: boolean;
-  /** Held means the latest finished attempt did not supply every admission job. */
+  /** Held means no finished attempt supplied every admission job. */
   result: Result | 'held';
   running: boolean;
   /** When the earliest run read on the head was created: the manual command cutoff. */
@@ -1109,30 +1115,43 @@ export function preQueueChecks(
     undefined,
     undefined,
     request && { ...request, unrequested: new Set<string>() },
+    undefined,
+    false,
+    Boolean(request),
   );
   if (!notice && (!request || pending)) return null;
   const jobs = notice?.jobs ?? [];
+  const decisive = notice
+    ? runs.find(
+        (run) => run.id === notice.runId && run.run_attempt === notice.attempt,
+      )
+    : undefined;
   // A cancellation is red in ordinary CI notices. The landing hold retries
-  // it, and reports only a new failure proved on a current checkout.
+  // it, and reports only a new failure proved on a current checkout. A newer
+  // partial run that skipped required jobs does not hide an earlier complete
+  // run on the same head; base-recheck still verifies that complete run's
+  // checkout receipt or head ancestry against the moving landing.
   const completeRun =
-    latest.id === notice?.runId &&
-    (notice.result === 'red'
-      ? failedOnItsOwn.has(latest.conclusion ?? '')
+    Boolean(notice && decisive) &&
+    (notice!.result === 'red'
+      ? failedOnItsOwn.has(decisive!.conclusion ?? '')
       : admissionPassed(jobs, product.requiredJobs, request?.checks ?? []));
   const held = Boolean(request) && !completeRun;
-  const decisive = runs.find((run) => run.id === notice?.runId) ?? latest;
+  const chosen = decisive ?? latest;
   const since = Math.min(
     ...runs.map((run) => Date.parse(run.created_at ?? '')),
   );
-  const decidedAt = Date.parse(decisive.created_at ?? '');
+  const decidedAt = Date.parse(chosen.created_at ?? '');
   if (!Number.isFinite(since) || !Number.isFinite(decidedAt)) return null;
   return {
     result: held || !notice ? 'held' : notice.result,
     since,
     decidedAt,
     link: notice?.link ?? '',
-    runId: held ? latest.id : decisive.id,
-    attempt: held ? latest.run_attempt : decisive.run_attempt,
+    runId: held ? latest.id : chosen.id,
+    attempt: held ? latest.run_attempt : chosen.run_attempt,
+    latestRunId: latest.id,
+    latestAttempt: latest.run_attempt,
     jobs: held ? [] : jobs,
     completeRun,
     running: Boolean(request) && pending,
