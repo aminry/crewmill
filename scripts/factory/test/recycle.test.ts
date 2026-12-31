@@ -10497,6 +10497,31 @@ describe('daily desk replacement', () => {
       started_role: 'lead',
     });
 
+    // Production detection path: PROJECT_CONFIG.task.modelRoutes enables desk
+    // routing without injecting deskRouteOverride or deps.routes.
+    const savedModelRoutes = FULL_PROJECT_CONFIG.task.modelRoutes;
+    const mutableRoutes = ROUTES as Record<string, readonly Entry[]>;
+    const savedLeadRoutes = ROUTES.lead!;
+    try {
+      FULL_PROJECT_CONFIG.task.modelRoutes = {
+        lead: ['neon', 'antigravity-opus', 'opus', 'astra'],
+      };
+      mutableRoutes.lead = modelRoutes(FULL_PROJECT_CONFIG).lead!;
+      const fromConfig = desk({
+        provider: 'antigravity/gemini-4-neon',
+        mode: 'full-access',
+      });
+      delete fromConfig.deps.routes;
+      expect(recycle(fromConfig.deps, fromConfig.state)).toBe('done');
+      const [configRun, configArchive] = mutating(fromConfig.calls);
+      expect(configRun).toContain('antigravity/gemini-4-neon');
+      expect(configRun).toContain('full-access');
+      expect(configArchive).toEqual(['paseo', 'archive', OLD]);
+    } finally {
+      FULL_PROJECT_CONFIG.task.modelRoutes = savedModelRoutes;
+      mutableRoutes.lead = savedLeadRoutes;
+    }
+
     const failover = stoppedDesk(300, {
       provider: 'claude/claude-opus-5-6',
       mode: 'auto',
