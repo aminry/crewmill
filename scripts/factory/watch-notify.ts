@@ -16,6 +16,7 @@ import {
 } from './watch-routes.ts';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { INCIDENT_KIND, OWNER_STEP } from './actions-budget.ts';
+import { RATE_LIMIT_HINT, RATE_LIMIT_KIND } from './installation-rate-limit.ts';
 import { BUILDER_SEATS } from './builders.ts';
 import { conditionText } from './approved-waiting.ts';
 import {
@@ -453,24 +454,26 @@ function addressees(
           }
         : kind === INCIDENT_KIND
           ? { role: 'lead', hint: OWNER_STEP }
-          : kind === 'issue-never-starts'
-            ? {
-                role: 'lead',
-                hint: `dispatch never starts it: ${startDecision(line.split(' ')[3] ?? '')}`,
-              }
-            : kind === 'issue-depends-unread'
+          : kind === RATE_LIMIT_KIND
+            ? { role: 'lead', hint: RATE_LIMIT_HINT }
+            : kind === 'issue-never-starts'
               ? {
                   role: 'lead',
-                  hint: 'its Depends on line names nothing dispatch reads, so it starts without waiting: write Depends on: #N or Depends on: issue N (comma separated) on a line of its own, or Depends on: none (crewmill status lists the line)',
+                  hint: `dispatch never starts it: ${startDecision(line.split(' ')[3] ?? '')}`,
                 }
-              : kind === 'issue-no-seat'
+              : kind === 'issue-depends-unread'
                 ? {
                     role: 'lead',
-                    hint: / capability /.test(line)
-                      ? 'no builder slot has a capability it needs: change its needs label or close it'
-                      : 'no builder can start it: relabel it with a builder role or close it',
+                    hint: 'its Depends on line names nothing dispatch reads, so it starts without waiting: write Depends on: #N or Depends on: issue N (comma separated) on a line of its own, or Depends on: none (crewmill status lists the line)',
                   }
-                : { role: 'lead' },
+                : kind === 'issue-no-seat'
+                  ? {
+                      role: 'lead',
+                      hint: / capability /.test(line)
+                        ? 'no builder slot has a capability it needs: change its needs label or close it'
+                        : 'no builder can start it: relabel it with a builder role or close it',
+                    }
+                  : { role: 'lead' },
     ];
   if (to === 'reviewer') {
     const reviewer =
