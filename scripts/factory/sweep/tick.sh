@@ -15,9 +15,9 @@ if [[ -f $log ]] && (($(wc -c <"$log") > 2000000)); then
 fi
 cd "$product"
 priority=(nice -n 12)
-if command -v taskpolicy >/dev/null; then
+if command -v taskpolicy >/dev/null && taskpolicy -b true 2>/dev/null; then
   priority=(taskpolicy -b "${priority[@]}")
-elif command -v ionice >/dev/null; then
+elif command -v ionice >/dev/null && ionice -c 3 true 2>/dev/null; then
   priority=(ionice -c 3 "${priority[@]}")
 fi
 exec "${priority[@]}" node --disable-warning=ExperimentalWarning --experimental-strip-types \

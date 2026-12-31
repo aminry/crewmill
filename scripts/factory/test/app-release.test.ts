@@ -1,6 +1,9 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import {
+  accessSync,
+  chmodSync,
+  constants,
   cpSync,
   existsSync,
   mkdirSync,
@@ -12,15 +15,84 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { userInfo } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { expect, test } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { projectFixture } from './project-fixture.ts';
 
 const source = join(import.meta.dirname, '..');
 const node = process.execPath;
+
+function hasPopulatedStore(dir: string): boolean {
+  try {
+    accessSync(dir, constants.R_OK | constants.X_OK);
+    return (
+      existsSync(join(dir, 'files')) &&
+      readdirSync(join(dir, 'files')).length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Finds the populated pnpm store for offline fixture installs. Under a
+ * restricted sandbox where the user's home store is read-only, pnpm's default
+ * store-path check falls back to an empty `.pnpm-store` inside the writable
+ * tree, while passing `--store-dir` explicitly still reads from the populated
+ * store.
+ */
+function resolvePnpmStore(repoRoot: string, realHome: string): string | null {
+  const candidates: string[] = [];
+  const modulesYaml = join(repoRoot, 'node_modules/.modules.yaml');
+  if (existsSync(modulesYaml)) {
+    try {
+      const parsed: unknown = parseYaml(readFileSync(modulesYaml, 'utf8'));
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        'storeDir' in parsed &&
+        typeof parsed.storeDir === 'string' &&
+        parsed.storeDir.length > 0
+      ) {
+        candidates.push(resolve(repoRoot, parsed.storeDir));
+      }
+    } catch {
+      // Fall through to environment and standard store locations.
+    }
+  }
+  for (const key of ['pnpm_config_store_dir', 'npm_config_store_dir']) {
+    const value = process.env[key];
+    if (value) candidates.push(resolve(repoRoot, value));
+  }
+  const storeBases =
+    process.platform === 'darwin'
+      ? [join(realHome, 'Library/pnpm/store')]
+      : [
+          join(
+            process.env.XDG_DATA_HOME || join(realHome, '.local/share'),
+            'pnpm/store',
+          ),
+        ];
+  for (const base of storeBases) {
+    try {
+      for (const entry of readdirSync(base)
+        .filter((name) => /^v\d+$/.test(name))
+        .sort((a, b) => Number(b.slice(1)) - Number(a.slice(1)))) {
+        candidates.push(join(base, entry));
+      }
+    } catch {
+      // Standard store directory absent or unreadable.
+    }
+  }
+  for (const candidate of candidates) {
+    if (hasPopulatedStore(candidate)) return candidate;
+  }
+  return null;
+}
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', ['-C', cwd, ...args], {
@@ -29,7 +101,7 @@ function git(cwd: string, ...args: string[]) {
   }).trim();
 }
 
-function fixture() {
+function fixture(extraEnv: NodeJS.ProcessEnv = {}) {
   const home = realpathSync(testTempDir('factory-update-'));
   const remote = join(home, 'remote');
   const bin = join(home, 'bin');
@@ -70,13 +142,16 @@ function fixture() {
   git(remote, 'add', '.');
   git(remote, 'commit', '-m', 'Add runtime dependencies');
   const target = git(remote, 'rev-parse', 'HEAD');
-  const updateEnv = {
+  const realHome = userInfo().homedir;
+  const pnpmStore = resolvePnpmStore(repo, realHome);
+  const updateEnv: NodeJS.ProcessEnv = {
     ...process.env,
     // These cases run the real pnpm, which finds its pinned version and its
     // package store under the user's home, not the run's empty one.
-    HOME: userInfo().homedir,
+    HOME: realHome,
     FACTORY_HOME: home,
     PATH: `${bin}:${process.env.PATH}`,
+    ...extraEnv,
   };
   const updaterPath = join(app, 'scripts/factory/update.sh');
 
@@ -91,7 +166,11 @@ set -eu
 touch "$FACTORY_HOME/install-started"
 while [ ! -e "$FACTORY_HOME/install-continue" ]; do sleep 0.02; done
 if [ "$TEST_INSTALL" = fail ]; then exit 17; fi
-"$TEST_PNPM" "$@" --offline
+if [ -n "\${TEST_PNPM_STORE:-}" ]; then
+  "$TEST_PNPM" "$@" --offline --store-dir "$TEST_PNPM_STORE"
+else
+  "$TEST_PNPM" "$@" --offline
+fi
 if [ "$TEST_INSTALL" = broken ]; then rm node_modules/yaml; fi
 `,
   );
@@ -135,6 +214,7 @@ if [ "$TEST_INSTALL" = broken ]; then rm node_modules/yaml; fi
           ...updateEnv,
           TEST_INSTALL: install,
           TEST_PNPM: pnpm,
+          TEST_PNPM_STORE: pnpmStore ?? '',
         },
       });
       updater.stdout.on('data', (chunk: Buffer) => output.push(String(chunk)));
@@ -535,7 +615,7 @@ exec "$PYTHON" "$@"
   },
 );
 
-function tickTrace(job: string, release: string, commands: string[]) {
+function tickTrace(job: string, release: string, commands: readonly string[]) {
   return [
     `${release} helper`,
     ...(['collect', 'recycle', 'contract-runs'].includes(job)
@@ -568,3 +648,82 @@ test('watch stays on its release between Node steps and the next tick starts on 
   expect(run('nightly')).toEqual(tickTrace('watch', 'previous', watchCommands));
   expect(run()).toEqual(tickTrace('watch', 'candidate', watchCommands));
 });
+
+test('offline release install uses the checkout store when HOME is read-only', async () => {
+  const isolatedHome = realpathSync(testTempDir('readonly-home-'));
+  const realHome = userInfo().homedir;
+  chmodSync(isolatedHome, 0o555);
+  try {
+    const t = fixture({
+      HOME: isolatedHome,
+      XDG_DATA_HOME: join(isolatedHome, '.local/share'),
+      pnpm_config_store_dir: undefined,
+      npm_config_store_dir: undefined,
+      ...(process.env.COREPACK_HOME
+        ? { COREPACK_HOME: process.env.COREPACK_HOME }
+        : existsSync(join(realHome, '.cache/node/corepack'))
+          ? { COREPACK_HOME: join(realHome, '.cache/node/corepack') }
+          : {}),
+    });
+    const result = await t.update('success');
+    expect(result.code, result.output).toBe(0);
+    expect(t.head()).toBe(t.target);
+    const job = t.job();
+    expect(job.status, job.stderr).toBe(0);
+    expect(job.stdout.trim()).toBe('candidate');
+  } finally {
+    chmodSync(isolatedHome, 0o755);
+  }
+});
+
+test.each([
+  ['sweep', '12', ['sweep']],
+  ['workspace-sweep', '10', ['workspace-sweep']],
+] as const)(
+  '%s uses taskpolicy -b when permitted and falls back when setpriority is denied',
+  (job, niceLevel, commands) => {
+    const bin = realpathSync(testTempDir('taskpolicy-bin-'));
+    const log = join(bin, 'taskpolicy.log');
+    standIn(
+      join(bin, 'taskpolicy'),
+      `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$TEST_TASKPOLICY_LOG"
+if [ "$TEST_TASKPOLICY_MODE" = deny ]; then
+  echo 'taskpolicy: setpriority(): Operation not permitted' >&2
+  exit 70
+fi
+shift
+exec "$@"
+`,
+    );
+    const pathEnv = `${bin}:${dirname(node)}:${process.env.PATH}`;
+
+    writeFileSync(log, '');
+    const allowed = scheduledTick(job);
+    expect(
+      allowed('helper', {
+        PATH: pathEnv,
+        TEST_TASKPOLICY_LOG: log,
+        TEST_TASKPOLICY_MODE: 'allow',
+      }),
+    ).toEqual(tickTrace(job, 'previous', commands));
+    const allowedCalls = readFileSync(log, 'utf8').trim().split('\n');
+    expect(allowedCalls).toHaveLength(2);
+    expect(allowedCalls[0]).toBe('-b true');
+    expect(allowedCalls[1]).toMatch(
+      new RegExp(`^-b nice -n ${niceLevel} .*factory\\.ts ${job}$`),
+    );
+
+    writeFileSync(log, '');
+    const denied = scheduledTick(job);
+    expect(
+      denied('helper', {
+        PATH: pathEnv,
+        TEST_TASKPOLICY_LOG: log,
+        TEST_TASKPOLICY_MODE: 'deny',
+      }),
+    ).toEqual(tickTrace(job, 'previous', commands));
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['-b true']);
+  },
+);
