@@ -22,6 +22,35 @@ const ATTEMPT = /^[1-9]\d{0,5}$/;
 /** GitHub caps a check run's title and summary well above these. */
 const TITLE_LIMIT = 200;
 const SUMMARY_LIMIT = 4000;
+const ERROR_MESSAGE_LIMIT = 512;
+const USER_RATE_LIMIT = /\b(?:for user(?:\s+ID\s+\d+)?|user rate limit)\b/i;
+const PRIMARY_INSTALLATION_RATE_LIMIT =
+  /^API rate limit exceeded for installation(?: ID \d+)?(?:\.(?:\s|$)|$)/i;
+const SECONDARY_RATE_LIMIT = /^You have exceeded a secondary rate limit\b/i;
+
+/**
+ * Returns a fixed, sanitized rate-limit reason for a GitHub HTTP 403 JSON
+ * rate-limit error body, or null for any other status or body so permission
+ * 403 errors stay distinct and untrusted text is never echoed.
+ */
+export function rateLimitReason(status: number, body: unknown): string | null {
+  if (
+    status !== 403 ||
+    typeof body !== 'object' ||
+    body === null ||
+    Array.isArray(body)
+  )
+    return null;
+  const raw = (body as { message?: unknown }).message;
+  if (typeof raw !== 'string') return null;
+  const message = raw.slice(0, ERROR_MESSAGE_LIMIT).trim();
+  if (!message || USER_RATE_LIMIT.test(message)) return null;
+  if (PRIMARY_INSTALLATION_RATE_LIMIT.test(message))
+    return 'API rate limit exceeded for installation';
+  if (SECONDARY_RATE_LIMIT.test(message))
+    return 'You have exceeded a secondary rate limit';
+  return null;
+}
 
 /** The judging job's answer, as review-gates-check.ts prints it. */
 export interface Judged {
@@ -176,10 +205,24 @@ export async function publish(
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
+    let parsed: unknown = null;
+    if (response.status !== 204) {
+      try {
+        parsed = await response.json();
+      } catch {
+        parsed = null;
+      }
+    }
     return {
       status: response.status,
-      body: response.status === 204 ? null : await response.json(),
+      body: parsed,
     };
+  };
+  const readStatus = (response: { status: number; body: unknown }) => {
+    const reason = rateLimitReason(response.status, response.body);
+    return reason
+      ? `HTTP ${response.status}: ${reason}`
+      : `HTTP ${response.status}`;
   };
   const tip = await call(
     'GET',
@@ -189,7 +232,7 @@ export async function publish(
   const tipSha = (tip.body as { object?: { sha?: unknown } } | null)?.object
     ?.sha;
   if (tip.status !== 200 || typeof tipSha !== 'string' || !SHA.test(tipSha))
-    throw new Error(`could not read ${input.base}'s tip (HTTP ${tip.status})`);
+    throw new Error(`could not read ${input.base}'s tip (${readStatus(tip)})`);
   if (tipSha !== judged.judged)
     throw new Error(
       `${judged.judged.slice(0, 8)} judged, but ${input.base} is at ${tipSha.slice(0, 8)}: not published`,
@@ -208,7 +251,7 @@ export async function publish(
   } | null;
   if (pull.status !== 200 || typeof now?.head?.sha !== 'string')
     throw new Error(
-      `could not read pull request ${input.pr} (HTTP ${pull.status})`,
+      `could not read pull request ${input.pr} (${readStatus(pull)})`,
     );
   if (
     now.state !== 'open' ||
