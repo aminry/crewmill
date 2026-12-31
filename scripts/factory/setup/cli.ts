@@ -720,6 +720,16 @@ export async function doctorCommand(
   const { processReading } = await import('../host-readings.ts');
   const deps = await depsFor(realSetupIo(Boolean(process.stdin.isTTY)));
   for (const warning of processReading()?.warnings ?? []) deps.io.err(warning);
+  const { backupWarnings } = await import('../installation-backup.ts');
+  try {
+    const { installationRoot } = await import('../projects.ts');
+    for (const warning of backupWarnings(
+      deps.home || installationRoot(deps.env),
+    ))
+      deps.io.err(warning);
+  } catch (error) {
+    deps.io.err('warning: cannot check backups: ' + (error as Error).message);
+  }
   const { runDoctorSteps } = await import('./engine.ts');
   return runDoctorSteps(deps, { fix, dryRun });
 }
