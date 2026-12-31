@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   constants,
   cpSync,
@@ -16,6 +17,7 @@ import {
   githubRepo,
   metadataProblem,
   indexProblem,
+  MISSING_INDEX,
 } from './checkout-state.ts';
 import { validRepository } from './scratch-git.ts';
 
@@ -138,6 +140,65 @@ function proposedTips(source: string, identity: string, until: number) {
   if (remaining >= 0 && validClones([clone])) return clone;
 }
 
+// A partial checkout may omit any paths. Compare every surviving file
+// against HEAD as raw bytes, without consulting attributes or clean filters.
+function partialCheckout(
+  directory: string,
+  git: (args: string[], input?: string) => string,
+  until: number,
+) {
+  const entries = new Map<string, { mode: string; blob: string }>();
+  for (const line of git(['ls-tree', '-rz', 'HEAD']).split('\0')) {
+    if (!line) continue;
+    const match =
+      /^(100644|100755|120000) blob ([a-f0-9]{40})\t([^\uFFFD]+)$/u.exec(line);
+    if (!match) return 'unsupported Git tree entry';
+    entries.set(match[3]!, { mode: match[1]!, blob: match[2]! });
+  }
+  const blobs = new Set<string>();
+  const pending = [''];
+  let remaining = 128 * 1024 * 1024;
+  while (pending.length) {
+    const parent = pending.pop()!;
+    for (const name of readdirSync(join(directory, parent))) {
+      if (Date.now() >= until) return 'checkout time exhausted';
+      if (!parent && name === '.git') continue;
+      const path = join(parent, name);
+      const file = join(directory, path);
+      const stat = lstatSync(file);
+      if (stat.isDirectory()) {
+        pending.push(path);
+        continue;
+      }
+      const entry = entries.get(path);
+      if (!stat.isFile() || name.includes('\uFFFD') || !entry)
+        return 'untracked or unsupported file without Git index';
+      if (entry.mode !== (stat.mode & 0o100 ? '100755' : '100644'))
+        return 'changed file mode without Git index';
+      blobs.add(entry.blob);
+      remaining -= stat.size;
+      if (remaining < 0) return 'checkout exceeds comparison limit';
+      const hash = createHash('sha1')
+        .update('blob ' + stat.size + '\0')
+        .update(readFileSync(file))
+        .digest('hex');
+      if (hash !== entry.blob) return 'changed file without Git index';
+    }
+  }
+  // Empty partial clones can omit promised blobs. Only the objects used
+  // for comparison must be available locally.
+  if (blobs.size) {
+    const types = git(
+      ['cat-file', '--batch-check=%(objecttype)'],
+      [...blobs].join('\n') + '\n',
+    )
+      .trim()
+      .split('\n');
+    if (types.length !== blobs.size || types.some((type) => type !== 'blob'))
+      return 'missing checkout blob';
+  }
+}
+
 // Git discovers only our private metadata directory. Treat origin as data,
 // never load includes, filters, hooks or filesystem monitors from the guest.
 export function inspectReview(
@@ -156,13 +217,34 @@ export function inspectReview(
   // A clone interrupted before checkout can have objects and refs but
   // no index. Never infer that its working tree is clean.
   const index = indexProblem(source);
-  if (index) return index;
+  const missing = index === MISSING_INDEX;
+  if (index && (!missing || reading === 'dependencies')) return index;
+  if (missing) {
+    if (
+      !existsSync(join(source, 'HEAD')) ||
+      !existsSync(join(source, 'config'))
+    )
+      return MISSING_INDEX;
+    const pending = [source];
+    while (pending.length) {
+      const dir = pending.pop()!;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (Date.now() >= until) return 'checkout time exhausted';
+        if (entry.name.endsWith('.lock') || entry.name.startsWith('tmp_pack_'))
+          return 'Git lock file';
+        if (entry.isDirectory()) pending.push(join(dir, entry.name));
+        else if (!entry.isFile()) return 'unsafe Git metadata';
+      }
+    }
+    if (existsSync(join(source, 'logs', 'refs', 'stash')))
+      return 'checkout has a stash';
+  }
   const identity = JSON.stringify([
     directory,
     String(stat.dev),
     String(stat.ino),
   ]);
-  if (shortlist && reading !== 'dependencies') {
+  if (!missing && shortlist && reading !== 'dependencies') {
     const hint = proposedTips(source, identity, until);
     if (hint) {
       reading.clones.push(hint);
@@ -171,13 +253,24 @@ export function inspectReview(
   }
   const temp = mkdtempSync(join(home, '.review-read-'));
   try {
-    const git = (...args: string[]) => {
+    const runGit = (args: string[], input?: string) => {
       const time = until - Date.now();
       if (time <= 0) throw Error('checkout time exhausted');
       const result = realRunner(
         'git',
-        ['-C', temp, '-c', 'core.untrackedCache=false', ...args],
+        [
+          '-C',
+          temp,
+          '-c',
+          'core.hooksPath=/dev/null',
+          '-c',
+          'core.fsmonitor=false',
+          '-c',
+          'core.untrackedCache=false',
+          ...args,
+        ],
         {
+          input,
           timeoutMs: Math.min(time, 5000),
           env: {
             PATH: process.env.PATH,
@@ -215,6 +308,7 @@ export function inspectReview(
         );
       return result.stdout;
     };
+    const git = (...args: string[]) => runGit(args);
     let bytes = 0;
     for (const name of [
       'HEAD',
@@ -242,7 +336,8 @@ export function inspectReview(
       });
     }
     if (
-      !lstatSync(join(temp, 'index'), { throwIfNoEntry: false })?.isFile() ||
+      (!missing &&
+        !lstatSync(join(temp, 'index'), { throwIfNoEntry: false })?.isFile()) ||
       !lstatSync(join(source, 'objects'), {
         throwIfNoEntry: false,
       })?.isDirectory()
@@ -272,7 +367,10 @@ export function inspectReview(
         'remote.origin.url',
       ).trim(),
     );
-    if (!repository) return 'holds a git checkout with unknown origin';
+    if (!repository) {
+      if (missing && !git('for-each-ref')) return MISSING_INDEX;
+      return 'holds a git checkout with unknown origin';
+    }
     // Do not let status descend into a guest-controlled submodule.
     if (
       git('ls-files', '--stage', '-z')
@@ -280,7 +378,14 @@ export function inspectReview(
         .some((line) => line.startsWith('160000 '))
     )
       return 'checkout contains a submodule';
-    const changes = checkoutChanges(git, true);
+    if (missing) {
+      reading.needsCompletion = true;
+      if (git('for-each-ref', 'refs/stash', 'refs/replace'))
+        return 'stash or replacement ref';
+    }
+    const changes = missing
+      ? partialCheckout(directory, runGit, until)
+      : checkoutChanges(git, true);
     if (changes) return changes;
     const head = git('rev-parse', '--verify', 'HEAD^{commit}').trim();
     // Tracking refs can be written locally too. Require upstream evidence
@@ -292,7 +397,7 @@ export function inspectReview(
     const clone = { identity, repository, head, commits };
     if (!validClones([clone])) return 'invalid or excessive checkout tips';
     // Include ignored files too. A legacy listing must prove a strict clone.
-    if (git('ls-files', '--others', '--directory', '-z'))
+    if (!missing && git('ls-files', '--others', '--directory', '-z'))
       reading.needsCompletion = true;
     reading.clones.push(clone);
   } finally {
