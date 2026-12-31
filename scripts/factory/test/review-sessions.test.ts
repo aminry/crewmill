@@ -1181,6 +1181,9 @@ const quotaStop =
   '⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 55m42s.';
 
 test.each([
+  'gemini',
+  'wrong model',
+  'cap',
   'free',
   'limited',
   'verdict',
@@ -1223,7 +1226,10 @@ test.each([
     f.jobPass({
       runtime,
       seenLimits: () =>
-        ['antigravity-gemini', 'claude'].map((account) => ({
+        [
+          scenario === 'gemini' ? 'antigravity-claude' : 'antigravity-gemini',
+          'claude',
+        ].map((account) => ({
           account,
           seen: f.now(),
           until: new Date(until),
@@ -1238,6 +1244,43 @@ test.each([
   const reset = new Date(
     f.now().getTime() + (scenario === 'unknown' ? 3600 : 3342) * 1000,
   ).toISOString();
+  if (scenario === 'wrong model') {
+    Object.assign(agent, { model: 'gemini-4' });
+    pass();
+    expect(f.archived).toHaveLength(0);
+    expect(readAccounts(f.paths.root)).toEqual({});
+    return;
+  }
+  if (scenario === 'gemini') {
+    expect(agent.provider).toContain('antigravity/gemini');
+    for (let i = 0; i < 4; i++) pass();
+    expect(f.archived).toHaveLength(0);
+    expect(readAccounts(f.paths.root)).toEqual({});
+    expect(f.launches).toHaveLength(1);
+    return;
+  }
+  if (scenario === 'cap') {
+    pass();
+    expect(readReviews(f.paths)[0]).toMatchObject({
+      status: 'queued',
+      quotaRetried: true,
+      attempts: 0,
+    });
+    f.advance(56);
+    pass();
+    expect(f.agents[0]?.provider).toBe(agent.provider);
+    f.agents[0]!.status = 'idle';
+    for (let i = 0; i < 12; i++) pass();
+    expect(f.launches).toHaveLength(2);
+    expect(readReviews(f.paths)[0]).toMatchObject({
+      status: 'failed',
+      attempts: 1,
+    });
+    expect(f.warnings.join(' ')).toContain(
+      'hit quota again after its free retry',
+    );
+    return;
+  }
   if (scenario === 'limited') pass();
   else f.jobPass({ runtime });
   if (scenario === 'retry archive') {
@@ -1245,6 +1288,9 @@ test.each([
       status: 'active',
       quotaStop: true,
     });
+    expect(f.warnings.join(' ')).toContain(
+      'after a quota stop; retrying next pass',
+    );
     f.controls.archiveDown = false;
     f.jobPass({ runtime });
   }

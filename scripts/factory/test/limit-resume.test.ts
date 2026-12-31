@@ -15,8 +15,10 @@ import {
   limitOf,
   limitReset,
   recordedLimits,
+  sessionQuota,
   resumeLimited,
 } from '../limit-resume.ts';
+import { runtimeFor } from '../runtime/index.ts';
 import type { Runner } from '../runner.ts';
 import { PROJECT } from '../project.ts';
 
@@ -172,6 +174,22 @@ describe('the Antigravity quota stop recorded on 2026-12-10', () => {
     expect(resets('> ' + warning, happened)).toBeNull();
   });
 
+  test.each([
+    ['5h1m', 5 * 3600 + 60],
+    ['20h3m', 20 * 3600 + 180],
+    ['2d3h', 51 * 3600],
+    ['100h20m10s', 100 * 3600 + 1210],
+    ['7d', 7 * 86400],
+  ] as const)(
+    'a notice without a named window retains a %s reset',
+    (countdown, seconds) => {
+      const warning = 'Third-party quota reached. Resets in ' + countdown + '.';
+      expect(resets(warning, happened)).toBe(
+        new Date(Date.parse(happened) + seconds * 1000).toISOString(),
+      );
+    },
+  );
+
   test('the captured minutes-and-seconds form also uses the event time', () => {
     expect(
       resets(
@@ -234,6 +252,18 @@ describe('the Antigravity quota stop recorded on 2026-12-10', () => {
       const seen = recordedLimits(env, now, MAC, [base]);
       expect(limitOf(agent, env, [base])?.toISOString()).toBe(reset);
       expect(resets(`⚠ ${message}`, happened)).toBe(reset);
+      const runtime = runtimeFor(() => {
+        throw new Error('the native error already answered');
+      });
+      const stop = sessionQuota(
+        runtime,
+        { id: agent, provider: 'antigravity', model: claude.model },
+        now,
+        env,
+        [base],
+      );
+      expect(stop?.until.toISOString()).toBe(reset);
+      expect(stop?.seen.toISOString()).toBe(happened);
       expect(seen).toEqual([
         {
           account: 'antigravity-claude',
@@ -610,6 +640,7 @@ describe('the watch resumes a session that hit its usage limit', () => {
       JSON.stringify({
         id: seat.id,
         provider: 'antigravity',
+        config: { model: 'claude-opus' },
         lastUserMessageAt: '2026-12-08T12:29:00Z',
         lastActivityAt: '2026-12-08T12:30:00Z',
       }),

@@ -2353,6 +2353,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   Status gives the reason and the earliest reset across those accounts.
   A standing seat still starts on its first entry when only reported errors rule out every account, so the watch job can resume it after reset.
   An idle review whose last answer is the provider's third-party quota warning releases its slot and retries the same request on another account, keeping its round and launch budget.
+  A second refusal on the same request ends the review and asks the builder to request it again.
   The countdown starts at the warning and an unreadable countdown holds the account for one hour.
   Every start the router routes writes a `route:<role>` note to the event log, with the reason in plain words and the account it holds since when: the router's memory of each role's choice, so it survives a restart.
   The security seat (G6) never gets a Codex entry, whatever the table says: the OpenAI cyber filter blocks security reviews.

@@ -186,6 +186,8 @@ export interface ReviewRequest extends ReviewTarget {
   archivedAt?: string;
   /** The stopped session needs archiving before this request can run again. */
   quotaStop?: true;
+  /** Only the first quota refusal can refund this request's launch. */
+  quotaRetried?: true;
   /** A failed start waits until here, so frequent passes do not repeat its calls. */
   retryAt?: string;
   /** Since when every pass that saw the session found it between turns. */
@@ -385,6 +387,7 @@ export function parseReviewRow(raw: unknown): ReviewRequest | undefined {
       row.unstarted !== 'start-failed') ||
     (row.ended !== undefined && row.ended !== 'agent-lost') ||
     (row.quotaStop !== undefined && row.quotaStop !== true) ||
+    (row.quotaRetried !== undefined && row.quotaRetried !== true) ||
     typeof row.head !== 'string' ||
     !SHA.test(row.head) ||
     typeof row.requestedAt !== 'string' ||

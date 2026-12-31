@@ -59,7 +59,8 @@ At `usage.weeklyPct` weekly usage (by default 90%) the collect job sends one lin
 Check the latest unexpired poll for each account and window when the capacity snapshot disagrees with the routing projection.
 The poll history can still show a full window that the snapshot missed.
 A projection at 100% alone leaves the account eligible.
-A session's final quota warning holds its account across all roles until reset.
+The review job records a quota stop from the final provider warning in shared account capacity.
+For builders and standing seats the text fallback identifies only the stopped session, while the native provider error or session error holds the account.
 The review job retries the same request on another account and the watch job handles standing seats as usual.
 See: `scripts/factory/usage.ts` and `USAGE_POLICY` in `scripts/factory/project.ts`.
 

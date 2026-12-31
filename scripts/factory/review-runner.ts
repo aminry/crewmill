@@ -28,7 +28,11 @@ import {
   type Routes,
 } from './capacity.ts';
 import { issueCommentsRest } from './github-reads.ts';
-import { sessionQuota, type SeenLimit } from './limit-resume.ts';
+import {
+  sessionQuota,
+  thirdPartySession,
+  type SeenLimit,
+} from './limit-resume.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { STEP_LIMIT, untimedSteps, type PassSteps } from './pass-watchdog.ts';
 import { ensureRoot, sharedRoot, type Paths } from './log.ts';
@@ -122,6 +126,7 @@ import { readUsage, type UsageReadings } from './usage.ts';
 
 interface Agent {
   provider?: string;
+  model?: string;
   updatedAt?: string | null;
   host?: string;
   id: string;
@@ -885,6 +890,7 @@ function retireReview(
     // slot and reuse the request in one write, even on a later archive retry.
     if (current.quotaStop && current.status === 'active' && !current.verdict) {
       current.status = 'queued';
+      current.quotaRetried = true;
       current.attempts = Math.max(0, current.attempts - 1);
       delete current.quotaStop;
       delete current.agent;
@@ -922,10 +928,7 @@ function reviewStop(
     (agent.status !== 'idle' &&
       agent.status !== 'error' &&
       agent.status !== 'closed') ||
-    !(
-      agent.provider === 'antigravity' ||
-      agent.provider?.startsWith('antigravity/')
-    )
+    !thirdPartySession(agent)
   )
     return null;
   const seen = new Date(agent.updatedAt ?? review.startedAt ?? now);
@@ -935,11 +938,18 @@ function reviewStop(
     seen.getTime() < Date.parse(review.startedAt ?? '')
   )
     return null;
-  const stop = sessionQuota(runtime, agent.id, seen);
-  if (!stop) return null;
+  const stop = sessionQuota(runtime, agent, seen);
+  if (
+    !stop ||
+    stop.seen > now ||
+    stop.seen.getTime() < Date.parse(review.startedAt ?? '')
+  )
+    return null;
   const fresh = runtime.list().find((one) => one.id === agent.id);
   return fresh &&
     fresh.status === agent.status &&
+    fresh.provider === agent.provider &&
+    fresh.model === agent.model &&
     fresh.updatedAt === agent.updatedAt &&
     reviewOccupant(fresh, review)
     ? stop
@@ -1286,10 +1296,12 @@ export function tickReviews(deps: Deps) {
                   : undefined;
               const missing = unlisted === 'missing';
               if (review.status === 'active' && !review.verdict) {
+                let repeated = false;
                 if (!review.quotaStop && agent && agent.id === review.agent) {
                   const stop = reviewStop(runtime, agent, review, deps.now());
                   if (stop) {
                     recordReviewStop(deps, stop);
+                    const now = deps.now();
                     editReview(review, (current, save) => {
                       if (
                         current.status !== 'active' ||
@@ -1297,15 +1309,33 @@ export function tickReviews(deps: Deps) {
                         current.verdict
                       )
                         return;
-                      current.quotaStop = true;
+                      // An assistant answer is not a trusted provider event.
+                      // Grant one free retry per request, even across restarts.
+                      if (current.quotaRetried) {
+                        current.status = 'failed';
+                        repeated = true;
+                        current.finishedAt = now.toISOString();
+                      } else current.quotaStop = true;
                       save();
                     });
                   }
                 }
-                if (review.quotaStop) {
+                if (review.quotaStop || repeated) {
                   const id = review.agent;
+
+                  if (repeated)
+                    deps.out(
+                      `REVIEW ACTION: ${review.reviewer} ${reviewTarget(review)} hit quota again after its free retry; request it again`,
+                    );
                   retireReview(deps, review, agent, listed, editReview);
-                  if (id && !review.agent) retiredAgents.add(id);
+                  if (id && (!review.agent || review.archivedAt))
+                    retiredAgents.add(id);
+                  if (review.archivedAt) retired.push(review);
+                  if (review.quotaStop)
+                    trouble(
+                      review,
+                      `REVIEW ACTION: could not archive ${review.reviewer} ${reviewTarget(review)} after a quota stop; retrying next pass`,
+                    );
                   return;
                 }
               }
