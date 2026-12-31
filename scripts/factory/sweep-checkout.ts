@@ -25,6 +25,9 @@ import type { ReviewClone } from './runner-review.ts';
 const sha = /^[a-f0-9]{40}$/;
 export const CHECKOUTS_PER_TICK = 96;
 const BATCH = CHECKOUTS_PER_TICK;
+// One full clone can hold thousands of tracking tips. Ask for enough of them
+// in one pass to finish it, and leave the rest to the saved position.
+const REQUESTS_PER_PASS = 48;
 const WEEK = 7 * 24 * 60 * 60_000;
 
 interface Confirmation {
@@ -40,8 +43,8 @@ function checksum(entries: Confirmation[]) {
   return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
-// One quota read and at most one GraphQL request per pass. Only an exact
-// positive reply is evidence. Reuse it during the final local inspection.
+// Each GraphQL request follows its own quota read. Only an exact positive
+// reply is evidence. Reuse it during the final local inspection.
 export class CommitProof {
   pending = new Set<string>();
   saved = new Set<string>();
@@ -159,30 +162,36 @@ export class CommitProof {
   // Count positions, including hits and duplicates, so even identical private
   // clones cannot keep a later folder out of every request. A changed listing
   // can shift the start, but removal always checks every tip from the start.
-  resolveReviews(folders: readonly { clones?: ReviewClone[] }[]) {
-    const clones = folders.flatMap((folder) => folder.clones ?? []);
-    const start = this.resumeAfter;
-    const queue = (skip: number, end: number) => {
-      let position = 0;
-      for (const { repository, commits } of clones) {
-        if (position >= end) return;
-        for (
-          let i = Math.max(0, skip - position);
-          i < commits.length && position + i < end;
-          i++
-        ) {
-          this.check(repository, commits[i]!);
-          if (this.pending.size === BATCH) {
-            this.nextPosition = position + i + 1;
-            return;
-          }
-        }
-        position += commits.length;
+  // Ask about each missing tip once, until the requests or the time run out.
+  resolveReviews(
+    folders: readonly { clones?: ReviewClone[] }[],
+    deadline = Infinity,
+  ) {
+    const tips = folders.flatMap((folder) =>
+      (folder.clones ?? []).flatMap(({ repository, commits }) =>
+        commits.map((oid) => ({ repository, oid })),
+      ),
+    );
+    const start = this.resumeAfter < tips.length ? this.resumeAfter : 0;
+    const asked = new Set<string>();
+    let offset = 0;
+    for (let i = 0; i < REQUESTS_PER_PASS; i++) {
+      this.pending.clear();
+      while (offset < tips.length && this.pending.size < BATCH) {
+        const { repository, oid } = tips[(start + offset++) % tips.length]!;
+        const key = repository.toLowerCase() + ':' + oid;
+        if (asked.has(key)) continue;
+        asked.add(key);
+        this.check(repository, oid);
       }
-    };
-    queue(start, Infinity);
-    if (start && this.pending.size < BATCH) queue(0, start);
-    this.resolve();
+      if (!this.pending.size) break;
+      const answered = this.resolve();
+      // A pass that starts at a failing request moves on. A later failure
+      // leaves its unasked tips first in line for the next pass.
+      if (answered || i === 0)
+        this.nextPosition = (start + offset) % tips.length;
+      if (!answered || Date.now() >= deadline) break;
+    }
     this.persist();
   }
 
@@ -205,8 +214,9 @@ export class CommitProof {
     this.pulls.set(key, heads);
     return false;
   }
-  resolve() {
-    if (!this.pending.size && !this.pulls.size) return;
+  // True only after a usable reply, so a caller can stop at an outage.
+  resolve(): boolean {
+    if (!this.pending.size && !this.pulls.size) return false;
     try {
       const api = (args: string[]) => {
         const result = this.run('gh', ['api', ...args], { timeoutMs: 10000 });
@@ -226,7 +236,7 @@ export class CommitProof {
           Number.isSafeInteger(remaining) &&
           remaining > limit * RATE_FLOOR + BATCH
         ))
-          return;
+          return false;
       }
       const entries = [...this.pending.keys()].slice(0, BATCH);
       const fields = entries.map((key, i) => {
@@ -254,10 +264,10 @@ export class CommitProof {
         typeof reply.data !== 'object' ||
         Array.isArray(reply.data)
       )
-        return;
+        return false;
       const failed = new Set<string>();
       if (reply.errors !== undefined) {
-        if (!Array.isArray(reply.errors)) return;
+        if (!Array.isArray(reply.errors)) return false;
         for (const error of reply.errors) {
           const alias = error?.path?.[0];
           if (
@@ -265,7 +275,7 @@ export class CommitProof {
             typeof alias !== 'string' ||
             !/^[pr]\d+$/.test(alias)
           )
-            return;
+            return false;
           failed.add(alias);
         }
       }
@@ -308,8 +318,10 @@ export class CommitProof {
           });
         }
       });
+      return true;
     } catch {
       // An unreadable answer saves nothing.
+      return false;
     }
   }
 }

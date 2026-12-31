@@ -3083,7 +3083,10 @@ If checkout proof fails, the job can still prune idle downloads directly under t
 The armed hourly scratch sweep retries finished reviews separately from its daily listing, without the quiet day or listing delay.
 It rotates through the eligible folders once, starting another batch of up to 384 after each eight-second shortlist for up to 24 minutes.
 When the daily rotation also needs work, the finished review budget is 12 minutes so the daily queue and size report get their own time.
-Local full inspections at retirement and recheck each get 30 seconds.
+Local full inspections at retirement and recheck each get up to 2 minutes within the budget of their pass.
+Each batch asks GitHub about up to 96 commits per request and at most 48 requests, so a full clone with thousands of tracking tips can finish in one pass.
+A low quota or an unusable reply ends the requests, and the next pass resumes at the saved position.
+The archived session history is read once at the start of the review pass, and every removal reads the current sessions, processes and open files again.
 Retirement shares 90 seconds across a dispatch pass and logs how many folders await the hourly sweep when that time runs out.
 The scheduler wakes every five minutes and starts a pass when an hour has elapsed since the previous start.
 The scheduled pass has a 29-minute limit including daily work.

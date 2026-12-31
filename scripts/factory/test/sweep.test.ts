@@ -4066,9 +4066,11 @@ test('a full batch of private tips cannot starve a later published review', () =
   const published = git('rev-parse', 'HEAD');
   writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
   const batches: string[][] = [];
+  // The quota allows one request in each pass, so the next must resume.
+  let spent = false;
   const run: Runner = (cmd, args, opts) => {
     if (cmd !== 'gh') return t.run(cmd, args, opts);
-    const meter = { remaining: 4500, limit: 5000 };
+    const meter = { remaining: spent ? 0 : 4500, limit: 5000 };
     if (args[1] === 'rate_limit')
       return {
         code: 0,
@@ -4079,6 +4081,7 @@ test('a full batch of private tips cannot starve a later published review', () =
       ...args.at(-1)!.matchAll(/object\(oid:"([a-f0-9]{40})"\)/g),
     ].map((m) => m[1]!);
     batches.push(batch);
+    spent = true;
     const data = Object.fromEntries(
       batch.map((oid, i) => [
         'r' + i,
@@ -4089,6 +4092,7 @@ test('a full batch of private tips cannot starve a later published review', () =
   };
   for (let i = 0; i < 2; i++) {
     t.world.now += HOUR;
+    spent = false;
     afterReviewSetup(t.world.now, () => t.pass('on', { run }));
     expect(existsSync(first)).toBe(true);
   }
@@ -4120,9 +4124,10 @@ test('a large review needs every batch and a fresh matching Git inspection', () 
   expect(tips).toHaveLength(98);
   writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
   const batches: string[][] = [];
+  let spent = false;
   const run: Runner = (cmd, args, opts) => {
     if (cmd !== 'gh') return t.run(cmd, args, opts);
-    const meter = { remaining: 4500, limit: 5000 };
+    const meter = { remaining: spent ? 0 : 4500, limit: 5000 };
     if (args[1] === 'rate_limit')
       return {
         code: 0,
@@ -4133,6 +4138,7 @@ test('a large review needs every batch and a fresh matching Git inspection', () 
       ...args.at(-1)!.matchAll(/object\(oid:"([a-f0-9]{40})"\)/g),
     ].map((m) => m[1]!);
     batches.push(batch);
+    spent = true;
     const data = Object.fromEntries(
       batch.map((oid, i) => [
         'r' + i,
@@ -4149,6 +4155,7 @@ test('a large review needs every batch and a fresh matching Git inspection', () 
   using reads = vi.spyOn(reviewInspection, 'inspectReview');
   const tick = () => {
     t.world.now += HOUR;
+    spent = false;
     afterReviewSetup(t.world.now, () => t.pass('on', { run }));
   };
   tick();
@@ -4186,7 +4193,7 @@ test('the hourly shortlist batches 96 distinct tips and rechecks confirmed clone
   let calls = 0;
   const run: Runner = (cmd, args, opts) => {
     if (cmd !== 'gh') return t.run(cmd, args, opts);
-    const meter = { remaining: 4500, limit: 5000 };
+    const meter = { remaining: calls ? 0 : 4500, limit: 5000 };
     if (args[1] === 'rate_limit')
       return {
         code: 0,
@@ -5513,4 +5520,90 @@ test('unconfirmed self-contained linked worktree prunes ignored dependencies but
   expect(
     readFileSync(join(external, 'source', 'node_modules', 'dep.js'), 'utf8'),
   ).toBe('protected');
+});
+
+test('one pass confirms and removes a full clone with thousands of tracking tips', () => {
+  const { t, rows, add } = reviewBacklog();
+  const folder = add();
+  const { git } = initReviewRepo(join(folder, 'code'));
+  const count = 2100;
+  const input = Array.from(
+    { length: count },
+    (_, i) =>
+      `commit refs/remotes/origin/b${i}\ncommitter Test <test@example.org> 1234567890 +0000\ndata ${String(i).length}\n${i}\n\n`,
+  ).join('');
+  execFileSync('git', ['-C', join(folder, 'code'), 'fast-import', '--quiet'], {
+    input,
+  });
+  git('pack-refs', '--all');
+  const published = new Set(git('rev-list', '--no-walk', '--all').split('\n'));
+  expect(published.size).toBe(count + 1);
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  const sizes: number[] = [];
+  const confirm = confirmedRunner(t.run, published);
+  const run: Runner = (cmd, args, opts) => {
+    if (cmd === 'gh' && args[1] === 'graphql')
+      sizes.push(args.at(-1)!.split('object(oid:').length - 1);
+    return confirm(cmd, args, opts);
+  };
+  t.world.now += HOUR;
+  afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+  expect(Math.max(...sizes)).toBe(96);
+  expect(sizes.reduce((sum, size) => sum + size, 0)).toBe(count + 1);
+  expect(existsSync(folder), t.out.join(' ')).toBe(false);
+});
+
+test('an unusable GitHub reply ends the confirmation requests of a batch', () => {
+  let requests = 0;
+  const run: Runner = (_cmd, args) => {
+    const meter = { remaining: 4500, limit: 5000 };
+    if (args[1] === 'rate_limit')
+      return {
+        code: 0,
+        stdout: JSON.stringify({ resources: { core: meter, graphql: meter } }),
+        stderr: '',
+      };
+    requests++;
+    return { code: 1, stdout: '', stderr: 'unavailable' };
+  };
+  const commits = Array.from({ length: 300 }, (_, i) =>
+    (i + 1).toString(16).padStart(40, '0'),
+  );
+  const proof = new CommitProof(run);
+  proof.resolveReviews([
+    {
+      clones: [
+        {
+          identity: 'one',
+          repository: PRODUCT_REPO,
+          head: commits[0]!,
+          commits,
+        },
+      ],
+    },
+  ]);
+  expect(requests).toBe(1);
+  expect(proof.check(PRODUCT_REPO, commits[0]!)).toBe(false);
+});
+
+test('the archived session history is read a constant number of times per pass', () => {
+  const reads = [1, 6].map((count) => {
+    const { t, rows, add } = reviewBacklog();
+    const folders = Array.from({ length: count }, add);
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    let archived = 0;
+    let current = 0;
+    const run: Runner = (cmd, args, opts) => {
+      if (args[0] === 'ls' && args.includes('--all')) archived++;
+      else if (args[0] === 'ls') current++;
+      return t.run(cmd, args, opts);
+    };
+    t.world.now += HOUR;
+    afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+    expect(folders.some(existsSync), t.out.join(' ')).toBe(false);
+    // Every removal still reads the current sessions again.
+    expect(current).toBeGreaterThanOrEqual(count);
+    return archived;
+  });
+  expect(reads[1]).toBe(reads[0]);
 });
