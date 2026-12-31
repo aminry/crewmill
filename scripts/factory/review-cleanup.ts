@@ -94,7 +94,7 @@ function release(
     return true;
   });
   if (Date.now() >= deadline && candidates.length) return candidates[0]!.path;
-  proof.resolveReviews(candidates);
+  proof.resolveReviews(candidates, deadline);
   for (const item of candidates) {
     if (Date.now() >= deadline) return item.path;
     const name = basename(item.path);
@@ -300,6 +300,7 @@ export function retiredFolder(
           if (!idle()) throw Error('runner folder claimed');
           host.remove({ path, newest: 0, downloadsOnly: true });
         },
+        deadline,
       );
     } else {
       const path = join(deps.root, name);

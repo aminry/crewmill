@@ -226,7 +226,11 @@ function handoverText(folder: string, optional = false) {
   return text;
 }
 
-function gather(deps: SweepDeps): Evidence | string {
+// Listing the archived history can take far longer than every other reading.
+// A recheck within the same pass passes its first evidence as `known`: it keeps
+// every session seen then, and lists only the current ones again. A session
+// brought back from the archive is in that current list.
+export function gather(deps: SweepDeps, known?: Evidence): Evidence | string {
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
@@ -236,17 +240,19 @@ function gather(deps: SweepDeps): Evidence | string {
   try {
     agents = runtime.list({
       global: true,
-      includeArchived: true,
+      ...(known ? {} : { includeArchived: true }),
       requireReadable: true,
     });
-    reservation = sessionReservations(
-      agents.map((one) =>
-        one.status !== 'closed' || one.released
-          ? { ...one, archivedAt: null }
-          : one,
-      ),
-      deps.now().getTime(),
-    );
+    reservation =
+      known?.reservation ??
+      sessionReservations(
+        agents.map((one) =>
+          one.status !== 'closed' || one.released
+            ? { ...one, archivedAt: null }
+            : one,
+        ),
+        deps.now().getTime(),
+      );
   } catch (error) {
     // A daemon that is not running skips the tick (factory-main.ts).
     if (runtimeDaemonDown(error)) throw error;
@@ -261,7 +267,7 @@ function gather(deps: SweepDeps): Evidence | string {
     ...running.map((one) => one.id),
     ...(Object.values(roster).filter(Boolean) as string[]),
   ]);
-  const ids: string[] = [];
+  const ids: string[] = [...(known?.ids ?? [])];
   let records;
   try {
     records =
@@ -313,7 +319,10 @@ function gather(deps: SweepDeps): Evidence | string {
     runtime,
     reservation,
     ids,
-    workdirs: running.flatMap((one) => (one.cwd ? forms(one.cwd) : [])),
+    workdirs: [
+      ...(known?.workdirs ?? []),
+      ...running.flatMap((one) => (one.cwd ? forms(one.cwd) : [])),
+    ],
     open,
     commands: processes.stdout,
     worktrees: git.stdout
@@ -582,7 +591,7 @@ export function sweep(deps: SweepDeps): SweepResult {
             const off = () =>
               existsSync(join(deps.paths.root, 'scratch-sweep.off'));
             if (off()) return refuse('cleanup disabled');
-            const fresh = gather(deps);
+            const fresh = gather(deps, evidence);
             if (typeof fresh === 'string') return refuse(fresh);
             const paths = forms(join(deps.root, name));
             const occupied = (one: string) =>
@@ -1043,7 +1052,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       }
     }
     if (review) {
-      const final = gather(deps);
+      const final = gather(deps, again);
       const busy =
         typeof final === 'string' ? final : inUseBySession(final, one)?.keep;
       if (
