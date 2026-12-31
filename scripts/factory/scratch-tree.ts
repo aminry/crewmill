@@ -1,5 +1,5 @@
 import { markedSession, SESSION_MARKER } from './scratch-root.ts';
-import { indexProblem } from './checkout-state.ts';
+import { indexProblem, MISSING_INDEX } from './checkout-state.ts';
 import { lstatSync, readdirSync, type Stats } from 'node:fs';
 import { basename, join } from 'node:path';
 
@@ -171,7 +171,7 @@ export function walk(
             checkout = true;
             if (download) return refuseWork('unexpected checkout location');
             if (!inspect) return { keep: 'holds a git checkout' };
-            // Reject an incomplete clone before walking its objects. Only
+            // Reject an invalid index before walking the objects. Only
             // probe through a real directory, never through a .git link.
             if (
               review === true &&
@@ -186,7 +186,8 @@ export function walk(
                 })?.isDirectory()
               ) {
                 const problem = indexProblem(metadata);
-                if (problem) return { keep: problem };
+                if (problem && problem !== MISSING_INDEX)
+                  return { keep: problem };
               }
             }
             if (projectAge) {

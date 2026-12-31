@@ -3988,6 +3988,133 @@ test('without cost only a finished review with a posted verdict qualifies', () =
   expect(existsSync(unposted)).toBe(true);
 });
 
+test.each(['confirmed', 'private'])(
+  'the hourly sweep checks an indexless clone with a %s tip',
+  (kind) => {
+    const { t, rows, add } = reviewBacklog();
+    const folder = add();
+    const source = join(t.base, 'source');
+    execFileSync('git', ['init', '-q', '-b', 'main', source]);
+    const upstream = reviewGit(source);
+    upstream('commit', '--allow-empty', '-qm', 'published');
+    const head = upstream('rev-parse', 'HEAD');
+    const dir = join(folder, 'checkout');
+    execFileSync('git', [
+      'clone',
+      '--no-hardlinks',
+      '--no-checkout',
+      '-q',
+      source,
+      dir,
+    ]);
+    const local = reviewGit(dir);
+    local(
+      'remote',
+      'set-url',
+      'origin',
+      'https://github.com/' + PRODUCT_REPO + '.git',
+    );
+    if (kind === 'private') {
+      local('commit', '--allow-empty', '-qm', 'private');
+      unlinkSync(join(dir, '.git', 'index'));
+    }
+    const tip = local('rev-parse', 'HEAD');
+    expect(existsSync(join(dir, '.git', 'index'))).toBe(false);
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+    const meter = { remaining: 4500, limit: 5000 };
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd !== 'gh') return t.run(cmd, args, opts);
+      if (args[1] === 'rate_limit')
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            resources: { core: meter, graphql: meter },
+          }),
+          stderr: '',
+        };
+      expect(args.at(-1)).toContain(tip);
+      return {
+        code: 0,
+        stdout: JSON.stringify({ data: { r0: { object: { oid: head } } } }),
+        stderr: '',
+      };
+    };
+    t.world.now += HOUR;
+    afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+    if (kind === 'confirmed') {
+      expect(existsSync(folder), t.out.join(' ')).toBe(false);
+    } else {
+      expect(t.out.join(' ')).toContain('unconfirmed commit');
+      expect(local('rev-parse', 'HEAD')).toBe(tip);
+    }
+  },
+);
+
+test('an indexless review proves partial files and all tips without writing the checkout', () => {
+  const t = setup();
+  const origin = t.folder('source', { file: 'saved', other: 'second' });
+  const git = reviewGit(origin);
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  const dir = join(t.root, 'review-' + randomUUID());
+  execFileSync('git', ['clone', '--no-checkout', '-q', origin, dir]);
+  const local = reviewGit(dir);
+  local(
+    'remote',
+    'set-url',
+    'origin',
+    'https://github.com/' + PRODUCT_REPO + '.git',
+  );
+  const meta = join(dir, '.git');
+  const read = (shortlist = false) => {
+    const reading: reviewInspection.ReviewReading = { clones: [] };
+    const reason = reviewInspection.inspectReview(
+      t.home,
+      dir,
+      reading,
+      Date.now() + 8000,
+      shortlist,
+    );
+    expect(existsSync(join(meta, 'index'))).toBe(false);
+    return { reading, reason };
+  };
+  const empty = read(true);
+  expect(empty.reading.clones[0]?.head).toBe(git('rev-parse', 'HEAD'));
+  expect(empty.reading.needsCompletion).toBe(true);
+  expect(read()).toEqual(empty);
+  writeFileSync(join(dir, 'file'), 'saved');
+  expect(read().reading.clones).toHaveLength(1);
+  chmodSync(join(dir, 'file'), 0o755);
+  expect(read().reason).toContain('changed file mode');
+  chmodSync(join(dir, 'file'), 0o644);
+  writeFileSync(join(dir, 'private'), 'notes');
+  expect(read().reason).toContain('untracked');
+  unlinkSync(join(dir, 'private'));
+  writeFileSync(join(dir, 'file'), 'draft');
+  expect(read().reason).toContain('changed file');
+  local('reset', '--hard', 'HEAD');
+  local('commit', '--allow-empty', '-qm', 'local');
+  const tip = local('rev-parse', 'HEAD');
+  unlinkSync(join(meta, 'index'));
+  expect(read().reading.clones[0]?.commits).toContain(tip);
+  local('reset', '--hard', 'HEAD~1');
+  unlinkSync(join(meta, 'index'));
+  expect(read().reading.clones[0]?.commits).toContain(tip);
+  writeFileSync(join(meta, 'HEAD.lock'), '');
+  expect(read().reason).toContain('lock');
+  unlinkSync(join(meta, 'HEAD.lock'));
+  local('reset', '--hard', 'HEAD');
+  writeFileSync(join(dir, 'file'), 'work');
+  local('stash', 'push', '-q');
+  unlinkSync(join(meta, 'index'));
+  expect(read().reason).toContain('stash');
+  local('stash', 'clear');
+  const blob = local('rev-parse', 'HEAD:file');
+  unlinkSync(join(meta, 'objects', blob.slice(0, 2), blob.slice(2)));
+  expect(read().reason).toContain('missing checkout blob');
+});
+
 test('an interrupted clone and a checkout without origin retain their work', () => {
   const { t, rows, add } = reviewBacklog();
   const missing = add();
@@ -4333,7 +4460,7 @@ test('one history read serves a batch of completed reviews', () => {
     JSON.stringify([...rows, { repo: 'outside/registry' }]),
   );
   t.world.now += HOUR;
-  t.pass();
+  afterReviewSetup(t.world.now, () => t.pass());
   expect(t.out).toContain('review folders kept for missing Git index: 0');
   expect(folders.every((folder) => !existsSync(folder))).toBe(true);
   expect(
