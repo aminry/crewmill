@@ -230,7 +230,7 @@ function handoverText(folder: string, optional = false) {
 // A recheck within the same pass passes its first evidence as `known`: it keeps
 // every session seen then, and lists only the current ones again. A session
 // brought back from the archive is in that current list.
-function gather(deps: SweepDeps, known?: Evidence): Evidence | string {
+export function gather(deps: SweepDeps, known?: Evidence): Evidence | string {
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
@@ -1052,7 +1052,7 @@ export function sweep(deps: SweepDeps): SweepResult {
       }
     }
     if (review) {
-      const final = gather(deps);
+      const final = gather(deps, again);
       const busy =
         typeof final === 'string' ? final : inUseBySession(final, one)?.keep;
       if (

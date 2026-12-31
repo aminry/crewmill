@@ -300,6 +300,7 @@ export function retiredFolder(
           if (!idle()) throw Error('runner folder claimed');
           host.remove({ path, newest: 0, downloadsOnly: true });
         },
+        deadline,
       );
     } else {
       const path = join(deps.root, name);

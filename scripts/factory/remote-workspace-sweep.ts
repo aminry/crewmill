@@ -45,6 +45,7 @@ export function remoteCandidates(
     host?: string,
   ) => boolean | 'finished',
   proof?: CommitProof,
+  deadline = Date.now() + 90_000,
 ) {
   const all: RemoteCandidate[] = [];
   for (const config of readInstallationSettings(home).hosts) {
@@ -280,7 +281,7 @@ export function remoteCandidates(
       );
     }
   }
-  proof?.resolveReviews(all);
+  proof?.resolveReviews(all, deadline);
   return all.filter((candidate) => {
     if (
       candidate.clones?.some(({ repository, commits }) =>
