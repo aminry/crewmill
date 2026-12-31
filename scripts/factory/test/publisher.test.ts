@@ -460,10 +460,11 @@ import {
 } from '../setup/manifest.ts';
 import { missingProtection, preflight } from '../setup/publisher-preflight.ts';
 
-function fresh(onRead?: (path: string) => void) {
+function fresh(onRead?: (path: string) => void, type = 'Organization') {
   const f = fixture();
   const org = f.repo.split('/')[0]!;
-  const owner = { id: 91, login: org, type: 'Organization' };
+  const owner = { id: 91, login: org, type };
+  const viewer = { ...owner };
   const repository = {
     ...f.repository,
     owner,
@@ -490,7 +491,8 @@ function fresh(onRead?: (path: string) => void) {
   const appData = { ...app, owner: { ...owner }, pem: material };
   const install = {
     app_id: 42,
-    account: owner,
+    account: { ...owner },
+    target_type: type,
     id: 31,
     repository_selection: 'selected',
     suspended_at: null,
@@ -537,6 +539,7 @@ function fresh(onRead?: (path: string) => void) {
     const path = args.at(-1)!;
     onRead?.(path);
     function read() {
+      if (path === 'user') return viewer;
       if (path === 'repos/' + f.repo) return repository;
       if (path.endsWith('/commits/main') && state.moveTip)
         return { sha: passing };
@@ -639,6 +642,7 @@ function fresh(onRead?: (path: string) => void) {
     tree,
     material,
     cancel,
+    viewer,
     repository,
     state,
     stages,
@@ -653,6 +657,77 @@ function fresh(onRead?: (path: string) => void) {
     start,
   };
 }
+
+test.each(['User', 'Organization'])(
+  'registration and settings for %s',
+  async (type) => {
+    const reads: string[] = [];
+    const t = fresh((path) => reads.push(path), type);
+    const login = t.repository.owner.login;
+    const base =
+      'https://github.com' +
+      (type === 'User' ? '' : '/organizations/' + login) +
+      '/settings/apps/';
+    const html = manifestForm(
+      t.repository.owner,
+      'example-review',
+      'http://127.0.0.1:3000/return',
+      'once',
+    );
+    expect(html).toContain('action="' + base + 'new?state=once"');
+    expect(await t.start()).toBe(0);
+    expect(t.lines.join(' ')).toContain(base + t.appData.slug);
+    expect(
+      reads.includes('orgs/' + login + '/installations?per_page=100'),
+    ).toBe(type === 'Organization');
+    expect(t.writes).toHaveLength(2);
+  },
+);
+
+test.each(['collaborator', 'switch'])(
+  'refuse personal registration for %s',
+  async (reason) => {
+    const t = fresh(undefined, 'User');
+    if (reason === 'switch')
+      t.state.afterApproval = () => {
+        t.viewer.id++;
+      };
+    else t.viewer.id++;
+    expect(await t.start()).toBe(1);
+    expect(t.stages).toEqual([]);
+    expect(t.writes).toEqual([]);
+  },
+);
+
+test('a different browser account cannot supply the personal App', async () => {
+  const t = fresh(undefined, 'User');
+  t.appData.owner.id++;
+  expect(await t.start()).toBe(1);
+  expect(t.stages).toEqual(['registration']);
+  expect(t.writes).toEqual([]);
+});
+
+test.each(['User', 'Organization'])(
+  'bind App and installation to %s',
+  async (type) => {
+    for (const field of [
+      'owner type',
+      'account id',
+      'account type',
+      'target type',
+    ]) {
+      const t = fresh(undefined, type);
+      const other = type === 'User' ? 'Organization' : 'User';
+      if (field === 'owner type') t.appData.owner.type = other;
+      if (field === 'account id') t.install.account.id++;
+      if (field === 'account type') t.install.account.type = other;
+      if (field === 'target type') t.install.target_type = other;
+      expect(await t.start()).toBe(1);
+      expect(t.stages).toEqual(['registration']);
+      expect(t.writes).toEqual([]);
+    }
+  },
+);
 
 test('register once, verify after upload and resume read only', async () => {
   const t = fresh();
@@ -779,9 +854,11 @@ test('report every unprotected control and leave settings alone', () => {
   expect(JSON.stringify(review)).toBe(before);
 });
 
+const exampleOwner = { type: 'Organization', login: 'example', id: 91 };
+
 test('manifest disables user authorization and validates the exact callback', () => {
   const callback = 'http://127.0.0.1:4000/finish';
-  const form = manifestForm('example', 'example-review', callback, 'nonce');
+  const form = manifestForm(exampleOwner, 'example-review', callback, 'nonce');
   expect(form).toContain('request_oauth_on_install&quot;:false');
   expect(form).toContain('callback_urls&quot;:[]');
   expect(
@@ -799,7 +876,7 @@ test('manifest disables user authorization and validates the exact callback', ()
 
 test('loopback consumes one callback and closes before exchange', async () => {
   let replay = '';
-  const code = await register('example', 'example-review', (url) => {
+  const code = await register(exampleOwner, 'example-review', (url) => {
     void (async () => {
       const html = await (await fetch(url)).text();
       const state = html.match(/state=([a-f0-9]+)/)![1];
@@ -862,7 +939,7 @@ test('a settings exemption on the project wins even when a later class asks for 
 
 test('the owner registration form names only the intended grants', () => {
   const html = manifestForm(
-    'example',
+    exampleOwner,
     'example-review',
     'http://127.0.0.1:3000/return',
     'once',
@@ -956,7 +1033,7 @@ const beforeRegistration: [string, (t: Trial) => void][] = [
     },
   ],
   [
-    'personal account',
+    'collaborator on a personal account',
     (t) => {
       t.repository.owner.type = 'User';
     },
@@ -1121,7 +1198,7 @@ test('reject a foreign Host and retire the start link after one read', async () 
     show = resolve;
   });
   const pending = register(
-    'example',
+    exampleOwner,
     'example-review',
     show,
     controller.signal,
