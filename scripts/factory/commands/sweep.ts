@@ -117,10 +117,24 @@ export default {
     if (mode === 'off') return 0;
     const settings = await scratchSettings(installation, registry);
     const { pressurePass } = await import('../disk-sweep.ts');
-    const result = pressurePass(paths.root, 'scratch', deps, (options) =>
-      sweep({ ...deps, ...settings, ...options }),
-    );
-    return result === 'refused' ? 1 : 0;
+    const { join } = await import('node:path');
+    const { withLock, LockBusyError } = await import('../lock.ts');
+    try {
+      return withLock(
+        join(paths.root, 'scratch-pass.lock'),
+        () => {
+          const result = pressurePass(paths.root, 'scratch', deps, (options) =>
+            sweep({ ...deps, ...settings, ...options }),
+          );
+          return result === 'refused' ? 1 : 0;
+        },
+        { timeoutMs: 0 },
+      );
+    } catch (error) {
+      if (!(error instanceof LockBusyError)) throw error;
+      deps.out('scratch sweep already running');
+      return 0;
+    }
   },
 } satisfies Command;
 

@@ -50,7 +50,7 @@ import {
 } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { rootFault } from './scratch.ts';
-import { HANDOVER_DIR, SEAT_STATE } from './seat-state.ts';
+import { HANDOVER_DIR, SEAT_STATE, missingHandover } from './seat-state.ts';
 
 export const PASS_EVERY_MS = 24 * 60 * 60_000;
 export const UNCHANGED_MS = 24 * 60 * 60_000;
@@ -192,6 +192,11 @@ export function currentHandovers(program: string, root: string) {
   const initialized = lstatSync(join(root, SEAT_STATE), {
     throwIfNoEntry: false,
   });
+  if (
+    initialized &&
+    !lstatSync(join(root, HANDOVER_DIR), { throwIfNoEntry: false })
+  )
+    throw new Error(missingHandover);
   return (
     handoverText(join(program, HANDOVER_DIR)) +
     handoverText(join(root, HANDOVER_DIR), !initialized)
@@ -299,7 +304,9 @@ function gather(deps: SweepDeps): Evidence | string {
   let handovers: string;
   try {
     handovers = currentHandovers(deps.program, deps.paths.root);
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.message === missingHandover)
+      return 'the handovers could not be read: ' + missingHandover;
     return 'the handovers could not be read';
   }
   return {
@@ -481,7 +488,6 @@ export function sweep(deps: SweepDeps): SweepResult {
   const ownersChanged =
     JSON.stringify(ruleOwners ?? []) !== JSON.stringify(state.ruleOwners ?? []);
   const now = deps.now();
-  const started = Date.now();
   // A listing survives its wait in the rotation. A two-day outage clears
   // all listings, including the old single-timestamp format.
   const elapsed =
@@ -621,6 +627,7 @@ export function sweep(deps: SweepDeps): SweepResult {
           active: [...evidence.workdirs, ...evidence.worktrees],
         },
         ready,
+        betweenPasses ? 24 * 60_000 : 12 * 60_000,
       );
       if (unavailable)
         deps.out(
@@ -631,6 +638,7 @@ export function sweep(deps: SweepDeps): SweepResult {
     }
   }
   if (betweenPasses) return 'waiting';
+  const started = Date.now();
 
   const found: (Folder & { newest: number; size: Size })[] = [];
   const kept = new Map<string, string>();

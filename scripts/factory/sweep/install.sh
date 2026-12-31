@@ -38,8 +38,9 @@ fi
 runtime_text=$(runtime_tools "$factory_scripts" "$home")
 read -r -a runtime_commands <<<"$runtime_text"
 path=$(job_path sweep/install.sh node "${runtime_commands[@]}" git gh lsof python3)
-factory_job "$factory_scripts" install "$label" --every 3600 --log "$home/scratch-sweep.log" \
+wake=300
+factory_job "$factory_scripts" install "$label" --every "$wake" --log "$home/scratch-sweep.log" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
-  --env "FACTORY_PRODUCT_DIR=$home/product" --env "FACTORY_SWEEP=$mode" \
+  --env "FACTORY_PRODUCT_DIR=$home/product" --env "FACTORY_SWEEP=$mode" --env "FACTORY_SWEEP_WAKE=$wake" \
   -- /bin/bash "$app/scripts/factory/sweep/tick.sh"
 echo "the scratch sweep: $mode ($label, log $home/scratch-sweep.log)"

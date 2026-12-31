@@ -214,6 +214,8 @@ test('the installed dry sweep tick resolves gh with only its job environment', (
     (m) => m[1] + '=' + m[2],
   );
   expect(fields).toContain('FACTORY_SWEEP=dry');
+  expect(fields).toContain('FACTORY_SWEEP_WAKE=300');
+  expect(xml).toMatch(/<key>StartInterval<\/key>\s*<integer>300<\/integer>/);
   // Use the installed shell entry point and exercise tool lookup at the CLI
   // boundary without querying a real repository or running a live sweep.
   writeFileSync(
@@ -221,6 +223,10 @@ test('the installed dry sweep tick resolves gh with only its job environment', (
     `import {execFileSync} from 'node:child_process';
 if(process.argv[2]!=='sweep'||process.env.FACTORY_SWEEP!=='dry')process.exit(2);
 execFileSync('gh',['api','rate_limit'],{stdio:'inherit'});`,
+  );
+  writeFileSync(
+    join(env.FACTORY_HOME, 'product', 'tempfile.py'),
+    "raise RuntimeError('unexpected checkout import')",
   );
   const tick = execFileSync(
     '/usr/bin/env',
@@ -233,4 +239,161 @@ execFileSync('gh',['api','rate_limit'],{stdio:'inherit'});`,
     { encoding: 'utf8' },
   );
   expect(tick.trim()).toBe('isolated-gh');
+  const stamp = join(env.FACTORY_HOME, 'scratch-sweep.start');
+  const wake = () =>
+    execFileSync(
+      '/usr/bin/env',
+      [
+        '-i',
+        ...fields,
+        '/bin/bash',
+        join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh'),
+      ],
+      { encoding: 'utf8' },
+    ).trim();
+  const started = readFileSync(stamp, 'utf8');
+  // Even an expired timestamp cannot bypass another running pass.
+  writeFileSync(stamp, '0\n');
+  expect(
+    execFileSync(
+      'python3',
+      [
+        '-I',
+        '-c',
+        `
+import fcntl, subprocess, sys
+with open(sys.argv[1] + '.lock', 'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    subprocess.run(sys.argv[2:], check=True)
+`,
+        stamp,
+        '/usr/bin/env',
+        '-i',
+        ...fields,
+        '/bin/bash',
+        join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh'),
+      ],
+      { encoding: 'utf8' },
+    ),
+  ).toBe('');
+  expect(readFileSync(stamp, 'utf8')).toBe('0\n');
+  writeFileSync(stamp, started);
+  expect(wake()).toBe('');
+  expect(readFileSync(stamp, 'utf8')).toBe(started);
+  for (const value of [
+    'bad',
+    String(Math.floor(Date.now() / 1000) + 600),
+    String(Math.floor(Date.now() / 1000) - 3600),
+  ]) {
+    writeFileSync(stamp, value + ' 0\n');
+    expect(wake()).toBe('isolated-gh');
+  }
+  // Scheduler health follows real passes only. A later successful wake clears the refusal.
+  const failed = Math.floor(Date.now() / 1000) + ' 1\n';
+  writeFileSync(stamp, failed);
+  const skippedWake = () =>
+    spawnSync(
+      '/usr/bin/env',
+      [
+        '-i',
+        ...fields,
+        '/bin/bash',
+        join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh'),
+      ],
+      { encoding: 'utf8' },
+    );
+  const skipped = skippedWake();
+  expect([skipped.status, skipped.stdout, skipped.stderr]).toEqual([1, '', '']);
+  const pending = Math.floor(Date.now() / 1000) + ' pending\n';
+  writeFileSync(stamp, pending);
+  expect(skippedWake().status).toBe(1);
+  expect(readFileSync(stamp, 'utf8')).toBe(pending);
+  writeFileSync(stamp, '1 1\n');
+  expect(wake()).toBe('isolated-gh');
+  expect(wake()).toBe('');
+  // Use the real wrapper and priority tools. Only shorten the timeout in
+  // the fixture copy. Keep both the CLI and its helper alive until stopped.
+  const tickFile = join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh');
+  const entry = join(env.FACTORY_HOME, 'app/scripts/factory/factory.ts');
+  writeFileSync(
+    entry,
+    `
+import {spawn} from 'node:child_process';
+import {writeFileSync} from 'node:fs';
+const child = spawn(process.execPath, ['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
+writeFileSync(process.env.FACTORY_HOME+'/pids',process.pid+' '+child.pid);
+setInterval(()=>{},1000);
+`,
+  );
+  for (const mode of ['stop', 'timeout']) {
+    if (mode === 'timeout') {
+      const source = readFileSync(tickFile, 'utf8');
+      expect(source).toContain('job.wait(timeout=29 * 60)');
+      writeFileSync(
+        tickFile,
+        source.replace('job.wait(timeout=29 * 60)', 'job.wait(timeout=3)'),
+      );
+    }
+    writeFileSync(stamp, '0\n');
+    const result = spawnSync(
+      'python3',
+      [
+        '-I',
+        '-c',
+        `
+import os, signal, subprocess, sys, time
+home, mode = sys.argv[1:3]
+path = os.path.join(home, "pids")
+if os.path.exists(path):
+    os.unlink(path)
+parent = subprocess.Popen(sys.argv[3:])
+try:
+    for _ in range(500):
+        if os.path.isfile(path) and os.path.getsize(path):
+            break
+        time.sleep(.02)
+    with open(path) as f:
+        pids = list(map(int, f.read().split()))
+    assert len(pids) == 2
+    if mode == 'stop':
+        parent.terminate()
+    assert parent.wait(timeout=10) == (143 if mode == 'stop' else 124)
+    for pid in pids:
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+                state = subprocess.run(['ps','-p',str(pid),'-o','stat='],capture_output=True,text=True)
+                if state.stdout.strip().startswith('Z'):
+                    break
+            except ProcessLookupError:
+                break
+            time.sleep(.02)
+        else:
+            raise AssertionError("sweep process survived")
+finally:
+    if parent.poll() is None:
+        parent.terminate()
+        parent.wait(timeout=10)
+`,
+        env.FACTORY_HOME,
+        mode,
+        '/usr/bin/env',
+        '-i',
+        ...fields,
+        '/bin/bash',
+        tickFile,
+      ],
+      { encoding: 'utf8', timeout: 30000 },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const exit = mode === 'stop' ? 143 : 124;
+    expect(
+      readFileSync(stamp, 'utf8')
+        .trimEnd()
+        .endsWith(' ' + exit),
+    ).toBe(true);
+    expect(skippedWake().status).toBe(exit);
+    if (mode === 'timeout')
+      expect(result.stderr).toContain('29 minute pass limit reached');
+  }
 });
