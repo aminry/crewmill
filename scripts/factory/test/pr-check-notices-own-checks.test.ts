@@ -1,3 +1,5 @@
+import { factoryPaths } from '../log.ts';
+import { readFileSync } from 'node:fs';
 // Check notices of a project whose CI is its own workflow (issue 204): the
 // pass read only a `draft-checks.yml` workflow in a project's repository, and
 // Factory CI's jobs in a repository the factory merge job lands, so a project
@@ -67,6 +69,7 @@ function fixture(
 ) {
   const repo = project.PRODUCT.repo;
   const root = testTempDir('pr-check-own-');
+  const tickCreated = new Date(Date.now() - 180000).toISOString();
   const stateFile = join(root, 'notices.json');
   const told: string[] = [];
   const output: string[] = [];
@@ -113,6 +116,35 @@ function fixture(
         ? answer([])
         : { stdout: '', stderr: `unexpected call ${path}`, code: 1 };
     const at = path.slice(`repos/${repo}/`.length);
+    if (at === 'actions/jobs/543')
+      return answer({
+        id: 543,
+        name: project.PRODUCT.queueChecks[0],
+        run_id: 68,
+        conclusion: 'failure',
+        started_at: new Date(Date.now() - 60000).toISOString(),
+        steps: [{ name: 'Test', conclusion: 'failure' }],
+      });
+    if (at === 'actions/runs/68')
+      return answer({
+        created_at: tickCreated,
+        run_started_at: new Date(Date.now() - 75000).toISOString(),
+      });
+    if (at.startsWith('check-runs/543/annotations'))
+      return answer([
+        { annotation_level: 'failure', message: 'Out of memory' },
+      ]);
+    if (at.startsWith('commits?sha=')) {
+      const query = new URLSearchParams(at.split('?')[1]);
+      if (query.get('until') !== tickCreated) throw new Error('wrong boundary');
+      return answer([
+        { sha: 'f'.repeat(40), commit: { committer: { date: tickCreated } } },
+      ]);
+    }
+    if (at === 'pulls/' + number + '/files?per_page=100')
+      return answer([{ filename: 'src/action.ts' }]);
+    if (at === 'pulls/' + number + '/commits?per_page=100')
+      return answer([{ sha: head }]);
     if (at.startsWith('pulls?state=open&')) return answer(openPulls);
     const current = openPulls.find((pr) => at === `pulls/${pr.number}`);
     if (current) return answer(current);
@@ -174,8 +206,9 @@ function fixture(
     return { stdout: '', stderr: `unexpected call ${path}`, code: 1 };
   });
   const rule = vi.fn(() => true);
-  const tick = () =>
+  const tick = (paths?: ReturnType<typeof factoryPaths>) =>
     notices.prCheckNotices({
+      paths,
       budgetRulings: rule,
       run,
       stateFile,
@@ -310,6 +343,21 @@ describe("the example project's file, whose repository has no Draft workflow", (
     expect(told).toHaveLength(1);
   });
 
+  test('a required check instead of a workflow reads the creation of the job run even when it waited past a landing', () => {
+    const { github, tick, reads, root } = fixture(
+      exampleNotices,
+      exampleProject,
+    );
+    github.checkRuns = [
+      ...allGreen().slice(1),
+      checkRun(543, checks[0]!, 'failure'),
+    ];
+    expect(tick(factoryPaths({ FACTORY_HOME: root }))).toBe(true);
+    expect(reads).toContain('repos/' + repo + '/actions/runs/68');
+    expect(readFileSync(join(root, 'shared-checks.json'), 'utf8')).toContain(
+      'f'.repeat(40),
+    );
+  });
   test("a failed check is told red with its run, and the rerun's green after it", () => {
     const { github, tick, told } = fixture(exampleNotices, exampleProject);
     const [first] = checks;

@@ -6,6 +6,7 @@ import { testTempDir } from '../../testing/temp-dir.ts';
 import { FLEET_WATCHDOG_STATE } from '../fleet-watchdog.ts';
 import { REVIEW_TIER_RULE } from '../review-tier-cache.ts';
 import { FACTORY, FACTORY_CI, PRODUCT, REVIEW_POLICY } from '../project.ts';
+import { factoryPaths } from '../log.ts';
 import { prCheckNotices } from '../pr-check-notices.ts';
 import type { Runner } from '../runner.ts';
 
@@ -190,6 +191,17 @@ function fixture() {
       return answer(
         Array.from({ length: 100 }, () => ({ filename: 'docs/exempt.md' })),
       );
+    if (repoPath.startsWith('commits?sha='))
+      return answer([
+        {
+          sha: baseHead,
+          commit: { committer: { date: '2020-01-01T00:00:00Z' } },
+        },
+      ]);
+    if (repoPath === 'pulls/' + event.number + '/commits?per_page=100')
+      return answer([{ sha: event.head }]);
+    if (repoPath === 'pulls/' + event.number + '/files?per_page=100')
+      return answer(event.files);
     if (repoPath === `pulls/${event.number}/files?per_page=100&page=1`)
       return answer(event.files);
     if (repoPath.startsWith(`commits/${event.head}/check-runs?`)) {
@@ -251,6 +263,7 @@ function fixture() {
         path: `.github/workflows/${event.workflow}`,
         status: event.status,
         conclusion: event.conclusion,
+        created_at: new Date(Date.now() - 120000).toISOString(),
         run_attempt: event.attempt,
         event: 'pull_request',
         head_sha: event.runHead,
@@ -374,6 +387,33 @@ test('each recorded draft run delivers one green note to its marked owner', () =
   expect(notices).toEqual(incidents.map(greenMessage));
 });
 
+test('a failed required job saves only its fingerprint and still delivers the ordinary failure', () => {
+  const { events, deps, notices } = fixture();
+  events[0]!.open = false;
+  const factory = events[1]!;
+  factory.baseRef = FACTORY.base;
+  factory.conclusion = 'failure';
+  // The fixture's job list is shared with the recorded green incidents.
+  factory.jobs = structuredClone(factory.jobs);
+  const job = factory.jobs[0]!;
+  job.conclusion = 'failure';
+  job.started_at = new Date(Date.now() - 60000).toISOString();
+  job.completed_at = new Date().toISOString();
+  job.steps = [{ name: 'Compile', conclusion: 'failure' }];
+  job.id = 704;
+  factory.annotations[704] = [
+    { annotation_level: 'failure', message: 'Out of memory' },
+  ];
+  const paths = factoryPaths({ FACTORY_HOME: dirname(deps.stateFile) });
+  expect(prCheckNotices({ ...deps, paths })).toBe(true);
+  expect(notices.some(([, message]) => message.includes(job.name))).toBe(true);
+  const persisted = readFileSync(
+    join(paths.root, 'shared-checks.json'),
+    'utf8',
+  );
+  expect(persisted).toContain('out-of-memory');
+  expect(persisted).not.toContain('Out of memory');
+});
 test('a failing factory job reaches only the owner of the current head', () => {
   const { events, notices, tick } = fixture();
   events[0]!.open = false;
