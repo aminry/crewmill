@@ -89,13 +89,10 @@ function release(
       downloads(item.path);
       return false;
     }
-    for (const clone of item.clones ?? [])
-      for (const oid of clone.commits) proof.check(clone.repository, oid);
     return true;
   });
   if (Date.now() >= deadline && candidates.length) return candidates[0]!.path;
-  proof.resolve();
-  proof.persist();
+  proof.resolveReviews(candidates);
   for (const item of candidates) {
     if (Date.now() >= deadline) return item.path;
     const name = basename(item.path);
