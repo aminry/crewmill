@@ -454,6 +454,47 @@ test('the owner turns second sessions down or off by command (issue 4838)', () =
   expect(f.run(['status']).stdout).toContain('at most 0 seats');
 });
 
+test('accepts neon first in desk modelRoutes and still refuses unreviewed routes for the desk', () => {
+  const f = fixture();
+  expect(JSON.parse(f.run(['config', 'show']).stdout).modelRoutes.lead).toEqual(
+    ['antigravity-opus', 'opus', 'astra', 'neon'],
+  );
+
+  const applied = f.apply({
+    modelRoutes: { lead: ['neon', 'antigravity-opus', 'opus', 'astra'] },
+  });
+  expect([applied.status, applied.stdout, applied.stderr]).toEqual([
+    0,
+    'Recorded operating settings for the next tick\n',
+    '',
+  ]);
+  expect(JSON.parse(f.run(['config', 'show']).stdout).modelRoutes.lead).toEqual(
+    ['neon', 'antigravity-opus', 'opus', 'astra'],
+  );
+
+  const refused = f.apply({ modelRoutes: { lead: ['sonnet'] } });
+  expect(refused.status).toBe(2);
+  expect(refused.stdout).toContain('outside the role');
+  expect(JSON.parse(f.run(['config', 'show']).stdout).modelRoutes.lead).toEqual(
+    ['neon', 'antigravity-opus', 'opus', 'astra'],
+  );
+
+  const withNeon = baseProjectYaml().replace(
+    '  desk: lead\n',
+    '  desk: lead\n  modelRoutes:\n    lead: [neon, opus]\n',
+  );
+  expect(loadProjectFile(checkoutFor(withNeon)).task.modelRoutes).toEqual({
+    lead: ['neon', 'opus'],
+  });
+  const withSonnet = baseProjectYaml().replace(
+    '  desk: lead\n',
+    '  desk: lead\n  modelRoutes:\n    lead: [sonnet]\n',
+  );
+  expect(() => loadProjectFile(checkoutFor(withSonnet))).toThrow(
+    'outside the role',
+  );
+});
+
 test('the CLI fixture stays isolated when its caller is a lead session', () => {
   const f = fixture({
     ...process.env,
