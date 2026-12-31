@@ -59,10 +59,20 @@ export function ensure(
   if (!ok) throw new PublisherRefusal(message);
 }
 
-type Answer = {
+export type PublisherOwner = { type: string; login: string; id: number };
+
+export function sameOwner(actual: PublisherOwner, expected: PublisherOwner) {
+  return (
+    actual.id === expected.id &&
+    actual.type === expected.type &&
+    actual.login === expected.login
+  );
+}
+
+type Answer = PublisherOwner & {
   full_name: string;
   default_branch: string;
-  owner: { type: string; login: string; id: number };
+  owner: PublisherOwner;
   permissions: { admin: boolean };
   id: number;
   sha: string;
@@ -96,13 +106,22 @@ export function preflight(
   ensure(
     repository.full_name === repo &&
       repository.default_branch === 'main' &&
-      repository.owner.type === 'Organization' &&
+      (repository.owner.type === 'Organization' ||
+        repository.owner.type === 'User') &&
       repository.owner.login === repo.split('/')[0] &&
       repository.permissions.admin === true &&
       Number.isSafeInteger(repository.id) &&
-      Number.isSafeInteger(repository.owner.id),
-    'Expected the approved organization repository, main and admin access.',
+      Number.isSafeInteger(repository.owner.id) &&
+      repository.owner.id > 0,
+    'Expected the approved repository, main and admin access.',
   );
+  const { login, type, id } = repository.owner;
+  const owner = { login, type, id };
+  if (type === 'User')
+    ensure(
+      sameOwner(readApi(run, 'user'), owner),
+      'Sign in to GitHub CLI as the personal repository owner. Collaborators cannot register this App.',
+    );
   const sha = get('commits/main').sha;
   ensure(typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha));
   function file(path: string) {
@@ -164,7 +183,7 @@ export function preflight(
   ensure(
     finalRepo.id === repository.id &&
       finalRepo.full_name === repo &&
-      finalRepo.owner.id === repository.owner.id &&
+      sameOwner(finalRepo.owner, owner) &&
       finalRepo.default_branch === 'main',
   );
   const env = 'environments/review-gates';
@@ -181,28 +200,34 @@ export function preflight(
       ),
     'Environment already configured. Run the publisher doctor or repair manually.',
   );
-  const org = repository.owner.login;
-  const installs = readApi(run, 'orgs/' + org + '/installations?per_page=100');
-  ensure(
-    installs.total_count === installs.installations.length &&
-      installs.installations.every(
-        (app: { app_slug: string; app_id: number }) =>
-          typeof app.app_slug === 'string' &&
-          (app.app_slug !== gate.app.slug ||
-            (app.app_id === installed && installed !== undefined)),
-      ),
-  );
-  if (installed !== undefined)
-    ensure(
-      installs.installations.some(
-        (item) => item.app_id === installed && item.app_slug === gate.app.slug,
-      ),
+  // GET /user/installations requires an App user token. For personal
+  // accounts the new App's JWT proves the installation before upload.
+  if (type === 'Organization') {
+    const installs = readApi(
+      run,
+      'orgs/' + login + '/installations?per_page=100',
     );
+    ensure(
+      installs.total_count === installs.installations.length &&
+        installs.installations.every(
+          (app: { app_slug: string; app_id: number }) =>
+            typeof app.app_slug === 'string' &&
+            (app.app_slug !== gate.app.slug ||
+              (app.app_id === installed && installed !== undefined)),
+        ),
+    );
+    if (installed !== undefined)
+      ensure(
+        installs.installations.some(
+          (item) =>
+            item.app_id === installed && item.app_slug === gate.app.slug,
+        ),
+      );
+  }
   ensure(get('commits/main').sha === sha, 'Main moved during preflight.');
   return {
     repo,
-    org,
-    owner: repository.owner.id,
+    owner,
     id: repository.id,
     sha,
     slug: gate.app.slug,

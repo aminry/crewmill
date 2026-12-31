@@ -1,3 +1,4 @@
+import type { PublisherOwner } from './publisher-preflight.ts';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 
@@ -36,15 +37,21 @@ export function verifySettings(data: Record<string, unknown>) {
 
 const nonce = () => randomBytes(32).toString('hex');
 
+export function appSettings(owner: PublisherOwner) {
+  const prefix =
+    owner.type === 'Organization' ? '/organizations/' + owner.login : '';
+  return 'https://github.com' + prefix + '/settings/apps/';
+}
+
 export function manifestForm(
-  org: string,
+  owner: PublisherOwner,
   slug: string,
   callback: string,
   state: string,
 ) {
   const manifest = {
     name: slug,
-    url: 'https://github.com/' + org,
+    url: 'https://github.com/' + owner.login,
     redirect_url: callback,
     public: false,
     hook_attributes: { active: false, url: 'https://unused.invalid/' },
@@ -54,14 +61,10 @@ export function manifestForm(
     default_permissions: { checks: 'write', metadata: 'read' },
     default_events: [],
   };
-  const action =
-    'https://github.com/organizations/' +
-    org +
-    '/settings/apps/new?state=' +
-    state;
+  const action = appSettings(owner) + 'new?state=' + state;
   return `<!doctype html><title>Review gates</title><form method="post" action="${action}">
 <input type="hidden" name="manifest" value="${JSON.stringify(manifest).replaceAll('"', '&quot;')}">
-<button>Register ${slug} for ${org}</button></form>`;
+<button>Register ${slug} for ${owner.login}</button></form>`;
 }
 
 export function callbackCode(
@@ -84,7 +87,7 @@ export function callbackCode(
 
 // One listener per terminal approval. Retire it before exchanging even on refusal.
 export async function register(
-  org: string,
+  owner: PublisherOwner,
   slug: string,
   show: (url: string) => void,
   signal?: AbortSignal,
@@ -121,7 +124,7 @@ export async function register(
           if (req.method === 'GET' && req.headers.host === host && !used) {
             if (!opened && req.url === start) {
               opened = true;
-              res.end(manifestForm(org, slug, origin + path, state));
+              res.end(manifestForm(owner, slug, origin + path, state));
               return;
             }
             if (opened && req.url?.startsWith(path + '?')) {

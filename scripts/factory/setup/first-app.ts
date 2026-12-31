@@ -4,11 +4,12 @@ import { createSign } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Runner } from '../runner.ts';
 import { publisherProblem } from './publisher.ts';
-import { register, convert, verifySettings } from './manifest.ts';
+import { register, convert, verifySettings, appSettings } from './manifest.ts';
 import {
   PublisherRefusal,
   ensure,
   preflight,
+  sameOwner,
   readApi,
 } from './publisher-preflight.ts';
 
@@ -70,8 +71,7 @@ export function identity(app: App, plan: Plan) {
     Number.isSafeInteger(app.id) &&
       app.id > 0 &&
       app.slug === plan.slug &&
-      app.owner.id === plan.owner &&
-      app.owner.login === plan.org &&
+      sameOwner(app.owner, plan.owner) &&
       minimal(app.permissions, app.events),
     'App identity, permissions or subscriptions differ from approval.',
   );
@@ -95,7 +95,8 @@ export async function installation(
   const install = installs[0];
   ensure(
     install.app_id === app.id &&
-      install.account.id === plan.owner &&
+      sameOwner(install.account, plan.owner) &&
+      install.target_type === plan.owner.type &&
       install.repository_selection === 'selected' &&
       install.suspended_at === null &&
       Number.isSafeInteger(install.id) &&
@@ -247,13 +248,9 @@ export async function firstApp(
     const plan = preflight(run, repo);
     ensure(plan.placeholder === 1, 'Existing App pin. Repair manually.');
     const env = 'repos/' + repo + '/environments/review-gates';
-    const settings =
-      'https://github.com/organizations/' +
-      plan.org +
-      '/settings/apps/' +
-      plan.slug;
+    const settings = appSettings(plan.owner) + plan.slug;
     out(
-      `Review main ${plan.sha}. Private ${plan.slug} for ${plan.org} (${plan.owner}), Checks write and Metadata read only. Install only on ${repo} (${plan.id}). Create review-gates secret REVIEW_GATES_APP_KEY and variable REVIEW_GATES_APP_ID.`,
+      `Review main ${plan.sha}. Private ${plan.slug} for ${plan.owner.type} ${plan.owner.login} (${plan.owner.id}), Checks write and Metadata read only. Install only on ${repo} (${plan.id}). Create review-gates secret REVIEW_GATES_APP_KEY and variable REVIEW_GATES_APP_ID.`,
     );
     ensure(
       (await ask(
@@ -277,7 +274,7 @@ export async function firstApp(
     step = 'manifest registration or conversion';
     app = await flow.convert(
       await flow.register(
-        plan.org,
+        plan.owner,
         plan.slug,
         (url) =>
           out(
@@ -390,7 +387,7 @@ export async function firstApp(
       final.placeholder === app.id &&
         final.slug === plan.slug &&
         final.id === plan.id &&
-        final.owner === plan.owner,
+        sameOwner(final.owner, plan.owner),
       'Project App pin, owner or repository changed.',
     );
     ensure(
