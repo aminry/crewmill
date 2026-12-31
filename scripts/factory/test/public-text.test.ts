@@ -255,6 +255,20 @@ test('reads the target and the write from the arguments', () => {
 });
 
 test.each([
+  [['api', 'graphql', '-f', 'query=query { viewer { login } }'], false],
+  [['api', 'graphql', '--raw-field=query={viewer{login}}'], false],
+  [['api', 'graphql', '-F', 'query=@file'], true],
+  [['api', 'graphql', '-XGET', '-f', 'query=mutation { change }'], true],
+  [['api', 'graphql', '-f', 'query=subscription { events }'], true],
+  [['api', 'graphql', '-f', 'query=fragment F on User { id }'], true],
+  [['api', 'graphql', '-f', 'query=query Q { x } # mutation M { y }'], false],
+  [['api', 'graphql', '--input=-'], true],
+  [['api', 'graphql', '-f', 'query=query { x } mutation M { y }'], true],
+  [['api', 'graphql', '-f', 'query=query A{x} query B{y}'], true],
+  [['api', 'graphql', '-f', 'query=query { x'], true],
+  [['api', 'graphql', '-f', 'query={x}', '-f', 'query=mutation{y}'], true],
+  [['api', 'graphql', '-f', 'query={x}', '--input=payload'], true],
+  [['api', 'repos/o/r/issues', '-f', 'query={x}'], true],
   [['api', '-XPOST', 'repos/o/r/labels'], true],
   [['api', '-X=POST', 'repos/o/r/labels'], true],
   [['api', '-X', 'GET', 'repos/o/r', '-X', 'DELETE'], true],

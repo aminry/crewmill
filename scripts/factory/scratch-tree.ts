@@ -128,7 +128,9 @@ export function walk(
         return { keep: 'changed during inspection' };
       // Compare only the directories seen in both passes. A package's
       // descendants still pass every check above and below on the final walk.
-      if (!listing || (found.isDirectory() && !deferredPackage))
+      // Compare checkout roots in both readings. Only the final walk visits
+      // their working trees, checking every timestamp against the start.
+      if (!listing || (found.isDirectory() && !deferredPackage && !inside))
         newest = Math.max(newest, changed);
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
@@ -196,6 +198,9 @@ export function walk(
               if (keep) return { keep };
             }
           }
+          // Defer the checkout contents, including hidden checkouts. A
+          // nested clone found on the full walk makes the evidence differ.
+          if (shortlist && tracked && name.toLowerCase() !== '.git') continue;
           // A bare store has no checkout whose files and refs we can prove.
           if (
             name === 'HEAD' &&
