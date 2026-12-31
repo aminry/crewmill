@@ -685,8 +685,8 @@ The denominator is the landed product pull requests as `crewmill cost reviews` c
 ### Recover transcript totals
 
 Run `crewmill cost recover <first> <last>` for two inclusive UTC dates covering at most 31 days.
-The preview counts sessions and missing session-days with readable transcript usage.
-Repeat with `--write` to append one `recovered` entry to `cost-snapshots.jsonl`.
+The preview counts sessions and missing session-days with readable transcript usage, plus finished reviews in that window whose missing `cost` can be backfilled from retained transcripts, standalone records or cost snapshots.
+Repeat with `--write` to append one `recovered` entry to `cost-snapshots.jsonl` and backfill missing `cost` fields on matching live and archived review rows.
 The entry contains transcript totals only and leaves existing readings and daily files in place.
 Run the preview again to check for omissions.
 A running session absent from the store, or a running team's records unchanged across two polls, raises one lead incident until a successful reading clears it.
@@ -700,7 +700,7 @@ It reads only existing records and collects nothing: the task runner's `task-cos
 A task is an issue's finished builder sessions together (a resumed task has two), counted in the window by when the last one finished; an issue a live session still claims is left out and named.
 Its pull requests are those whose owner marker names one of its sessions, else those that close its issue, else (when it has none) those that name it, and each pull request counts for one task only.
 A review round is the gate's verdict number on the pull request (`r1` is the first); a round the lead allowed with `--extra-round` is marked `extra`.
-A missing record (a builder session whose cost was never read, a review session with no cost, such as a Codex one, or no claim by the task's sessions in the log) is listed under Incomplete and left out of the dollars, so the task shows what is known; the median is of complete tasks only.
+A missing record (a builder session whose cost was never read, a review session with no cost, such as an unpriced model, or no claim by the task's sessions in the log) is listed under Incomplete and left out of the dollars, so the task shows what is known; the median is of complete tasks only.
 The task runner's record keeps only the newest 100 finished sessions and those of the last seven days, so once it has pruned, a window that starts before its oldest session says it is not fully covered and from when tasks may be missing.
 A cost record that does not read is said at the top of the report, so it never looks like a quiet window.
 A task whose issue the log shows claimed, before its first known session and the record's oldest, by a session the record no longer holds is marked incomplete too: that is a pruned earlier session of the task (a claim from before a pull request of the issue landed is an earlier attempt's and is not counted).
@@ -3087,7 +3087,10 @@ If checkout proof fails, the job can still prune idle downloads directly under t
 The armed hourly scratch sweep retries finished reviews separately from its daily listing, without the quiet day or listing delay.
 It rotates through the eligible folders once, starting another batch of up to 384 after each eight-second shortlist for up to 24 minutes.
 When the daily rotation also needs work, the finished review budget is 12 minutes so the daily queue and size report get their own time.
-Local full inspections at retirement and recheck each get 30 seconds.
+Local full inspections at retirement and recheck each get up to 2 minutes within the budget of their pass.
+Each batch asks GitHub about up to 96 commits per request and at most 48 requests, so a full clone with thousands of tracking tips can finish in one pass.
+A low quota or an unusable reply ends the requests, and the next pass resumes at the saved position.
+The archived session history is read once at the start of the review pass, and every removal reads the current sessions, processes and open files again.
 Retirement shares 90 seconds across a dispatch pass and logs how many folders await the hourly sweep when that time runs out.
 The scheduler wakes every five minutes and starts a pass when an hour has elapsed since the previous start.
 The scheduled pass has a 29-minute limit including daily work.

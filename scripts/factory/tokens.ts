@@ -36,7 +36,7 @@ import {
   createSessionStore,
   type SessionRecord,
 } from './runtime/standalone/store.ts';
-import { installationAgents } from './paseo-records.ts';
+import { hasPaseoStore, installationAgents } from './paseo-records.ts';
 import {
   agentRecord,
   agentRecords,
@@ -318,9 +318,8 @@ function claudeFiles(
   record: Record<string, unknown>,
   projectsDir: string,
 ): string[] | null {
-  const sessionId = (record.persistence as { sessionId?: unknown } | null)
-    ?.sessionId;
-  if (typeof sessionId !== 'string' || !UUID.test(sessionId)) return null;
+  const sessionId = harnessSession(record);
+  if (!sessionId) return null;
   const main = claudeTranscriptPath(sessionId, record.cwd, projectsDir);
   if (!main) return null;
   const files = [main];
@@ -791,7 +790,7 @@ function sessionUsageReader(dirs: ContextDirs) {
       const files = claudeFiles(record, dirs.projectsDir);
       return files
         ? readUsage(
-            files.filter((file) => modifiedSince(file, from)),
+            days ? files.filter((file) => modifiedSince(file, from)) : files,
             days,
           )
         : null;
@@ -802,7 +801,7 @@ function sessionUsageReader(dirs: ContextDirs) {
       const files = codex(from, session);
       return files
         ? readCodexUsage(
-            files.filter((file) => modifiedSince(file, from)),
+            days ? files.filter((file) => modifiedSince(file, from)) : files,
             days,
           )
         : null;
@@ -811,7 +810,7 @@ function sessionUsageReader(dirs: ContextDirs) {
       const files = antigravity(from, session);
       return files
         ? readAntigravityUsage(
-            files.filter((file) => writtenSince(file, from)),
+            days ? files.filter((file) => writtenSince(file, from)) : files,
             days,
           )
         : null;
@@ -887,6 +886,229 @@ function standaloneRecords(home: string | undefined): SessionRecord[] {
 
 /** Why a standalone session that ran turns has no tokens: its turns predate their recording, reported none, or the record's are not whole. */
 export const STANDALONE_MISSING = 'no readable token counts in its turns';
+
+export type SessionCostResult =
+  | {
+      status: 'ok';
+      amount: number;
+      provider: string;
+      /** True when priced from local transcripts at list price for a non-Claude Paseo session. */
+      estimated: boolean;
+      model?: string;
+      created?: string;
+      unpriced: number;
+    }
+  | {
+      status: 'unavailable';
+      reason: string;
+      /** True when a flushing transcript, WAL, or finishing turn may still supply the cost on a later retry. */
+      retryable: boolean;
+    };
+
+const SAFE_REASON = (value: string) =>
+  value
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+
+const ONE_TOKEN: RequestTokens = {
+  input: 1,
+  write5m: 0,
+  write1h: 0,
+  read: 0,
+  output: 0,
+};
+
+/**
+ * Read one session's lifetime cost from the standalone session store or Paseo's
+ * stored record and provider transcript/rollout/conversation database.
+ * Distinguishes retryable flush races from permanently unpriced or unsupported
+ * sessions so callers can retry safely without leaking slots.
+ */
+export function sessionCostReader(dirs: ContextDirs, team: string) {
+  const read = sessionUsageReader(dirs);
+  const standalone = dirs.standaloneHome
+    ? createSessionStore({ home: dirs.standaloneHome })
+    : null;
+  return (id: string, createdMs?: number): SessionCostResult => {
+    if (!UUID.test(id))
+      return {
+        status: 'unavailable',
+        reason: 'invalid-session',
+        retryable: false,
+      };
+    if (standalone?.exists(id)) {
+      let own: SessionRecord;
+      try {
+        own = standalone.read(id);
+      } catch {
+        return {
+          status: 'unavailable',
+          reason: 'session-unreadable',
+          retryable: true,
+        };
+      }
+      if (own.labels.team !== team)
+        return {
+          status: 'unavailable',
+          reason: 'team-mismatch',
+          retryable: false,
+        };
+      const model = own.entry.model;
+      const days = Object.values(standaloneUsage(own, null));
+      const usage = days.length ? days.reduce(addUsage, emptyUsage()) : null;
+      if (usage && usage.unpriced > 0)
+        return {
+          status: 'unavailable',
+          reason: 'unpriced-model',
+          retryable: false,
+        };
+      if (
+        typeof own.costUsd === 'number' &&
+        Number.isFinite(own.costUsd) &&
+        own.costUsd > 0
+      )
+        return {
+          status: 'ok',
+          amount: Math.round(own.costUsd * 1e6) / 1e6,
+          provider: own.entry.provider,
+          estimated: false,
+          ...(model ? { model } : {}),
+          created: own.createdAt,
+          unpriced: 0,
+        };
+      if (usage && usage.dollars > 0)
+        return {
+          status: 'ok',
+          amount: Math.round(usage.dollars * 1e6) / 1e6,
+          provider: own.entry.provider,
+          estimated: false,
+          ...(model ? { model } : {}),
+          created: own.createdAt,
+          unpriced: 0,
+        };
+      if (own.turn || own.turns === 0)
+        return {
+          status: 'unavailable',
+          reason: 'turn-in-progress',
+          retryable: true,
+        };
+      const endedDay = (own.lastTurn?.endedAt ?? own.lastActivityAt).slice(
+        0,
+        10,
+      );
+      if (
+        model &&
+        isUtcDay(endedDay) &&
+        standardListPrice(model, ONE_TOKEN, endedDay) === null
+      )
+        return {
+          status: 'unavailable',
+          reason: 'unpriced-model',
+          retryable: false,
+        };
+      return {
+        status: 'unavailable',
+        reason: 'no-usage-recorded',
+        retryable: true,
+      };
+    }
+    const dir = installationAgents(dirs.agentsDir, dirs.standaloneHome);
+    if (!dir || !hasPaseoStore(dir))
+      return {
+        status: 'unavailable',
+        reason: 'store-unavailable',
+        retryable: false,
+      };
+    let record: Record<string, unknown> | null;
+    try {
+      record = agentRecord(id, dir);
+    } catch {
+      return {
+        status: 'unavailable',
+        reason: 'store-unreadable',
+        retryable: true,
+      };
+    }
+    if (!record || record.id !== id)
+      return {
+        status: 'unavailable',
+        reason: 'session-record-missing',
+        retryable: true,
+      };
+    if ((record.labels as { team?: unknown } | undefined)?.team !== team)
+      return {
+        status: 'unavailable',
+        reason: 'team-mismatch',
+        retryable: false,
+      };
+    const provider = text(record.provider);
+    if (!(READ_PROVIDERS as readonly string[]).includes(provider)) {
+      const suffix = SAFE_REASON(provider);
+      return {
+        status: 'unavailable',
+        reason: suffix
+          ? `unsupported-provider-${suffix}`
+          : 'unsupported-provider',
+        retryable: false,
+      };
+    }
+    const recordCreated = Date.parse(text(record.createdAt));
+    const anchor =
+      createdMs !== undefined && Number.isFinite(createdMs)
+        ? createdMs
+        : Number.isFinite(recordCreated)
+          ? recordCreated
+          : 0;
+    const from = Math.max(0, anchor - 60_000);
+    let byDay: Record<string, Usage> | null;
+    try {
+      byDay = read(record, from, null);
+    } catch {
+      return {
+        status: 'unavailable',
+        reason: 'transcript-unreadable',
+        retryable: true,
+      };
+    }
+    if (!byDay)
+      return {
+        status: 'unavailable',
+        reason: 'transcript-missing',
+        retryable: true,
+      };
+    const days = Object.values(byDay);
+    const total = days.length ? days.reduce(addUsage, emptyUsage()) : null;
+    if (total && total.unpriced > 0)
+      return {
+        status: 'unavailable',
+        reason: 'unpriced-model',
+        retryable: false,
+      };
+    if (total && total.dollars > 0) {
+      const configModel = text(
+        (record.config as { model?: unknown } | undefined)?.model,
+      );
+      const model = configModel || text(record.model) || undefined;
+      const created = text(record.createdAt) || undefined;
+      return {
+        status: 'ok',
+        amount: Math.round(total.dollars * 1e6) / 1e6,
+        provider,
+        estimated: provider !== 'claude',
+        ...(model ? { model } : {}),
+        ...(created ? { created } : {}),
+        unpriced: 0,
+      };
+    }
+    return {
+      status: 'unavailable',
+      reason: 'no-usage-recorded',
+      retryable: true,
+    };
+  };
+}
 
 /** A single task's lifetime usage, with the same accounting as the cost report. */
 export function taskUsageReader(dirs: ContextDirs, team: string) {

@@ -1,6 +1,7 @@
 import { seatCommand } from '../seat-command.ts';
 import { HANDOVER_DIR, SEAT_STATE } from '../seat-state.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import {
   chmodSync,
   existsSync,
@@ -76,6 +77,7 @@ import {
   finalReviewHeads,
   lostRereviewReason,
   MAX_REVIEWS_PER_ROLE,
+  occupiesSlot,
   OTHER_PROJECT_PULL,
   otherProjectPull,
   queueOverdueReviews,
@@ -86,10 +88,12 @@ import {
   requestTier,
   REVIEW_ARCHIVE,
   REVIEW_COMPACT_AFTER_MS,
+  REVIEW_COST_RETRY_MS,
   REVIEW_LABEL,
   REVIEW_ROLLOUT,
   REVIEW_START_ATTEMPTS,
   REVIEW_START_GIVE_UP_MS,
+  REVIEW_VERDICT_GRACE,
   standingRequest,
   withReviews,
   type Reviewer,
@@ -277,6 +281,10 @@ function fixture() {
     listingDown: false,
     inspectedAs: undefined as string | undefined,
     inspectDown: false,
+    /** Override `LastUsage.CostUsd` returned by mock `paseo inspect` (undefined omits LastUsage). */
+    inspectCost: undefined as ((id: string) => number | undefined) | undefined,
+    /** Override `Model` returned by mock `paseo inspect`. */
+    inspectModel: undefined as ((id: string) => string | undefined) | undefined,
     /** Sessions Paseo answers it has not, as after a daemon restart lost them. */
     missing: new Set<string>(),
     /** What `paseo inspect` answers when no daemon does, as Paseo's own error code. */
@@ -575,12 +583,16 @@ function fixture() {
               2,
             ),
           };
+        const cost = controls.inspectCost
+          ? controls.inspectCost(args[1]!)
+          : 1.25;
+        const model = controls.inspectModel?.(args[1]!) ?? 'claude-opus-5-6';
         return okay({
           Id: controls.inspectedAs ?? args[1],
           Archived: archived.includes(args[1]!),
-          Model: 'claude-opus-5-6',
+          Model: model,
           CreatedAt: '2026-12-19T00:05:00Z',
-          LastUsage: { CostUsd: 1.25 },
+          ...(cost !== undefined ? { LastUsage: { CostUsd: cost } } : {}),
         });
       }
       if (args[0] === 'send') {
@@ -711,6 +723,7 @@ function fixture() {
       runtime?: Parameters<typeof tickReviews>[0]['runtime'];
       reviewLimits?: { g5: number; g6: number };
       projectCaps?: Parameters<typeof tickReviews>[0]['projectCaps'];
+      dirs?: Parameters<typeof tickReviews>[0]['dirs'];
     } = {},
   ) =>
     tickReviews({
@@ -8721,4 +8734,571 @@ test('missing first head stops before the cursor', () => {
   expect(c.liveReads).toBe(1);
   expect(f.warnings.at(-1)).toContain('request failed');
   expect(readReviews(f.paths)).toEqual([]);
+});
+
+describe('finished review cost capture and bounded retry', () => {
+  const varint = (value: number) => {
+    const bytes: number[] = [];
+    let rest = value;
+    while (rest >= 0x80) {
+      bytes.push((rest % 0x80) | 0x80);
+      rest = Math.floor(rest / 0x80);
+    }
+    bytes.push(rest);
+    return Buffer.from(bytes);
+  };
+  const pb = (...fields: [number, number | string | Buffer][]) =>
+    Buffer.concat(
+      fields.map(([no, value]) => {
+        if (typeof value === 'number')
+          return Buffer.concat([varint(no * 8), varint(value)]);
+        const bytes = typeof value === 'string' ? Buffer.from(value) : value;
+        return Buffer.concat([varint(no * 8 + 2), varint(bytes.length), bytes]);
+      }),
+    );
+  const mapEntry = (key: string, value: string): [number, Buffer] => [
+    20,
+    pb([1, key], [2, value]),
+  ];
+
+  function localTranscriptDirs() {
+    const root = testTempDir('review-cost-dirs-');
+    const agentsDir = join(root, 'paseo', 'agents');
+    const projectsDir = join(root, 'claude', 'projects');
+    const codexSessionsDir = join(root, 'codex', 'sessions');
+    const codexArchivedDir = join(root, 'codex', 'archived_sessions');
+    const conversations = join(root, 'antigravity', 'conversations');
+    for (const dir of [
+      join(agentsDir, 'reviews'),
+      projectsDir,
+      codexSessionsDir,
+      codexArchivedDir,
+      conversations,
+    ])
+      mkdirSync(dir, { recursive: true });
+    return {
+      dirs: {
+        agentsDir,
+        projectsDir,
+        codexSessionsDir,
+        codexArchivedDir,
+        antigravityDirs: [conversations],
+      },
+      conversations,
+    };
+  }
+
+  test('records cost from Antigravity conversation DB when Paseo inspect reports $0', () => {
+    const f = fixture();
+    const { dirs, conversations } = localTranscriptDirs();
+    f.controls.inspectCost = () => 0;
+    f.controls.inspectModel = () => 'claude-opus-5-5';
+    expect(f.ask(PRODUCT_REPO, 9201, 'g5')).toBe(0);
+    f.tick({}, 'on', { dirs });
+    const row = readReviews(f.paths)[0]!;
+    const agent = f.agents[0]!;
+    const folder = join(f.scratch, `review-${row.id}`);
+    mkdirSync(folder, { recursive: true });
+    const cascade = 'a1111111-1111-4111-8111-111111111111';
+    writeFileSync(
+      join(dirs.agentsDir, 'reviews', `${agent.id}.json`),
+      JSON.stringify({
+        id: agent.id,
+        provider: 'antigravity',
+        config: { model: 'claude-opus-5-5' },
+        labels: { team: TASK_PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: '2026-12-19T00:05:00Z',
+        persistence: {
+          sessionId: 'opaque',
+          metadata: {
+            pluginProviderPersistence: { data: { sessionId: cascade } },
+          },
+        },
+      }),
+    );
+    const db = new DatabaseSync(join(conversations, `${cascade}.db`));
+    db.exec(
+      'CREATE TABLE steps (idx integer PRIMARY KEY, metadata blob); CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);',
+    );
+    db.prepare('INSERT INTO steps VALUES (?, ?)').run(
+      0,
+      pb([1, pb([1, Date.parse('2026-12-19T00:07:00Z') / 1000], [2, 0])]),
+    );
+    db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      0,
+      pb([
+        1,
+        pb(
+          [3, 1402],
+          [4, pb([1, 1402], [2, 250_000], [3, 50_000], [5, 0])],
+          [19, 'claude-opus-5-5-high'],
+          mapEntry('request_id', 'ag-review-1'),
+          mapEntry('last_step_index', '0'),
+          mapEntry('root_cascade_id', cascade),
+        ),
+      ]),
+    );
+    db.close();
+
+    expect(f.verdict(agent.id, PRODUCT_REPO, 9201, 'g5')).toBe(0);
+    agent.status = 'idle';
+    f.tick({}, 'on', { dirs });
+
+    const retired = readReviews(f.paths)[0]!;
+    // Opus 5.5: 250k input ($1.00) + 50k output ($1.00) = $2.00, marked estimated.
+    expect(retired.archivedAt).toBeDefined();
+    expect(retired.cost).toMatchObject({
+      amount: 2,
+      model: 'claude-opus-5-5',
+      created: '2026-12-19T00:05:00Z',
+      estimated: true,
+    });
+    expect(retired.costMissing).toBeUndefined();
+    expect(f.archived).toEqual([agent.id]);
+    expect(existsSync(folder)).toBe(false);
+    // Estimated non-Claude review costs stay out of Paseo costSnapshots so token
+    // readings keep reporting them in the estimated column.
+    expect(costSnapshots(f.paths)).toEqual([]);
+  });
+
+  test('records cost from Codex rollout when Paseo inspect omits LastUsage', () => {
+    const f = fixture();
+    const { dirs } = localTranscriptDirs();
+    f.controls.inspectCost = () => undefined;
+    f.controls.inspectModel = () => 'gpt-6.2-sol';
+    expect(f.ask(PRODUCT_REPO, 9202, 'g5')).toBe(0);
+    f.tick({}, 'on', { dirs });
+    const agent = f.agents[0]!;
+    const thread = 'b2222222-2222-4222-8222-222222222222';
+    writeFileSync(
+      join(dirs.agentsDir, 'reviews', `${agent.id}.json`),
+      JSON.stringify({
+        id: agent.id,
+        provider: 'codex',
+        config: { model: 'gpt-6.2-sol' },
+        labels: { team: TASK_PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: '2026-12-19T00:05:00Z',
+        persistence: { sessionId: thread },
+      }),
+    );
+    const rolloutDir = join(dirs.codexSessionsDir, '2026', '12', '19');
+    mkdirSync(rolloutDir, { recursive: true });
+    writeFileSync(
+      join(rolloutDir, `rollout-2026-12-19T00-05-00-${thread}.jsonl`),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-19T00:05:00Z',
+          type: 'turn_context',
+          payload: { model: 'gpt-6.2-sol' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-19T00:06:00Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'codex-rev-1',
+            usage: {
+              input_tokens: 500_000,
+              cached_input_tokens: 0,
+              cache_write_input_tokens: 0,
+              output_tokens: 50_000,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+
+    expect(f.verdict(agent.id, PRODUCT_REPO, 9202, 'g5')).toBe(0);
+    agent.status = 'idle';
+    f.tick({}, 'on', { dirs });
+
+    const retired = readReviews(f.paths)[0]!;
+    // GPT 6.2 Sol (>272k long-context card): 500k input ($2.00) + 50k output ($0.75) = $2.75.
+    expect(retired.archivedAt).toBeDefined();
+    expect(retired.cost?.amount).toBeCloseTo(2.75, 6);
+    expect(retired.cost?.model).toBe('gpt-6.2-sol');
+    expect(retired.cost?.estimated).toBe(true);
+    expect(f.archived).toEqual([agent.id]);
+    expect(costSnapshots(f.paths)).toEqual([]);
+  });
+
+  test('retries before archiving while transcript flushes, then captures cost on the next pass', () => {
+    const f = fixture();
+    const { dirs } = localTranscriptDirs();
+    f.controls.inspectCost = () => 0;
+    expect(f.ask(PRODUCT_REPO, 9203, 'g5')).toBe(0);
+    f.tick({}, 'on', { dirs });
+    const row = readReviews(f.paths)[0]!;
+    const agent = f.agents[0]!;
+    const session = 'c3333333-3333-4333-8333-333333333333';
+    const cwd = join(f.scratch, `review-${row.id}`);
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(
+      join(dirs.agentsDir, 'reviews', `${agent.id}.json`),
+      JSON.stringify({
+        id: agent.id,
+        provider: 'claude',
+        cwd,
+        config: { model: 'claude-opus-5-6' },
+        labels: { team: TASK_PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: '2026-12-19T00:05:00Z',
+        persistence: { sessionId: session },
+      }),
+    );
+
+    expect(f.verdict(agent.id, PRODUCT_REPO, 9203, 'g5')).toBe(0);
+    agent.status = 'idle';
+    // Tick 1: archives the session immediately (freeing role and installation caps)
+    // while deferring workspace archive and archivedAt until the transcript flushes.
+    f.tick({}, 'on', { dirs });
+    const waiting = readReviews(f.paths)[0]!;
+    expect(waiting.archivedAt).toBeUndefined();
+    expect(waiting.costRetrySince).toBeDefined();
+    expect(occupiesSlot(waiting)).toBe(false);
+    expect(f.archived).toEqual([agent.id]);
+    expect(f.agents).toEqual([]);
+    expect(f.archivedWorkspaces).toEqual([]);
+
+    // Transcript flushes before the retry window expires.
+    const projectDir = join(
+      dirs.projectsDir,
+      cwd.replace(/[^A-Za-z0-9]/g, '-'),
+    );
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, `${session}.jsonl`),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-19T00:06:00Z',
+        message: {
+          id: 'flush-msg-1',
+          role: 'assistant',
+          model: 'claude-opus-5-6',
+          usage: {
+            input_tokens: 250_000,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            output_tokens: 25_000,
+          },
+        },
+      }) + '\n',
+    );
+    f.advance(0.5);
+    f.tick({}, 'on', { dirs });
+
+    const retired = readReviews(f.paths)[0]!;
+    expect(retired.archivedAt).toBeDefined();
+    expect(retired.costRetrySince).toBeUndefined();
+    expect(retired.costMissing).toBeUndefined();
+    // Opus 5.6: 250k input ($1.00) + 25k output ($0.50) = $1.50.
+    expect(retired.cost?.amount).toBeCloseTo(1.5, 6);
+    expect(f.archived).toEqual([agent.id]);
+    expect(existsSync(cwd)).toBe(false);
+  });
+
+  test('retires cleanly with costMissing after bounded retries when transcript stays unreadable', () => {
+    const f = fixture();
+    const { dirs } = localTranscriptDirs();
+    f.controls.inspectCost = () => 0;
+    expect(f.ask(PRODUCT_REPO, 9204, 'g5')).toBe(0);
+    f.tick({}, 'on', { dirs });
+    const row = readReviews(f.paths)[0]!;
+    const agent = f.agents[0]!;
+    const folder = join(f.scratch, `review-${row.id}`);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(
+      join(dirs.agentsDir, 'reviews', `${agent.id}.json`),
+      JSON.stringify({
+        id: agent.id,
+        provider: 'claude',
+        cwd: folder,
+        config: { model: 'claude-opus-5-6' },
+        labels: { team: TASK_PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: '2026-12-19T00:05:00Z',
+        persistence: { sessionId: 'd4444444-4444-4444-8444-444444444444' },
+      }),
+    );
+
+    expect(f.verdict(agent.id, PRODUCT_REPO, 9204, 'g5')).toBe(0);
+    agent.status = 'idle';
+    f.tick({}, 'on', { dirs });
+    expect(readReviews(f.paths)[0]?.archivedAt).toBeUndefined();
+    expect(f.archived).toEqual([agent.id]);
+    expect(f.archivedWorkspaces).toEqual([]);
+
+    // Once REVIEW_COST_RETRY_MS elapses, the session and folder still retire cleanly.
+    f.advance(REVIEW_COST_RETRY_MS / 60_000);
+    f.tick({}, 'on', { dirs });
+
+    const retired = readReviews(f.paths)[0]!;
+    expect(retired.archivedAt).toBeDefined();
+    expect(retired.cost).toBeUndefined();
+    expect(retired.costRetrySince).toBeUndefined();
+    expect(retired.costMissing).toBe('transcript-missing');
+    expect(f.archived).toEqual([agent.id]);
+    expect(f.archivedWorkspaces).toEqual([agent.workspaceId]);
+    expect(existsSync(folder)).toBe(false);
+    expect(f.warnings).toContain(
+      `REVIEW: archived g5 ${PRODUCT_REPO}#9204 without cost (transcript-missing)`,
+    );
+  });
+
+  test('does not stall retirement for an unpriced model', () => {
+    const f = fixture();
+    const { dirs } = localTranscriptDirs();
+    f.controls.inspectCost = () => 0;
+    f.controls.inspectModel = () => 'gpt-6.2-astra';
+    expect(f.ask(PRODUCT_REPO, 9205, 'g5')).toBe(0);
+    f.tick({}, 'on', { dirs });
+    const agent = f.agents[0]!;
+    const thread = 'e5555555-5555-4555-8555-555555555555';
+    writeFileSync(
+      join(dirs.agentsDir, 'reviews', `${agent.id}.json`),
+      JSON.stringify({
+        id: agent.id,
+        provider: 'codex',
+        config: { model: 'gpt-6.2-astra' },
+        labels: { team: TASK_PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: '2026-12-19T00:05:00Z',
+        persistence: { sessionId: thread },
+      }),
+    );
+    const rolloutDir = join(dirs.codexSessionsDir, '2026', '12', '19');
+    mkdirSync(rolloutDir, { recursive: true });
+    writeFileSync(
+      join(rolloutDir, `rollout-2026-12-19T00-05-00-${thread}.jsonl`),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-19T00:05:00Z',
+          type: 'turn_context',
+          payload: { model: 'gpt-6.2-astra' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-19T00:06:00Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'astra-rev-1',
+            usage: {
+              input_tokens: 100_000,
+              cached_input_tokens: 0,
+              cache_write_input_tokens: 0,
+              output_tokens: 10_000,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+
+    expect(f.verdict(agent.id, PRODUCT_REPO, 9205, 'g5')).toBe(0);
+    agent.status = 'idle';
+    // Retires immediately on the first pass without deferring for retries.
+    f.tick({}, 'on', { dirs });
+
+    const retired = readReviews(f.paths)[0]!;
+    expect(retired.archivedAt).toBeDefined();
+    expect(retired.cost).toBeUndefined();
+    expect(retired.costMissing).toBe('unpriced-model');
+    expect(f.archived).toEqual([agent.id]);
+  });
+
+  test('captures standalone cost settled after force-archiving a running finished review', () => {
+    const f = fixture();
+    writeInstallationSettings(f.paths.root, { runtime: 'standalone' });
+    const base = createStandaloneRuntime({
+      home: f.paths.root,
+      run: f.run,
+      now: f.now,
+    });
+    const runtime = {
+      ...base,
+      supervisor: () => ({ alive: true, detail: 'test supervisor' }),
+    };
+    const sessions = createSessionStore({ home: f.paths.root, now: f.now });
+    f.controls.verdictEnv = (actor) => ({ CREWMILL_SESSION_ID: actor });
+    expect(f.ask(PRODUCT_REPO, 9206, 'g5')).toBe(0);
+    f.tick({}, 'on', { runtime });
+    const row = readReviews(f.paths)[0]!;
+    const agent = row.agent!;
+    // Simulate a running turn whose costUsd is still 0 when verdict posts.
+    sessions.update(agent, (current) => ({
+      ...current,
+      status: 'running',
+      costUsd: 0,
+      turns: 1,
+      turn: {
+        n: 1,
+        pid: process.pid,
+        startedAt: f.now().toISOString(),
+        deadline: new Date(f.now().getTime() + 60 * 60_000).toISOString(),
+      },
+    }));
+    expect(f.verdict(agent, PRODUCT_REPO, 9206, 'g5')).toBe(0);
+
+    // Past REVIEW_VERDICT_GRACE: force-archives the running session and defers archivedAt.
+    f.advance(REVIEW_VERDICT_GRACE / 60_000);
+    f.tick({}, 'on', { runtime });
+    const afterForce = readReviews(f.paths)[0]!;
+    expect(sessions.read(agent).status).toBe('archived');
+    expect(afterForce.archivedAt).toBeUndefined();
+    expect(afterForce.costRetrySince).toBeDefined();
+
+    // Supervisor finishes endTurn() and records costUsd on the archived session.
+    sessions.update(agent, (current) => {
+      const rest = { ...current };
+      delete rest.turn;
+      return { ...rest, costUsd: 0.77 };
+    });
+    f.advance(0.5);
+    f.tick({}, 'on', { runtime });
+
+    const retired = readReviews(f.paths)[0]!;
+    expect(retired.archivedAt).toBeDefined();
+    expect(retired.costRetrySince).toBeUndefined();
+    expect(retired.costMissing).toBeUndefined();
+    expect(retired.cost?.amount).toBe(0.77);
+  });
+
+  test('force-archiving a running Paseo review archives before reading transcript so in-flight work is included', () => {
+    const f = fixture();
+    const { dirs } = localTranscriptDirs();
+    f.controls.inspectCost = () => 0;
+    expect(f.ask(PRODUCT_REPO, 9207, 'g5')).toBe(0);
+    f.tick({}, 'on', { dirs });
+    const row = readReviews(f.paths)[0]!;
+    const agent = f.agents[0]!;
+    const session = 'f6666666-6666-4666-8666-666666666666';
+    const cwd = join(f.scratch, `review-${row.id}`);
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(
+      join(dirs.agentsDir, 'reviews', `${agent.id}.json`),
+      JSON.stringify({
+        id: agent.id,
+        provider: 'claude',
+        cwd,
+        config: { model: 'claude-opus-5-6' },
+        labels: { team: TASK_PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: '2026-12-19T00:05:00Z',
+        persistence: { sessionId: session },
+      }),
+    );
+    const projectDir = join(
+      dirs.projectsDir,
+      cwd.replace(/[^A-Za-z0-9]/g, '-'),
+    );
+    mkdirSync(projectDir, { recursive: true });
+    const transcriptFile = join(projectDir, `${session}.jsonl`);
+    // Partial transcript already on disk before the in-flight request completes ($1.00).
+    const firstMsg = JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-19T00:06:00Z',
+      message: {
+        id: 'force-msg-1',
+        role: 'assistant',
+        model: 'claude-opus-5-6',
+        usage: {
+          input_tokens: 250_000,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 0,
+          output_tokens: 0,
+        },
+      },
+    });
+    writeFileSync(transcriptFile, `${firstMsg}\n`);
+
+    expect(f.verdict(agent.id, PRODUCT_REPO, 9207, 'g5')).toBe(0);
+    expect(agent.status).toBe('running');
+
+    // Past REVIEW_VERDICT_GRACE: archives first without saving the partial $1.00.
+    f.advance(REVIEW_VERDICT_GRACE / 60_000);
+    f.tick({}, 'on', { dirs });
+    const afterForce = readReviews(f.paths)[0]!;
+    expect(f.archived).toEqual([agent.id]);
+    expect(afterForce.archivedAt).toBeUndefined();
+    expect(afterForce.cost).toBeUndefined();
+    expect(afterForce.costRetrySince).toBeDefined();
+
+    // Final request flushes ($0.50 output), total $1.50.
+    const secondMsg = JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-19T00:07:00Z',
+      message: {
+        id: 'force-msg-2',
+        role: 'assistant',
+        model: 'claude-opus-5-6',
+        usage: {
+          input_tokens: 0,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 0,
+          output_tokens: 25_000,
+        },
+      },
+    });
+    writeFileSync(transcriptFile, `${firstMsg}\n${secondMsg}\n`);
+    f.advance(0.5);
+    f.tick({}, 'on', { dirs });
+
+    const retired = readReviews(f.paths)[0]!;
+    expect(retired.archivedAt).toBeDefined();
+    expect(retired.cost?.amount).toBeCloseTo(1.5, 6);
+    expect(retired.cost?.estimated).toBeUndefined();
+    expect(existsSync(cwd)).toBe(false);
+  });
+
+  test('captures retained transcript cost when the runtime no longer has the finished session', () => {
+    const f = fixture();
+    const { dirs } = localTranscriptDirs();
+    expect(f.ask(PRODUCT_REPO, 9208, 'g5')).toBe(0);
+    f.tick({}, 'on', { dirs });
+    const row = readReviews(f.paths)[0]!;
+    const agent = f.agents[0]!;
+    const session = 'f7777777-7777-4777-8777-777777777777';
+    const cwd = join(f.scratch, `review-${row.id}`);
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(
+      join(dirs.agentsDir, 'reviews', `${agent.id}.json`),
+      JSON.stringify({
+        id: agent.id,
+        provider: 'claude',
+        cwd,
+        config: { model: 'claude-opus-5-6' },
+        labels: { team: TASK_PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: '2026-12-19T00:05:00Z',
+        persistence: { sessionId: session },
+      }),
+    );
+    const projectDir = join(
+      dirs.projectsDir,
+      cwd.replace(/[^A-Za-z0-9]/g, '-'),
+    );
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, `${session}.jsonl`),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-19T00:06:00Z',
+        message: {
+          id: 'lost-msg-1',
+          role: 'assistant',
+          model: 'claude-opus-5-6',
+          usage: {
+            input_tokens: 250_000,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            output_tokens: 25_000,
+          },
+        },
+      }) + '\n',
+    );
+
+    expect(f.verdict(agent.id, PRODUCT_REPO, 9208, 'g5')).toBe(0);
+    // Runtime loses the session before retirement.
+    f.agents.splice(0, f.agents.length);
+    f.controls.missing.add(agent.id);
+    f.tick({}, 'on', { dirs });
+
+    const retired = readReviews(f.paths)[0]!;
+    expect(retired.archivedAt).toBeDefined();
+    expect(retired.cost?.amount).toBeCloseTo(1.5, 6);
+    expect(retired.costMissing).toBeUndefined();
+    expect(f.archivedWorkspaces).toEqual([agent.workspaceId]);
+  });
 });
