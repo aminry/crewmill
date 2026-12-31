@@ -584,6 +584,8 @@ export interface ProjectFile {
     largePullRequest?: { lines: number; exclude?: string[] };
     /** Per-role review session limits (default 6 per role; optional g5 and g6 overrides). */
     sessions?: Partial<ReviewSessionSettings>;
+    /** Days after archive and last change before the hourly sweep removes a finished review folder without content checks (default 7; 0 switches it off). */
+    folderRetentionDays?: number;
     /** Per-path review gate policy and per-gate round limit. */
     policy?: ReviewPolicy;
   };

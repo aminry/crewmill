@@ -2716,6 +2716,52 @@ console.log(WATCH_REPAIRS);`,
   ).toBe('dry');
 });
 
+test('reviewFolderRetentionDays defaults to 7, follows project.yml and config apply, supports 0, and resets', () => {
+  expect(
+    JSON.parse(fixture().run(['config', 'show']).stdout)
+      .reviewFolderRetentionDays,
+  ).toBe(7);
+  const project = parse(defaultProjectYaml()) as {
+    review?: Record<string, unknown>;
+  };
+  project.review = { ...project.review, folderRetentionDays: 14 };
+  const f = fixture(process.env, stringify(project));
+  const show = () =>
+    JSON.parse(f.run(['config', 'show']).stdout)
+      .reviewFolderRetentionDays as number;
+  expect(show()).toBe(14);
+  expect(f.apply({ reviewFolderRetentionDays: 3 }).status).toBe(0);
+  expect(show()).toBe(3);
+  expect(f.apply({ reviewFolderRetentionDays: 0 }).status).toBe(0);
+  expect(show()).toBe(0);
+  const projectUrl = pathToFileURL(
+    resolve(import.meta.dirname, '../project.ts'),
+  );
+  const opsUrl = pathToFileURL(
+    resolve(import.meta.dirname, '../project-operations.ts'),
+  );
+  const child = f.runNode([
+    '--input-type=module',
+    '--eval',
+    `import { PROJECT_CONFIG } from ${JSON.stringify(projectUrl.href)};
+import { reviewFolderRetentionDays } from ${JSON.stringify(opsUrl.href)};
+console.log(reviewFolderRetentionDays(PROJECT_CONFIG));`,
+  ]);
+  expect(child.status, child.stderr).toBe(0);
+  expect(child.stdout.trim()).toBe('0');
+  expect(f.apply({ reviewFolderRetentionDays: null }).status).toBe(0);
+  expect(show()).toBe(14);
+});
+
+test.each([[-1], [3651], [2.5], ['7'], [false], [{}]])(
+  'rejects invalid reviewFolderRetentionDays %j without writing an audit event',
+  (bad) => {
+    const f = fixture();
+    expect(f.apply({ reviewFolderRetentionDays: bad }).status).toBe(2);
+    expect(existsSync(f.log)).toBe(false);
+  },
+);
+
 test.each([['enabled'], [true], [{ mode: 'on' }]])(
   'rejects watchRepairs %j without writing an audit event',
   (bad) => {

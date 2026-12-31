@@ -56,6 +56,8 @@ The patch also accepts `"reviewSessions"` to override the per-role review sessio
 A per-role limit (`g5` or `g6`) takes precedence over `maxPerRole`, whether it comes from `.factory/project.yml` or `crewmill config apply`.
 Set an individual `reviewSessions` field to `null` to restore its default, or set `"reviewSessions": null` to restore all review session defaults.
 A project can also supply defaults under `review.sessions` in `.factory/project.yml`.
+The patch also accepts `"reviewFolderRetentionDays"`, the days after archive and last change before the armed hourly sweep removes a finished review folder with a posted verdict without content checks (an integer from 0 to 3650, default 7, where 0 switches the limit off; also configurable under `review.folderRetentionDays` in `.factory/project.yml`).
+Set `"reviewFolderRetentionDays": null` to restore the project file's value or the default.
 The patch also accepts `"local"` for the details that tie a project to one installation, which its project file may leave out (`local-settings.ts`): `paseoProjectId`, `paseoWorktrees` (relative to the home folder), `memoryDir` (relative to the home folder) and `worktreeKeep` (absolute worktree or folder paths).
 When neither sets one, the factory takes the one Paseo project whose folder is `product.checkout`, the one folder under `product.paseoWorktreeRoot` that Paseo lists the project's worktree workspaces in, and Claude Code's memory folder for the checkout; with no single Paseo match, the installation cannot start a Paseo session and the hourly pass has no inferred Paseo folder.
 The daily Paseo pass still checks registered worktrees there using the seven-day guard and the 24-hour notice.

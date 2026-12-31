@@ -126,6 +126,11 @@ export const DEFAULT_REVIEW_QUEUED_MIN = 60;
 export const DEFAULT_RUNNER_POOL_WAIT_MIN = 30;
 
 export const DEFAULT_MAX_REVIEWS_PER_ROLE = 6;
+export const DEFAULT_REVIEW_FOLDER_RETENTION_DAYS = 7;
+
+/** Days after archive and last change before a finished review folder is removed without content checks (0 switches it off). */
+export const reviewFolderRetentionDays = (config: ProjectFile): number =>
+  config.review.folderRetentionDays ?? DEFAULT_REVIEW_FOLDER_RETENTION_DAYS;
 
 /**
  * How many days an archived session of the project's team is kept before the
@@ -225,6 +230,7 @@ export function operationsPatch(value: unknown): Record<string, unknown> {
       key !== 'addBuilderSeats' &&
       key !== 'routingPolicy' &&
       key !== 'reviewSessions' &&
+      key !== 'reviewFolderRetentionDays' &&
       key !== 'commitIdentity' &&
       key !== 'reviewPolicy' &&
       key !== 'watchRoutes' &&
@@ -408,6 +414,13 @@ export function effectiveProjectConfig(
           },
         }
       : {}),
+    ...(Object.hasOwn(overrides, 'reviewFolderRetentionDays')
+      ? {
+          folderRetentionDays: reviewFolderRetentionDaysPatch(
+            overrides.reviewFolderRetentionDays,
+          ),
+        }
+      : {}),
     ...(Object.hasOwn(overrides, 'reviewPolicy')
       ? {
           policy: {
@@ -588,6 +601,19 @@ function reviewSessionsPatch(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function reviewFolderRetentionDaysPatch(value: unknown): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > 3650
+  )
+    throw new Error(
+      'Expected reviewFolderRetentionDays to be an integer from 0 to 3650',
+    );
+  return value;
+}
+
 const reviewPolicyKeys = new Set([
   'maxRounds',
   'default',
@@ -744,6 +770,8 @@ export function mergeOperations(
       );
       if (Object.keys(sessions).length) next[key] = sessions;
       else delete next[key];
+    } else if (key === 'reviewFolderRetentionDays') {
+      next[key] = reviewFolderRetentionDaysPatch(value);
     } else if (key === 'commitIdentity') {
       next[key] = commitIdentity(value);
     } else if (key === 'reviewPolicy') {
@@ -794,6 +822,7 @@ export function operatingSettings(
     ),
     modelRoutes: modelRouteOrder(config),
     reviewSessions: reviewSessionSettings(config.review),
+    reviewFolderRetentionDays: reviewFolderRetentionDays(config),
     reviewPolicy: effectiveReviewPolicy(config.review),
     routingPolicy: routingSettings(config.usage),
     routingTarget: routingTarget(config.usage, overrides),
