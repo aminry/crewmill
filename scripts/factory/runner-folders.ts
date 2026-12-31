@@ -393,6 +393,7 @@ export function inspectFolders(
                 until,
                 listing === 'shortlist',
                 fullReviewDeadline === undefined ? 5000 : 30_000,
+                path,
               )
           : undefined,
         review,
@@ -415,6 +416,9 @@ export function inspectFolders(
       result = scan();
     const { tree, reading } = result;
     const { clones } = reading;
+    clones.sort((a, b) =>
+      a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0,
+    );
     if ('keep' in tree) {
       const stopped = hold(tree.keep);
       return review && tree.disposableDownloads
@@ -740,12 +744,78 @@ function* reviewPackages(top: string, device: number, until: number) {
   }
 }
 
-// This probe can only avoid a redundant full inspection. The pruning
-// pass discovers candidates again and proves each one independently.
-export function hasReviewDownloads(path: string) {
-  const until = Date.now() + 8000;
-  for (const { child } of reviewPackages(path, lstatSync(path).dev, until)) {
-    if (lstatSync(child, { throwIfNoEntry: false })?.isDirectory()) return true;
+function safeDownloadParent(
+  home: string,
+  scratch: string,
+  top: string,
+  child: string,
+  checkout: boolean,
+  until: number,
+  gitTimeoutMs: number,
+) {
+  const parent = dirname(child);
+  try {
+    if (
+      realpathSync(parent) !==
+        join(realpathSync(scratch), relative(scratch, parent)) ||
+      !readdirSync(parent).includes(basename(child))
+    )
+      return false;
+    return checkout
+      ? !inspectReview(
+          home,
+          parent,
+          'dependencies',
+          until,
+          false,
+          gitTimeoutMs,
+          top,
+        )
+      : !lstatSync(join(parent, '.git'), { throwIfNoEntry: false });
+  } catch {
+    return false;
+  }
+}
+
+// This probe avoids redundant full inspections and process checks when
+// pruning cannot proceed on a kept checkout. The pruning pass discovers
+// candidates again and proves each one independently.
+export function hasReviewDownloads(
+  path: string,
+  home?: string,
+  scratch = dirname(path),
+  deadline?: number,
+) {
+  const dir = lstatSync(path, { throwIfNoEntry: false });
+  if (
+    !dir?.isDirectory() ||
+    dir.uid !== process.getuid?.() ||
+    dir.dev !== lstatSync(scratch).dev ||
+    reservedSession(path)
+  )
+    return false;
+  const until =
+    deadline === undefined
+      ? Date.now() + 8000
+      : Math.min(deadline, Date.now() + 8000);
+  const gitTimeoutMs = deadline === undefined ? 5000 : 8000;
+  for (const { child, checkout } of reviewPackages(path, dir.dev, until)) {
+    if (Date.now() >= until) return false;
+    const stat = lstatSync(child, { throwIfNoEntry: false });
+    if (!stat?.isDirectory() || stat.uid !== dir.uid) continue;
+    if (
+      !home ||
+      safeDownloadParent(
+        home,
+        scratch,
+        path,
+        child,
+        checkout,
+        until,
+        gitTimeoutMs,
+      )
+    )
+      return true;
   }
   return false;
 }
@@ -760,6 +830,7 @@ export function pruneReviewDownloads(
   scratch = root(home, 'scratch'),
   cwd = process.cwd(),
   allowed: () => boolean = () => true,
+  deadline?: number,
 ) {
   if (
     !REVIEW_FOLDER.test(basename(path)) ||
@@ -784,29 +855,31 @@ export function pruneReviewDownloads(
       openPaths(run, cwd)?.(path) === false
     );
   }
-  if (!idle() || !allowed()) return;
-  const until = Date.now() + 8000;
+  const until =
+    deadline === undefined
+      ? Date.now() + 8000
+      : Math.min(deadline, Date.now() + 30_000);
+  const gitTimeoutMs = deadline === undefined ? 5000 : 30_000;
+  let checked = false;
   for (const { child, checkout } of reviewPackages(path, dir.dev, until)) {
     if (Date.now() >= until) return;
-    const parent = dirname(child);
-    const safeParent = () => {
-      try {
-        if (
-          realpathSync(parent) !==
-            join(realpathSync(scratch), relative(scratch, parent)) ||
-          !readdirSync(parent).includes(basename(child))
-        )
-          return false;
-        return checkout
-          ? !inspectReview(home, parent, 'dependencies', until)
-          : !lstatSync(join(parent, '.git'), { throwIfNoEntry: false });
-      } catch {
-        return false;
-      }
-    };
-    if (!safeParent()) continue;
     const stat = lstatSync(child, { throwIfNoEntry: false });
     if (!stat?.isDirectory() || stat.uid !== dir.uid) continue;
+    const safeParent = () =>
+      safeDownloadParent(
+        home,
+        scratch,
+        path,
+        child,
+        checkout,
+        until,
+        gitTimeoutMs,
+      );
+    if (!safeParent()) continue;
+    if (!checked) {
+      if (!idle() || !allowed()) return;
+      checked = true;
+    }
     const inspect = () =>
       walk(
         { lstat: lstatSync },
