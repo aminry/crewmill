@@ -243,9 +243,16 @@ async function themed(width: number, height: number, theme: Theme) {
 }
 
 /** Reports the page's console errors and uncaught exceptions under `where()`. */
-function watch(page: Page, where: () => string) {
+function watch(
+  page: Page,
+  where: () => string,
+  ignore?: (text: string, url: string) => boolean,
+) {
   page.on('console', (message) => {
-    if (message.type() === 'error')
+    if (
+      message.type() === 'error' &&
+      !ignore?.(message.text(), message.location().url)
+    )
       report(`ERROR ${where()}: ${message.text()} (${message.location().url})`);
   });
   page.on('pageerror', (error) =>
@@ -763,7 +770,15 @@ async function analyticsPages() {
       for (const theme of THEMES) {
         const context = await themed(width, height, theme);
         const page = await context.newPage();
-        watch(page, () => `analytics ${size} ${theme}`);
+        let checksCalls = 0;
+        watch(
+          page,
+          () => `analytics ${size} ${theme}`,
+          (text, url) =>
+            checksCalls === 2 &&
+            text.includes('503') &&
+            url.includes('/api/analytics/checks?'),
+        );
         await page.addInitScript(() => {
           class Feed extends EventTarget {
             readyState = 1;
@@ -781,6 +796,51 @@ async function analyticsPages() {
             status: 200,
           }),
         );
+        await page.route('**/api/analytics/checks?*', (route) => {
+          checksCalls += 1;
+          if (checksCalls === 1) {
+            return route.fulfill({
+              json: {
+                checks: [
+                  {
+                    project: 'shop',
+                    repo: 'example/shop',
+                    kind: 'pr',
+                    number: 42,
+                    head: 'abcdef1234567890',
+                    workflow: 'CI',
+                    job: 'unit',
+                    first: {
+                      at: '2026-11-30T10:55:00.000Z',
+                      job: 'unit',
+                      workflow: 'CI',
+                      run: 77,
+                      id: 88,
+                      result: 'FAILURE',
+                      url: 'https://github.com/example/shop/actions/runs/77/job/88',
+                    },
+                    retry: {
+                      at: '2026-11-30T11:00:00.000Z',
+                      job: 'unit',
+                      workflow: 'CI',
+                      run: 78,
+                      id: 89,
+                      result: 'SUCCESS',
+                      url: 'https://github.com/example/shop/actions/runs/78/job/89',
+                    },
+                  },
+                ],
+                total: 2,
+                truncated: true,
+              },
+              status: 200,
+            });
+          }
+          return route.fulfill({
+            json: { error: 'The event log could not be read. Try again.' },
+            status: 503,
+          });
+        });
         await page.goto(`http://127.0.0.1:${local}/?project=shop#analytics`);
         await opened(page, 'analytics');
         await page.evaluate(() => {
@@ -810,7 +870,9 @@ async function analyticsPages() {
                 usd: 2,
               },
             ],
-            checks: [],
+            checkBuckets: [
+              { day: at.slice(0, 10), model: 'mixed', total: 2, retries: 1 },
+            ],
           };
           const feed = Reflect.get(window, 'feed') as EventTarget;
           feed.dispatchEvent(
@@ -827,6 +889,7 @@ async function analyticsPages() {
                     asOf: new Date(views.now).toISOString(),
                     unavailable: ['repository'],
                     landings: [],
+                    checkBuckets: [],
                   },
                 ],
               }),
@@ -847,6 +910,14 @@ async function analyticsPages() {
         await row.press('Enter');
         const trigger = root.getByRole('button', { name: /View 1 landing/ });
         await trigger.press('Enter');
+        await page
+          .locator('dialog[open] .evidence')
+          .getByText('example/shop · CI / unit · abcdef12')
+          .waitFor({ timeout: 3000 });
+        await page
+          .locator('dialog[open] .evidence')
+          .getByText('Showing 1 of 2 checks.')
+          .waitFor({ timeout: 3000 });
         const timeline = page.locator('dialog[open] .evidence button').first();
         await timeline.waitFor({ timeout: 3000 });
         const request = page.waitForRequest(
@@ -864,11 +935,23 @@ async function analyticsPages() {
           .locator('dialog[open] .tl-summary')
           .waitFor({ timeout: 3000 });
         await page.keyboard.press('Escape');
+        await page
+          .locator('dialog[open]')
+          .waitFor({ state: 'hidden', timeout: 3000 });
         await page.waitForFunction(
           () => document.activeElement?.textContent?.includes('View 1 landing'),
           undefined,
           { timeout: 3000 },
         );
+        await root.getByRole('button', { name: /Selected period/ }).click();
+        await page
+          .locator('dialog[open] .evidence')
+          .getByText('Checks could not be loaded.')
+          .waitFor({ timeout: 3000 });
+        await page.keyboard.press('Escape');
+        await page
+          .locator('dialog[open]')
+          .waitFor({ state: 'hidden', timeout: 3000 });
         await page.evaluate(() =>
           Reflect.get(window, 'feed').dispatchEvent(new Event('open')),
         );

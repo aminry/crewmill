@@ -218,7 +218,8 @@ describe('the page and the API', () => {
     ]);
     expect(views.analytics.asOf).toBe(new Date(NOW).toISOString());
     expect(views.analytics.landings).toEqual(expect.any(Array));
-    expect(views.analytics.checks).toEqual(expect.any(Array));
+    expect(views.analytics.checkBuckets).toEqual(expect.any(Array));
+    expect(views.analytics.checks).toBeUndefined();
     expect(views.tasks.generatedAt).toBe(views.generatedAt);
     expect(views.tasks.rows).toEqual(expect.any(Array));
     expect(views.needs).toBe(3);
@@ -310,6 +311,58 @@ describe('the page and the API', () => {
     ).toBe(403);
     expect((await call('/healthz', { headers: serve })).status).toBe(421);
     expect((await call('/healthz', { method: 'POST' })).status).toBe(405);
+    expect(
+      (
+        await call(
+          '/api/analytics/checks?from=2026-12-01T00:00:00Z&until=2026-12-02T00:00:00Z',
+          {
+            port: ports.tailnet,
+            headers: { ...serve, 'Tailscale-User-Login': 'guest@example.com' },
+          },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await call(
+          '/api/analytics/checks?from=2026-12-01T00:00:00Z&until=2026-12-02T00:00:00Z',
+          { port: ports.tailnet, headers: serve },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (await call('/api/analytics/checks?from=bad&until=2026-12-02T00:00:00Z'))
+        .status,
+    ).toBe(400);
+    expect(
+      (
+        await call(
+          '/api/analytics/checks?from=2026-12-02T00:00:00Z&until=2026-12-01T00:00:00Z',
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await call(
+          '/api/analytics/checks?from=2026-12-01T00:00:00Z&until=2026-12-02T00:00:00Z&limit=0',
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await call(
+          '/api/analytics/checks?from=2026-12-01T00:00:00Z&until=2026-12-02T00:00:00Z&project=missing',
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await call(
+          '/api/analytics/checks?from=2026-12-01T00:00:00Z&until=2026-12-02T00:00:00Z',
+          { method: 'POST' },
+        )
+      ).status,
+    ).toBe(405);
     expect(
       (await call('/', { port: ports.tailnet, headers: serve })).status,
     ).toBe(200);

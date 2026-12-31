@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { ViewData } from './data.ts';
-import type { Landing } from '../src/analytics.ts';
+import type { Check, Landing } from '../src/analytics.ts';
 import { analytics, analyticsWindow } from './analytics.ts';
 import { Dialog } from './dialog.tsx';
 import { PageHead } from './parts.tsx';
@@ -8,6 +8,16 @@ import { TimelineBody, useTimeline } from './timeline.tsx';
 
 type Report = ReturnType<typeof analytics>;
 type Measures = Report['models'][number];
+interface EvidenceQuery {
+  from: string;
+  until: string;
+  project: string;
+  model: string;
+}
+interface Detail {
+  report: Report;
+  query: EvidenceQuery;
+}
 const columns = {
   landed: 'Landed',
   leadMs: 'Median lead time',
@@ -56,10 +66,64 @@ function Values({ row }: { row: Omit<Measures, 'model'> }) {
   );
 }
 
-function Evidence({ report, close }: { report: Report; close: () => void }) {
+function Evidence({
+  report,
+  query,
+  close,
+}: {
+  report: Report;
+  query: EvidenceQuery;
+  close: () => void;
+}) {
   const [pull, setPull] = useState<Pick<Landing, 'project' | 'number'> | null>(
     null,
   );
+  const needsFetch = report.checks.length === 0 && report.retry.total > 0;
+  const [fetched, setFetched] = useState<{
+    checks: Check[];
+    total: number;
+    truncated: boolean;
+  } | null>(null);
+  const [checksError, setChecksError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!needsFetch) {
+      setFetched(null);
+      setChecksError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setFetched(null);
+    setChecksError(null);
+    const params = new URLSearchParams({
+      from: query.from,
+      until: query.until,
+    });
+    if (query.project) params.set('project', query.project);
+    if (query.model) params.set('model', query.model);
+    fetch(`/api/analytics/checks?${params.toString()}`, {
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(String(response.status));
+        const body = (await response.json()) as {
+          checks?: Check[];
+          total?: number;
+          truncated?: boolean;
+        };
+        setFetched({
+          checks: Array.isArray(body.checks) ? body.checks : [],
+          total: typeof body.total === 'number' ? body.total : 0,
+          truncated: Boolean(body.truncated),
+        });
+      })
+      .catch((error: unknown) => {
+        if ((error as Error)?.name === 'AbortError') return;
+        setChecksError('Checks could not be loaded.');
+      });
+    return () => controller.abort();
+  }, [needsFetch, query.from, query.until, query.project, query.model]);
+  const checks = needsFetch ? (fetched?.checks ?? []) : report.checks;
   const { timeline, error } = useTimeline(
     pull ? `pr:${pull.number}` : null,
     pull?.project,
@@ -88,7 +152,14 @@ function Evidence({ report, close }: { report: Report; close: () => void }) {
             </p>
           </article>
         ))}
-        {report.checks.map((c) => (
+        {needsFetch && !fetched && !checksError && <p>Loading checks…</p>}
+        {checksError && <p role="alert">{checksError}</p>}
+        {fetched?.truncated && (
+          <p>
+            Showing {fetched.checks.length} of {fetched.total} checks.
+          </p>
+        )}
+        {checks.map((c) => (
           <article
             key={JSON.stringify([
               c.repo,
@@ -143,7 +214,7 @@ export function AnalyticsView({
   const [range, setRange] = useState(() =>
     analyticsWindow(new Date(views.now)),
   );
-  const [detail, setDetail] = useState<Report | null>(null);
+  const [detail, setDetail] = useState<Detail | null>(null);
   const [sort, setSort] = useState<{
     key: Column | 'model';
     ascending: boolean;
@@ -325,8 +396,13 @@ export function AnalyticsView({
           {heading('Period')}
           <button
             class="measure-row"
-            disabled={!report.landed && !report.checks.length}
-            onClick={() => setDetail(report)}
+            disabled={!report.landed && !report.retry.total}
+            onClick={() =>
+              setDetail({
+                report,
+                query: { from: range.from, until: range.until, project, model },
+              })
+            }
           >
             <strong>Selected period</strong>
             <Values row={report} />
@@ -350,8 +426,18 @@ export function AnalyticsView({
             <button
               key={row.from}
               class="measure-row"
-              disabled={!row.landed && !row.checks.length}
-              onClick={() => setDetail(row)}
+              disabled={!row.landed && !row.retry.total}
+              onClick={() =>
+                setDetail({
+                  report: row,
+                  query: {
+                    from: row.from,
+                    until: next(row.from),
+                    project,
+                    model,
+                  },
+                })
+              }
             >
               <strong>{date(row.from)}</strong>
               <Values row={row} />
@@ -387,9 +473,18 @@ export function AnalyticsView({
               </summary>
               <button
                 onClick={() =>
-                  setDetail(
-                    analytics(available, { ...range, model: row.model }),
-                  )
+                  setDetail({
+                    report: analytics(available, {
+                      ...range,
+                      model: row.model,
+                    }),
+                    query: {
+                      from: range.from,
+                      until: range.until,
+                      project,
+                      model: row.model,
+                    },
+                  })
                 }
               >
                 View {row.landed} {row.landed === 1 ? 'landing' : 'landings'}{' '}
@@ -405,7 +500,13 @@ export function AnalyticsView({
         class="panel"
         label="Contributing work"
       >
-        {detail && <Evidence report={detail} close={() => setDetail(null)} />}
+        {detail && (
+          <Evidence
+            report={detail.report}
+            query={detail.query}
+            close={() => setDetail(null)}
+          />
+        )}
       </Dialog>
     </section>
   );

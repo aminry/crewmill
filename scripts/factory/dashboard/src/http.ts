@@ -16,6 +16,9 @@ import { Worker } from 'node:worker_threads';
  *   GET /api/state        the raw state.json, as the dashboard read it
  *   GET /api/issue?subject=issue:N   an issue and its linked attempts
  *   GET /api/task?subject=pr:N   a pull request's timeline from the event log
+ *   GET /api/analytics/checks?from=&until=&project=&model=&limit=   on-demand
+ *                         check-run evidence for the Analytics dialog
+ *   GET /healthz          lightweight loopback liveness probe (204 / 503)
  *   GET /setup            the page with the setup view open
  *   GET /api/setup        the setup view's data: the project's setup plan
  *   POST /api/setup/refresh   read the setup plan again (same-origin only)
@@ -55,6 +58,8 @@ import { renderShell } from './shell.ts';
 import type { SetupApply } from './setup-apply.ts';
 import type { SetupPlans } from './setup-plan.ts';
 import { setupPayloadData } from './setup-render.ts';
+import { readAnalyticsChecks, type Check } from './analytics.ts';
+import type { FactoryState as Fold } from '../../fold.ts';
 import { Store } from './store.ts';
 import {
   readIssueHistory,
@@ -357,6 +362,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
 
   /** The views' data as this listener's page gets it. */
   function viewsFor(listener: Listener, project: DashboardProject): ViewData {
+    const { analytics: ownAnalytics, ...ownViews } = project.store.views!;
     return {
       ...(projects.length > 1 || project.id
         ? {
@@ -369,15 +375,18 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             ),
           }
         : {}),
-      ...project.store.views!,
+      ...ownViews,
+      ...(!several && ownAnalytics ? { analytics: ownAnalytics } : {}),
       ...(loading.has(project) ? { message: 'Loading dashboard data…' } : {}),
       version: project.store.version,
       interactive: interactiveFor(listener, project),
       // The project switcher: every project with what waits for the owner in it.
       ...(several
         ? {
-            analyticsProjects: projects.flatMap(
-              ({ store }) => store.views?.analytics ?? [],
+            analyticsProjects: projects.flatMap(({ store }) =>
+              store.views?.analytics
+                ? [{ ...store.views.analytics, version: store.version }]
+                : [],
             ),
             taskProjects: projects.flatMap(({ store }) =>
               store.views?.tasks
@@ -524,7 +533,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       projects.map(({ store }) => [
         store.views?.needs,
         store.views?.asks,
-        store.views?.analytics,
+        store.analyticsDigest,
         store.views?.tasks,
         store.views?.agents,
         store.views?.hostSlots,
@@ -934,6 +943,88 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         res.on('error', drop);
         return;
       }
+      case '/api/analytics/checks': {
+        const params = new URL(req.url ?? '/', 'http://dashboard.example')
+          .searchParams;
+        const fromText = params.get('from') ?? '';
+        const untilText = params.get('until') ?? '';
+        const fromMs = Date.parse(fromText);
+        const untilMs = Date.parse(untilText);
+        if (
+          !Number.isFinite(fromMs) ||
+          !Number.isFinite(untilMs) ||
+          !(fromMs < untilMs)
+        ) {
+          send(
+            res,
+            400,
+            'application/json; charset=utf-8',
+            JSON.stringify({ error: 'Choose a valid UTC date range.' }),
+            noStore,
+            head,
+          );
+          return;
+        }
+        const limitParam = params.get('limit');
+        let limit = 200;
+        if (limitParam !== null && limitParam !== '') {
+          if (!/^[1-9]\d{0,4}$/.test(limitParam)) {
+            send(
+              res,
+              400,
+              'application/json; charset=utf-8',
+              JSON.stringify({ error: 'Limit must be a positive integer.' }),
+              noStore,
+              head,
+            );
+            return;
+          }
+          limit = Math.min(500, Number(limitParam));
+        }
+        const modelParam = params.get('model') ?? '';
+        if (modelParam.length > 200) {
+          send(
+            res,
+            400,
+            'application/json; charset=utf-8',
+            JSON.stringify({ error: 'Invalid model filter.' }),
+            noStore,
+            head,
+          );
+          return;
+        }
+        const selectedProjects =
+          requested === null || requested === ''
+            ? projects
+            : projects.filter(({ id }) => id === requested);
+        if (
+          requested !== null &&
+          requested !== '' &&
+          !selectedProjects.length
+        ) {
+          send(
+            res,
+            404,
+            'text/plain; charset=utf-8',
+            'No such project.\n',
+            noStore,
+            head,
+          );
+          return;
+        }
+        void serveAnalyticsChecks(
+          selectedProjects,
+          {
+            from: fromMs,
+            until: untilMs,
+            model: modelParam || undefined,
+            limit,
+          },
+          res,
+          head,
+        );
+        return;
+      }
       case '/api/issue': {
         const subject =
           new URL(req.url ?? '/', 'http://dashboard.example').searchParams.get(
@@ -1263,6 +1354,99 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     } catch {
       refuse(path, 503, target.failure);
       return json(503, { error: target.unavailable });
+    }
+  }
+
+  /** On-demand check-run evidence for the Analytics dialog, streamed from events.jsonl. */
+  async function serveAnalyticsChecks(
+    targets: readonly DashboardProject[],
+    filter: { from: number; until: number; model?: string; limit: number },
+    res: ServerResponse,
+    head: boolean,
+  ) {
+    const noStore = { 'Cache-Control': 'no-store' };
+    try {
+      // Match ui/analytics.ts: one latest snapshot per repository slug.
+      // Capture summary and state synchronously before any await.
+      const latest = new Map<
+        string,
+        {
+          project: DashboardProject;
+          summary: NonNullable<NonNullable<Store['views']>['analytics']>;
+          state: NonNullable<Store['state']>;
+        }
+      >();
+      for (const one of targets) {
+        const summary = one.store.views?.analytics;
+        const state = one.store.state;
+        if (
+          !summary ||
+          !state ||
+          summary.unavailable.includes('repository') ||
+          summary.unavailable.includes('events')
+        )
+          continue;
+        const key = summary.repo.toLowerCase();
+        const previous = latest.get(key);
+        if (
+          !previous ||
+          Date.parse(previous.summary.asOf) < Date.parse(summary.asOf)
+        )
+          latest.set(key, { project: one, summary, state });
+      }
+      const checks: Check[] = [];
+      let total = 0;
+      for (const { project: one, summary, state } of latest.values()) {
+        const pulls = filter.model
+          ? new Set(
+              summary.landings
+                .filter((l) => l.model === filter.model)
+                .map((l) => l.number),
+            )
+          : undefined;
+        const asOfMs = Date.parse(summary.asOf);
+        const now = new Date(
+          Number.isFinite(asOfMs)
+            ? asOfMs
+            : (one.store.options.now ?? Date.now)(),
+        );
+        const rows = await readAnalyticsChecks(
+          one.store.options.logPath,
+          state as unknown as Fold,
+          summary.project,
+          summary.repo,
+          now,
+          { from: filter.from, until: filter.until, pulls },
+        );
+        total += rows.length;
+        for (const row of rows) {
+          if (checks.length >= filter.limit) break;
+          checks.push(row);
+        }
+      }
+      send(
+        res,
+        200,
+        'application/json; charset=utf-8',
+        JSON.stringify({
+          checks,
+          total,
+          truncated: total > checks.length,
+        }),
+        noStore,
+        head,
+      );
+    } catch {
+      send(
+        res,
+        503,
+        'application/json; charset=utf-8',
+        JSON.stringify({
+          error: 'The event log could not be read. Try again.',
+        }),
+        noStore,
+        head,
+      );
     }
   }
 

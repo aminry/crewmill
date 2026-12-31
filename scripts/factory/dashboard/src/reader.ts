@@ -13,7 +13,7 @@ const createStore = () =>
 
 let store = createStore();
 export type ReaderUpdate =
-  | Pick<Store, 'snapshot' | 'model' | 'views'>
+  | Pick<Store, 'snapshot' | 'model' | 'views' | 'analyticsDigest'>
   | { failure: string }
   | 'unchanged';
 
@@ -26,8 +26,8 @@ function publish(tick: boolean) {
       port.postMessage('unchanged');
       return;
     }
-    const { snapshot, model, views } = store;
-    port.postMessage({ snapshot, model, views });
+    const { snapshot, model, views, analyticsDigest } = store;
+    port.postMessage({ snapshot, model, views, analyticsDigest });
   } catch (error) {
     // Rotation can race open(). Discard any partially advanced cursor and
     // retry from the snapshot on the next poll.
