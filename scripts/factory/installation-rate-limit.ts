@@ -684,18 +684,25 @@ type RetryBook = Record<string, RateLimitRetryEntry>;
 const retryStateFile = (root: string) => join(root, 'rate-limit-retries.json');
 const retryLockFile = (root: string) => join(root, 'rate-limit-retries.lock');
 
-function readRetryBook(root: string): RetryBook {
+function readRetryBook(root: string): { book: RetryBook; unreadable: boolean } {
+  let rawText: string;
   try {
-    const parsed: unknown = JSON.parse(
-      readFileSync(retryStateFile(root), 'utf8'),
-    );
+    rawText = readFileSync(retryStateFile(root), 'utf8');
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { book: {}, unreadable: false }
+      : { book: {}, unreadable: true };
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawText);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
-      return {};
+      return { book: {}, unreadable: true };
     const book: RetryBook = {};
     for (const [key, raw] of Object.entries(
       parsed as Record<string, unknown>,
     )) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return { book: {}, unreadable: true };
       const entry = raw as Partial<RateLimitRetryEntry>;
       if (
         typeof entry.head === 'string' &&
@@ -716,11 +723,13 @@ function readRetryBook(root: string): RetryBook {
             ? { lastRunId: entry.lastRunId }
             : {}),
         };
+      } else {
+        return { book: {}, unreadable: true };
       }
     }
-    return book;
+    return { book, unreadable: false };
   } catch {
-    return {};
+    return { book: {}, unreadable: true };
   }
 }
 
@@ -730,13 +739,19 @@ function saveRetryBook(root: string, book: RetryBook) {
   renameSync(file + '.new', file);
 }
 
-/** Current retry count and last retry timestamp for `(key, head)`. */
+/**
+ * Current retry count and last retry timestamp for `(key, head)`. Fails closed
+ * (returns count at the retry cap) when an existing retry ledger is unreadable
+ * or damaged.
+ */
 export function readRateLimitRetry(
   root: string,
   key: string,
   head: string,
-): { count: number; lastAt?: string; lastRunId?: number } {
-  const entry = readRetryBook(root)[key];
+): { count: number; lastAt?: string; lastRunId?: number; unreadable?: true } {
+  const { book, unreadable } = readRetryBook(root);
+  if (unreadable) return { count: RATE_LIMIT_MAX_RETRIES, unreadable: true };
+  const entry = book[key];
   if (!entry || entry.head !== head) return { count: 0 };
   return {
     count: entry.count,
@@ -747,7 +762,8 @@ export function readRateLimitRetry(
 
 /**
  * Record one installation HTTP 403 retry for `(key, head)`. Resets the count
- * when `head` changes. Returns null if the retry ledger cannot be written.
+ * when `head` changes. Returns null if the retry ledger is unreadable or
+ * cannot be written.
  */
 export function recordRateLimitRetry(
   paths: Paths,
@@ -757,7 +773,8 @@ export function recordRateLimitRetry(
   try {
     ensureRoot(paths);
     return withLock(retryLockFile(paths.root), () => {
-      const book = readRetryBook(paths.root);
+      const { book, unreadable } = readRetryBook(paths.root);
+      if (unreadable) return null;
       const prior = book[key];
       const count = prior && prior.head === input.head ? prior.count + 1 : 1;
       const next: RateLimitRetryEntry = {

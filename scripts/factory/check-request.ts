@@ -603,20 +603,21 @@ export function requestChecks(options: RequestChecksOptions): number {
           },
         ],
         beforeWrite: () => {
-          const error = askChecks(run, settings, {
+          if (
+            rateLimitRetryRunId !== undefined &&
+            !recordRateLimitRetry(options.paths, `checks:${pr}`, {
+              head,
+              at: at.toISOString(),
+              runId: rateLimitRetryRunId,
+            })
+          )
+            return 'could not record the installation HTTP 403 retry state';
+          return askChecks(run, settings, {
             number: pr,
             head,
             branch: pull.head.ref,
             labels: pull.labels,
           });
-          if (error !== undefined) return error;
-          if (rateLimitRetryRunId !== undefined)
-            recordRateLimitRetry(options.paths, `checks:${pr}`, {
-              head,
-              at: at.toISOString(),
-              runId: rateLimitRetryRunId,
-            });
-          return undefined;
         },
       };
     },

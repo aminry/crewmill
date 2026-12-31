@@ -142,7 +142,7 @@ import {
 import { json, type Runner } from './runner.ts';
 import { HANDOFF_WAIT_MS } from './seat-handoff.ts';
 import { writePrivate } from './seat-state.ts';
-import { pullHeldByDecision } from './task-idle.ts';
+import { isHeldPull, pullHeldByDecision } from './task-idle.ts';
 import { issuesNamedBy } from './task-runner.ts';
 
 /** The states of the design's table, and `working` for a head that is its owner's with nothing due. */
@@ -2086,6 +2086,21 @@ function pass(deps: MoverDeps): string[] {
         record.skip = 'base';
         return;
       }
+      if (
+        heldByDecision() ||
+        (pull.labels &&
+          (isHeldPull(PRODUCT_REPO, pull.labels) ||
+            pull.labels.some(({ name }) => name === 'queued')))
+      )
+        return;
+      if (
+        !recordRateLimitRetry(deps.paths, `checks:${number}`, {
+          head,
+          at,
+          runId,
+        })
+      )
+        return;
       const action = remember({ kind: 'retry-checks', at });
       const labels =
         pull.labels ??
@@ -2097,11 +2112,6 @@ function pass(deps: MoverDeps): string[] {
         head,
         branch: pull.branch,
         labels,
-      });
-      recordRateLimitRetry(deps.paths, `checks:${number}`, {
-        head,
-        at,
-        runId,
       });
       action.result = error === undefined ? 'done' : 'error';
       save();
@@ -2257,26 +2267,33 @@ function pass(deps: MoverDeps): string[] {
       reads += 1;
       const pull = pulls.read(pr);
       if (!pull || pull.head !== head) return;
-      if (!pull.base || !isLandingBase(pull.base)) {
-        record.skip = 'base';
+      if (pull.base !== PRODUCT.base) return;
+      if (
+        heldByDecision() ||
+        (pull.labels &&
+          (isHeldPull(PRODUCT_REPO, pull.labels) ||
+            pull.labels.some(({ name }) => name === 'queued')))
+      )
         return;
-      }
+      if (
+        !recordRateLimitRetry(deps.paths, `gate:${number}`, {
+          head,
+          at,
+          runId,
+        })
+      )
+        return;
       const action = remember({ kind: 'retry-gate', at });
       const reply = run(
         'gh',
         gateDispatchArgs(
           PRODUCT_REPO,
-          pull.base,
+          PRODUCT.base,
           { workflow: PRODUCT.workflows.reviewGates },
           pr,
         ),
         { timeoutMs: 20_000 },
       );
-      recordRateLimitRetry(deps.paths, `gate:${number}`, {
-        head,
-        at,
-        runId,
-      });
       action.result = reply.code === 0 ? 'done' : 'error';
       save();
       deps.out(

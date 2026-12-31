@@ -16,6 +16,8 @@ import {
   rateLimitIncidentLines,
   rateLimitRetryGate,
   readRateLimitBurst,
+  readRateLimitRetry,
+  recordRateLimitRetry,
   type RateLimitDeps,
   type RateLimitJob,
   type RateLimitNote,
@@ -649,5 +651,21 @@ describe('bounded backoff and retry cap for installation HTTP 403 failures', () 
         nowMs: Date.parse(failedAt) + 60 * MINUTE,
       }),
     ).toEqual({ allowed: false, reason: 'cap' });
+
+    // Damaged retry ledger fails closed at the retry cap and refuses writes.
+    const where = makePaths();
+    const headSha = 'a'.repeat(40);
+    writeFileSync(join(where.root, 'rate-limit-retries.json'), '{not-json');
+    expect(readRateLimitRetry(where.root, 'checks:1', headSha)).toEqual({
+      count: RATE_LIMIT_MAX_RETRIES,
+      unreadable: true,
+    });
+    expect(
+      recordRateLimitRetry(where, 'checks:1', {
+        head: headSha,
+        at: failedAt,
+        runId: 1,
+      }),
+    ).toBeNull();
   });
 });
