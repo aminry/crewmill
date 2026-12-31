@@ -82,7 +82,7 @@ The `routingPolicy` object accepts these operating settings:
 | `boostHours`             | 48                                                | Time before reset or subscription expiry when the router prioritizes accounts with spare quota. Set to 0 to turn the boost off.                                                                                                          |
 | `reserved`               | Project's `usage.reserved`, or `{}`               | Map of account IDs to project routing role labels, including gates. Set to `{}` to clear reservations.                                                                                                                                   |
 | `builderRanking` | `projected` | Use `weeklyRemaining` to rank new builders by remaining weekly percentage, keeping a held choice within `bandPct` points. |
-| `builderFallbackOrder` | `[]` | Ordered providers or accounts for new builders after hard limits rule out all unlisted accounts, including `builderLastResort`. |
+| `builderFallbackOrder` | `[]` | Ordered providers or accounts for builder starts and replacements after hard limits rule out all unlisted accounts, including `builderLastResort`. |
 | `builderLastResort`      | `[]`                                              | Accounts a builder starts on only when every other account in its route is ruled out by a hard rule (a limit error, 100% use, an ended subscription or a reservation); over target does not count. G5, G6 and the desk are not affected. |
 
 `crewmill config show` also prints `routingTarget` with the effective `targetPct` and its `source` (`operating.routingPolicy.targetPct`, `project.usage.routingPolicy.targetPct`, or `project.usage.weeklyPct`).

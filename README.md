@@ -97,6 +97,8 @@ The same fields go under `usage.routingPolicy` in the project file.
 By default builders use projected headroom (`projected`) and the ordered list is empty.
 
 `weeklyRemaining` chooses the largest unused percentage of the active weekly window, even above the projected target.
+The router subtracts the estimated cost of earlier starts in the same tick from fresh readings for ranking and reports the observed share in the note.
+Readings older than the projection freshness limit count as unknown.
 A role keeps its eligible account within `bandPct` percentage points of the best (default 10), with route order breaking other ties.
 The route note shows remaining shares and names missing readings.
 Unreadable accounts and per-use Gemini CLI take route order after readable subscriptions and can still take a start.
@@ -105,7 +107,8 @@ Unreadable accounts and per-use Gemini CLI take route order after readable subsc
 For example, `antigravity` covers both pools while `antigravity-claude` covers one.
 The existing `builderLastResort` group comes after ordinary accounts and before ordered fallbacks.
 Weekly ranking and an opened ordered fallback take precedence over outcome routing.
-These settings apply only to fresh builder starts.
+Weekly ranking applies to fresh builder starts.
+The fallback order also applies when replacing a builder stuck at its limit.
 
 ## Documentation
 

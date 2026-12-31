@@ -671,6 +671,8 @@ test('the current lead can apply routing settings and see their defaults and aud
   const identity = { PASEO_AGENT_ID: lead, FACTORY_AGENT_ROLE: 'lead' };
   const before = JSON.parse(f.run(['config', 'show']).stdout);
   expect(before.routingPolicy).toMatchObject({
+    builderRanking: 'projected',
+    builderFallbackOrder: [],
     targetPct: 90,
     secondSessionMarginPct: 10,
     preferred: ['claude', 'antigravity-claude'],

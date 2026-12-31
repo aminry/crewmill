@@ -13,6 +13,10 @@
 //    (capacity.json), and current usage at 100% (less `margin` for second
 //    sessions) on either the 5-hour or weekly window. Projected quota never
 //    blocks a start.
+// For builder starts and replacements, builderFallbackOrder opens one group
+// at a time after hard exclusions. Fresh starts may use weeklyRemaining
+// instead of steps 2-4, keeping a held account inside the remaining-share band.
+//
 // 2. The target: an account whose projected use at its weekly reset (B1,
 //    usage-projection.ts), with one more session of the role, passes the
 //    target is ruled out, unless it is the last option. With no fresh
@@ -62,6 +66,7 @@ import {
   projectionLines,
   resetErrors,
   projectUsage,
+  staleAfterMs,
   type AccountProjection,
 } from './usage-projection.ts';
 import { cannotStart, type ProvidersReading } from './runtime-providers.ts';
@@ -120,6 +125,7 @@ export interface Candidate {
   lastResort: boolean;
   fallbackIndex?: number;
   remainingPct?: number;
+  afterPlannedPct?: number;
   /** Starts this tick has already placed on the account. */
   planned: number;
   /** -1 end-of-window boost, 0 preferred, 1 other within target, 2 unknown, 3 over target. */
@@ -161,14 +167,14 @@ function byRemaining(
   held: Choice | null,
   bandPct: number,
 ): Candidate {
-  const best = Math.max(...open.map((one) => one.remainingPct ?? -Infinity));
+  const best = Math.max(...open.map((one) => one.afterPlannedPct ?? -Infinity));
   const current = open.find((one) => one.account === held?.account);
   if (
-    current?.remainingPct !== undefined &&
-    best - current.remainingPct <= bandPct
+    current?.afterPlannedPct !== undefined &&
+    best - current.afterPlannedPct <= bandPct
   )
     return current;
-  return open.find((one) => one.remainingPct === best) ?? open[0]!;
+  return open.find((one) => one.afterPlannedPct === best) ?? open[0]!;
 }
 
 export function openCandidates(candidates: Candidate[], builderStart: boolean) {
@@ -404,7 +410,9 @@ export class Router {
       }
       const planned = this.planned.get(account) ?? { starts: 0, pct: 0 };
       const projection = this.projections.get(account);
-      const order = builderStart ? this.policy.builderFallbackOrder : undefined;
+      const order = isBuilderRole(role)
+        ? this.policy.builderFallbackOrder
+        : undefined;
       const fallbackIndex =
         order?.findIndex(
           (name) => name === account || name === entry.provider,
@@ -477,8 +485,14 @@ export class Router {
         preferred,
         lastResort,
         ...(fallbackIndex >= 0 ? { fallbackIndex } : {}),
-        ...(builderStart && reading && account !== GEMINI_CLI
-          ? { remainingPct: 100 - reading.usedPct }
+        ...((builderStart || order?.length) &&
+        reading &&
+        account !== GEMINI_CLI &&
+        now.getTime() - Date.parse(reading.observedAt) <= staleAfterMs()
+          ? {
+              remainingPct: 100 - reading.usedPct,
+              afterPlannedPct: 100 - reading.usedPct - planned.pct,
+            }
           : {}),
         planned: planned.starts,
         tier:
