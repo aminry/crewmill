@@ -761,6 +761,83 @@ function runnerFixture(upstream?: Runner) {
   };
 }
 
+test('runner review receipts carry a large clone and its neighbor across daily passes', () => {
+  const f = runnerFixture();
+  const program = join(f.base, 'program');
+  mkdirSync(join(program, HANDOVER_DIR), { recursive: true });
+  const ids = [randomUUID(), randomUUID()];
+  const folders = ids.map((id) => join(f.runner, 'scratch', 'review-' + id));
+  const at = new Date(OLD_TIME).toISOString();
+  const rows = folders.map((folder, i) => {
+    const code = join(folder, 'code');
+    mkdirSync(code, { recursive: true });
+    git(code, 'init', '-q', '-b', 'main');
+    git(
+      code,
+      'remote',
+      'add',
+      'origin',
+      'https://github.com/' + PRODUCT_REPO + '.git',
+    );
+    const input = Array.from(
+      { length: i ? 1 : 98 },
+      (_, n) =>
+        `commit refs/heads/b${n}\ncommitter Test <test@example.org> 1234567890 +0000\ndata 3\n${i}${String(n).padStart(2, '0')}\n\n`,
+    ).join('');
+    expect(
+      spawnSync('git', ['-C', code, 'fast-import', '--quiet'], { input })
+        .status,
+    ).toBe(0);
+    git(code, 'checkout', '-q', '--detach', 'b0');
+    return {
+      id: ids[i],
+      repo: PRODUCT_REPO,
+      number: i + 1,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: git(code, 'rev-parse', 'HEAD'),
+      host: f.host,
+      status: 'finished',
+      requestedAt: at,
+      archivedAt: at,
+      attempts: 1,
+      verdict: { word: 'APPROVE', id: i + 1 },
+      cost: { amount: 1, model: 'test', at, created: at },
+    };
+  });
+  writeFileSync(join(f.install, 'review-sessions.json'), JSON.stringify(rows));
+  const requests: string[][] = [];
+  const run: Runner = (cmd, args, options) => {
+    if (cmd !== 'gh') return f.deps().run(cmd, args, options);
+    const meter = { remaining: 4500, limit: 5000 };
+    if (args[1] === 'rate_limit')
+      return {
+        code: 0,
+        stdout: JSON.stringify({ resources: { core: meter, graphql: meter } }),
+        stderr: '',
+      };
+    const tips = [
+      ...args.at(-1)!.matchAll(/object\(oid:"([a-f0-9]{40})"\)/g),
+    ].map((match) => match[1]!);
+    requests.push(tips);
+    const data = Object.fromEntries(
+      tips.map((oid, i) => [
+        'r' + i,
+        { id: 'runnerRepo', nameWithOwner: PRODUCT_REPO, object: { oid } },
+      ]),
+    );
+    return { code: 0, stdout: JSON.stringify({ data }), stderr: '' };
+  };
+  const pass = () => f.pass({ program, runtime: f.runtime, mode: 'on', run });
+  pass();
+  expect(requests[0]).toHaveLength(96);
+  expect(existsSync(folders[0]!)).toBe(true);
+  pass();
+  expect(requests.map((batch) => batch.length)).toEqual([96, 3]);
+  expect(new Set(requests.flat()).size).toBe(99);
+  expect(folders.filter(existsSync), f.logs.join(' ')).toEqual([]);
+});
+
 test('a private runner workspace survives a push that outlived its grant', () => {
   const f = runnerFixture();
   const workspace = f.retain('draining');

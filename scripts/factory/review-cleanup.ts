@@ -83,12 +83,9 @@ function release(
       downloads(item.path);
       return false;
     }
-    for (const clone of item.clones ?? [])
-      for (const oid of clone.commits) proof.check(clone.repository, oid);
     return true;
   });
-  proof.resolve();
-  proof.persist();
+  proof.resolveReviews(candidates);
   for (const item of candidates) {
     const name = basename(item.path);
     if (

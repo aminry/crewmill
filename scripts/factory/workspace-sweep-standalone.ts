@@ -1556,7 +1556,11 @@ export function standaloneWorkspaceSweep(
         ? 'finished'
         : true;
     },
-    new CommitProof(deps.run),
+    new CommitProof(
+      deps.run,
+      join(homeOf(deps), 'runner-sweep-commits.json'),
+      now.getTime(),
+    ),
   );
   const prior = fresh ? strings(state.remote) : {};
   const would = (one: Candidate) => {
