@@ -44,7 +44,8 @@ interface Cleanup {
 }
 
 // Queue all tips together. A tracking ref in the reviewer's own clone
-// cannot by itself prove a push.
+// cannot by itself prove a push. Remove confirmed removable folders before
+// spending time on download pruning for kept folders.
 function release(
   deps: Cleanup,
   entries: FolderReading[],
@@ -70,13 +71,15 @@ function release(
       deps.out('kept downloads for ' + basename(path) + ': unavailable');
     }
   };
+  const pruneQueue: string[] = [];
   const candidates = entries.filter((item) => {
     const name = basename(item.path);
     if (!REVIEW_FOLDER.test(name) || !ready(name)) return false;
     if (item.keep || item.reserved) {
       deps.out('kept ' + name + ': ' + (item.keep ?? 'reserved'));
       // Only evidence from a completed review inspection permits partial cleanup.
-      if (!item.reserved && item.disposableDownloads) downloads(item.path);
+      if (!item.reserved && item.disposableDownloads)
+        pruneQueue.push(item.path);
       return false;
     }
     if (
@@ -85,7 +88,7 @@ function release(
       )
     ) {
       deps.out('kept ' + name + ': unknown checkout repository');
-      downloads(item.path);
+      pruneQueue.push(item.path);
       return false;
     }
     return true;
@@ -100,7 +103,7 @@ function release(
         clone.commits.some((oid) => !proof.check(clone.repository, oid)),
       )
     ) {
-      downloads(item.path);
+      pruneQueue.push(item.path);
       deps.out('kept ' + name + ': unconfirmed commit');
       continue;
     }
@@ -123,6 +126,51 @@ function release(
       );
     }
   }
+  for (const path of pruneQueue) {
+    if (Date.now() >= deadline) break;
+    downloads(path);
+  }
+}
+
+function pruneLocalReview(
+  deps: Cleanup,
+  path: string,
+  hourly: boolean,
+  deadline: number,
+) {
+  const { root, home, active, run } = deps;
+  const safe = () =>
+    !rootFault(root, deps.check) &&
+    !existsSync(join(home, 'scratch-sweep.off'));
+  const allowed = (folder: string) =>
+    safe() && deps.authorize(basename(folder)) && safe();
+  if (!safe()) throw Error('untrusted scratch root');
+  if (!hasReviewDownloads(path, home, root, deadline)) return;
+  // A partial listing cannot grant permission to prune downloads.
+  if (hourly) {
+    const full = inspectFolders(
+      home,
+      active,
+      run,
+      [path],
+      root,
+      deps.cwd,
+      undefined,
+      deadline,
+    ).scratch[0];
+    if (!full || full.reserved || (full.keep && !full.disposableDownloads))
+      return;
+  }
+  pruneReviewDownloads(
+    home,
+    active,
+    run,
+    path,
+    root,
+    deps.cwd,
+    () => allowed(path),
+    deadline,
+  );
 }
 
 function cleanLocalReviews(
@@ -131,6 +179,7 @@ function cleanLocalReviews(
   ready: (name: string) => boolean,
   hourly = false,
   deadline = Infinity,
+  prunable?: string[],
 ) {
   const { root, home, active, run } = deps;
   const safe = () =>
@@ -202,17 +251,11 @@ function cleanLocalReviews(
       rmSync(item.path, { recursive: true });
     },
     (path) => {
-      // A partial listing cannot grant permission to prune downloads.
-      if (hourly) {
-        if (!hasReviewDownloads(path)) return;
-        const full = inspect([path])[0];
-        if (!full || full.reserved || (full.keep && !full.disposableDownloads))
-          return;
+      if (prunable) {
+        prunable.push(path);
+        return;
       }
-      if (allowed(path))
-        pruneReviewDownloads(home, active, run, path, root, deps.cwd, () =>
-          allowed(path),
-        );
+      pruneLocalReview(deps, path, hourly, deadline);
     },
     deadline,
   );
@@ -279,6 +322,10 @@ export function retiredFolder(
   }
 }
 
+// Cap download pruning to a bounded share of the hourly pass budget so kept
+// folders cannot starve rotation progress across removable reviews.
+const PRUNE_BUDGET_SHARE = 6;
+
 // An independent hourly slice keeps going even between daily scratch listings.
 // Rotate past expensive or permanently dirty checkouts.
 export function drainReviews(
@@ -296,6 +343,7 @@ export function drainReviews(
     return;
   }
   const deadline = Date.now() + budgetMs;
+  const pruneBudget = Math.floor(budgetMs / PRUNE_BUDGET_SHARE);
   const file = join(deps.home, 'scratch-review-cursor');
   let cursor = '';
   try {
@@ -308,9 +356,14 @@ export function drainReviews(
     paths.findIndex((name) => name > cursor),
   );
   const rotation = paths.slice(start).concat(paths.slice(0, start));
+  const prunable: string[] = [];
   let offset = 0;
   try {
-    while (offset < rotation.length && Date.now() < deadline) {
+    // Once at least one kept folder is prunable, reserve the prune share at
+    // the end of the pass so a large backlog cannot starve download pruning.
+    const rotationDeadline = () =>
+      prunable.length ? deadline - pruneBudget : deadline;
+    while (offset < rotation.length && Date.now() < rotationDeadline()) {
       if (existsSync(join(deps.home, 'scratch-sweep.off'))) break;
       const batch = rotation.slice(offset, offset + 4 * CHECKOUTS_PER_TICK);
       const last = cleanLocalReviews(
@@ -318,12 +371,54 @@ export function drainReviews(
         batch.map((name) => join(deps.root, name)),
         ready,
         true,
-        deadline,
+        rotationDeadline(),
+        prunable,
       );
       if (!last) break;
       const name = basename(last);
       writePrivate(file, name);
       offset += batch.indexOf(name) + 1;
+    }
+    if (
+      prunable.length &&
+      Date.now() < deadline &&
+      !existsSync(join(deps.home, 'scratch-sweep.off'))
+    ) {
+      const pruneDeadline = Math.min(deadline, Date.now() + pruneBudget);
+      const pruneFile = join(deps.home, 'scratch-review-prune-cursor');
+      let pruneCursor = '';
+      try {
+        pruneCursor = readFileSync(pruneFile, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      const unique = [...new Set(prunable)].sort((a, b) =>
+        basename(a) < basename(b) ? -1 : basename(a) > basename(b) ? 1 : 0,
+      );
+      const pruneStart = Math.max(
+        0,
+        unique.findIndex((path) => basename(path) > pruneCursor),
+      );
+      const queue = unique
+        .slice(pruneStart)
+        .concat(unique.slice(0, pruneStart));
+      for (const [index, path] of queue.entries()) {
+        if (
+          Date.now() >= pruneDeadline ||
+          existsSync(join(deps.home, 'scratch-sweep.off'))
+        )
+          break;
+        const name = basename(path);
+        try {
+          if (!ready(name)) continue;
+          pruneLocalReview(deps, path, true, pruneDeadline);
+        } catch (error) {
+          if (error instanceof ReviewStoreChanged) throw error;
+          deps.out('kept downloads for ' + name + ': unavailable');
+        }
+        if (Date.now() < pruneDeadline || index === 0)
+          writePrivate(pruneFile, name);
+      }
     }
   } catch (error) {
     if (!(error instanceof ReviewStoreChanged)) throw error;

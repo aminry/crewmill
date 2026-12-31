@@ -1,4 +1,4 @@
-import { existsSync, lstatSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { validRepository } from './scratch-git.ts';
 
@@ -20,23 +20,29 @@ export function indexProblem(metadata: string) {
   if (!index.isFile()) return 'invalid Git index';
 }
 
-export function metadataProblem(metadata: string) {
+export function metadataProblem(
+  metadata: string,
+  options?: { allowWorktrees?: boolean },
+) {
   for (const path of [
-    'worktrees',
+    ...(options?.allowWorktrees ? [] : ['worktrees']),
     'modules',
     'rebase-apply',
     'rebase-merge',
     'MERGE_HEAD',
+    'REBASE_HEAD',
     'CHERRY_PICK_HEAD',
     'REVERT_HEAD',
     'index.lock',
     'BISECT_LOG',
+    'BISECT_START',
     'sequencer',
     'refs/bisect',
+    'refs/rewritten',
     'info/grafts',
     'objects/info/alternates',
   ])
-    if (existsSync(join(metadata, path)))
+    if (lstatSync(join(metadata, path), { throwIfNoEntry: false }))
       return 'linked worktree or unfinished git operation';
 }
 
