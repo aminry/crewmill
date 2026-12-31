@@ -143,13 +143,16 @@ function clearKey(app: App | undefined) {
   app.pem = '';
 }
 
+const clientSecretCheck =
+  'Leave the generated client secret in place. The command discards its copy and nothing in the publisher uses it. Stop if you see a second or unrecognized client secret.';
+
 export function recovery(stage: string) {
   if (stage === 'uploaded')
     return 'Check the environment key metadata and App ID. Finish missing pins manually and resume with doctor --publisher on fresh heads. Never replace the uploaded key.';
   if (stage === 'installation')
-    return 'The App is registered. The environment key was not written and the in-memory copy was cleared. If installation finished, remove the unused App or manually generate and upload a replacement for the missing key.';
+    return `The App is registered. The environment key was not written and the in-memory copy was cleared. ${clientSecretCheck} If the environment key is missing, remove the unused App before starting over.`;
   if (stage === 'registered')
-    return 'Inspect the App and remove its generated client secret. Check environment key metadata. If missing, manually generate and upload a replacement or remove the unused App. If present, keep it and finish the ID and probes manually.';
+    return `Inspect the App. ${clientSecretCheck} Check environment key metadata. If the private key is missing, remove the unused App. If present, keep it and finish the ID and probes manually.`;
   return 'Stop. Run doctor --publisher and inspect existing registrations before any new attempt.';
 }
 
@@ -287,12 +290,12 @@ export async function firstApp(
     step = 'App verification';
     identity(app, plan);
     out(
-      `App ${app.id}. Open ${settings}. Delete the generated client secret. Verify zero secrets, private visibility, inactive webhook, no callback URLs, OAuth on install and device flow disabled. Stop if unreadable.`,
+      `App ${app.id}. Open ${settings}. ${clientSecretCheck} Verify private visibility, inactive webhook, no callback URLs, OAuth on install and device flow disabled. Stop if unreadable.`,
     );
     ensure(
       (await ask('Type verified followed by the App ID: ')) ===
         'verified ' + app.id,
-      'Private settings and client secret deletion were not confirmed.',
+      'App settings and the single generated client secret were not confirmed.',
     );
     out(
       `Install via https://github.com/apps/${plan.slug}/installations/new on only ${repo}. Refuse any user authorization.`,

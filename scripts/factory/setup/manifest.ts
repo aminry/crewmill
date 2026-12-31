@@ -13,10 +13,22 @@ export function verifySettings(data: Record<string, unknown>) {
     if (Object.hasOwn(data, key) && data[key] !== false)
       throw new Error('unexpected App setting');
   }
-  for (const key of ['callback_urls', 'client_secrets']) {
+  if (
+    Object.hasOwn(data, 'callback_urls') &&
+    (!Array.isArray(data.callback_urls) || data.callback_urls.length)
+  )
+    throw new Error('unexpected App setting');
+
+  // Neither GET /app nor manifest conversion documents a client_secrets list.
+  // Only the owner can recognize the generated entry in Settings.
+  if (Object.hasOwn(data, 'client_secrets')) {
+    const secrets = data.client_secrets;
     if (
-      Object.hasOwn(data, key) &&
-      (!Array.isArray(data[key]) || data[key].length)
+      !Array.isArray(secrets) ||
+      secrets.length > 1 ||
+      secrets.some(
+        (entry) => !entry || typeof entry !== 'object' || Array.isArray(entry),
+      )
     )
       throw new Error('unexpected App setting');
   }

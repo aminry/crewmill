@@ -1348,7 +1348,10 @@ Pin the intended unused lowercase App slug in the queue and project, with ID 1 a
    Open the one-use loopback link there within ten minutes and submit the form once.
    Check the organization and unchanged App name before accepting.
    Close the returned tab and use the terminal's organization settings link.
-3. Delete the generated client secret, refresh and verify an empty client secret list.
+3. Leave the generated client secret in place.
+   GitHub requires the last client secret to stay, and the command discards its copy immediately.
+   The publisher never uses it.
+   Stop if you see a second or unrecognized client secret.
    Check that the App is private, webhook inactive, callback list empty and user authorization on installation and device flow unchecked.
    GitHub omits these fields from its App read, so the owner must inspect each in Settings and type `verified <app-id>` only when all are visible and correct.
 4. Install with Only select repositories and exactly the approved repository.
@@ -1363,8 +1366,8 @@ Close the private window and terminal after a stop.
 Keep all links, codes, key material and generated secrets out of logs, shell arguments, tickets and chat.
 Only nonsecret attempt and upload markers live under `~/.local/state/crewmill/publisher/` keyed by repository ID.
 After interruption inspect the App settings, installations and environment key metadata before doing anything else.
-Remove any generated client secret.
-If no environment key exists, remove the unused App and installation or generate and upload a replacement manually.
+Leave the generated client secret in place and stop if a second or unrecognized client secret appears.
+If no environment key exists, remove the unused App and installation.
 Only after confirmed removal of an unused registration may the owner remove its local registration marker and explicitly start over.
 If the key exists, preserve it, finish any missing ID variable and pins manually and run `crewmill doctor --publisher <org/repo> <passing-sha> <failing-sha>` with fresh runs.
 For trial cleanup disable Actions, remove the environment and installation, delete the disposable App and repository and confirm their absence in organization settings.

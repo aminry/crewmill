@@ -670,7 +670,21 @@ test('register once, verify after upload and resume read only', async () => {
   );
 });
 
+test('keep the generated client secret and discard the local copy', async () => {
+  const t = fresh();
+  Object.assign(t.appData, { client_secrets: [{ id: 1 }] });
+  expect(await t.start()).toBe(0);
+  const instructions = t.lines.join(' ');
+  expect(instructions).toContain('Leave the generated client secret in place');
+  expect(instructions).toContain('discards its copy');
+  expect(instructions).toContain(
+    'Stop if you see a second or unrecognized client secret',
+  );
+});
+
 test.each([
+  'extra secrets',
+  'unknown secret',
   'owner',
   'public',
   'client_secrets',
@@ -689,6 +703,10 @@ test.each([
   'unreadable',
 ])('stop before upload for %s', async (reason) => {
   const t = fresh();
+  if (reason === 'extra secrets')
+    Object.assign(t.appData, { client_secrets: [{ id: 1 }, { id: 2 }] });
+  if (reason === 'unknown secret')
+    Object.assign(t.appData, { client_secrets: [null] });
   if (reason === 'owner') t.appData.owner.id++;
   if (
     [
@@ -719,6 +737,14 @@ test.each([
   if (reason === 'interrupted') t.answers[2] = 'stop';
   if (reason === 'unreadable') t.answers[1] = '';
   expect(await t.start()).toBe(1);
+  if (reason === 'unreadable') {
+    expect(t.lines.at(-2)).toContain(
+      'single generated client secret were not confirmed',
+    );
+    expect(t.lines.at(-1)).toContain(
+      'Leave the generated client secret in place',
+    );
+  }
   expect(t.writes).toEqual([]);
   expect(t.lines.join(' ')).not.toMatch(/temporary-code|sensitive-material/);
   expect(t.lines.at(-1)).toContain(
