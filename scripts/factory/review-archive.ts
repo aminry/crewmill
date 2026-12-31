@@ -36,7 +36,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 /** The single archive file earlier versions appended to: read, never written. */
 export const REVIEW_ARCHIVE = 'review-sessions-archive.jsonl';
@@ -420,4 +420,120 @@ export function appendReviewArchive(
       closeSync(fd);
     }
   }
+}
+
+/**
+ * Backfill missing `cost` fields onto archived review rows in place, rewriting
+ * only files that hold a matching row without a `cost`. Each changed file is
+ * written to a `0o600` temp file, fsynced and atomically renamed over the old
+ * one, then the archive index is updated to cover the new size. Call under
+ * `review-sessions.lock`.
+ */
+export function backfillReviewArchive(
+  root: string,
+  updates: ReadonlyMap<
+    string,
+    {
+      amount: number;
+      model: string;
+      at: string;
+      created: string;
+      estimated?: true;
+    }
+  >,
+  scope: ReviewHistoryScope,
+  guard: (path: string) => void,
+): Set<string> {
+  const updated = new Set<string>();
+  if (!updates.size) return updated;
+  const files = reviewArchiveFiles(root, scope);
+  if (!files.length) return updated;
+  let index: Index | undefined;
+  for (const file of files) {
+    let raw: string;
+    try {
+      const fd = openSync(
+        file,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile())
+          throw new Error('Unreadable review session archive');
+        const buf = Buffer.alloc(stat.size);
+        let total = 0;
+        while (total < buf.length) {
+          const read = readSync(fd, buf, total, buf.length - total, total);
+          if (read === 0) break;
+          total += read;
+        }
+        raw = buf.subarray(0, total).toString('utf8');
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    const trailing = raw.endsWith('\n');
+    const lines = (trailing ? raw.slice(0, -1) : raw).split('\n');
+    let changed = false;
+    const nextLines = lines.map((line) => {
+      if (!line) return line;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        return line;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+        return line;
+      const row = parsed as Record<string, unknown>;
+      if (typeof row.id !== 'string' || row.cost !== undefined) return line;
+      const cost = updates.get(row.id);
+      if (!cost) return line;
+      const next: Record<string, unknown> = { ...row, cost };
+      delete next.costMissing;
+      delete next.costRetrySince;
+      const serialized = JSON.stringify(next);
+      if (serialized.includes('\n'))
+        throw new Error('A review archive line holds a newline');
+      changed = true;
+      updated.add(row.id);
+      return serialized;
+    });
+    if (!changed) continue;
+    guard(file);
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    const data = `${nextLines.join('\n')}${trailing ? '\n' : ''}`;
+    const fd = openSync(temporary, 'wx', 0o600);
+    try {
+      try {
+        fchmodSync(fd, 0o600);
+        writeFileSync(fd, data);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(temporary, file);
+    } catch (error) {
+      rmSync(temporary, { force: true });
+      throw error;
+    }
+    const dir = openSync(root, constants.O_RDONLY);
+    try {
+      fsyncSync(dir);
+    } finally {
+      closeSync(dir);
+    }
+    index ??= readIndex(root);
+    index[basename(file)] = summarize(file);
+  }
+  if (index) {
+    for (const name of presentFiles(root))
+      if (!trustedEntry(root, index, name))
+        index[name] = summarize(join(root, name));
+    writeIndex(root, index, guard);
+  }
+  return updated;
 }

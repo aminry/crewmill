@@ -49,7 +49,11 @@ import {
 import type { ProjectFile } from './project-types.ts';
 import { PRODUCT_DIR } from './product.ts';
 import { analyzeProjectModels, renderWeeklyModelSection } from './models.ts';
-import { readAllReviews } from './review-request.ts';
+import {
+  backfillReviewCosts,
+  readAllReviews,
+  type ReviewRequest,
+} from './review-request.ts';
 import { BASELINE, reviewCostSummary } from './review-cost.ts';
 import {
   addUsage,
@@ -57,6 +61,7 @@ import {
   emptyUsage,
   MISSING,
   readSessionTokens,
+  sessionCostReader,
   type SessionTokens,
   type Usage,
 } from './tokens.ts';
@@ -243,7 +248,7 @@ function reportMissing(deps: Deps, since: string) {
     writeFileSync(marker, since, { mode: 0o600 });
 }
 
-/** Append only missing session-days. Reports key transcript totals by session and UTC day. */
+/** Append only missing session-days and backfill missing finished review costs from retained transcripts. */
 export function recoverTokens(
   deps: Deps,
   from: string,
@@ -259,15 +264,34 @@ export function recoverTokens(
     throw new Error('Choose 1 to 31 UTC days to recover');
   const days: string[] = [];
   for (let day = from; day <= through; day = dayBefore(day, -1)) days.push(day);
-  const tokens = readSessionTokens(
-    deps.dirs,
-    days,
-    (deps.project ?? PROJECT).team,
-  );
+  const team = (deps.project ?? PROJECT).team;
+  const tokens = readSessionTokens(deps.dirs, days, team);
   const path = snapshotsPath(deps.paths);
+  let snapshotAgents = new Map<
+    string,
+    { cost: number; model: string; created: string }
+  >();
   const reconcile = () => {
     let count = 0;
     const existing = readSnapshots(deps.paths);
+    snapshotAgents = new Map();
+    for (const one of existing) {
+      for (const [id, agent] of Object.entries(one.agents)) {
+        if (
+          typeof agent.cost !== 'number' ||
+          !Number.isFinite(agent.cost) ||
+          agent.cost <= 0
+        )
+          continue;
+        const prior = snapshotAgents.get(id);
+        if (!prior || agent.cost >= prior.cost)
+          snapshotAgents.set(id, {
+            cost: agent.cost,
+            model: agent.model || 'unknown',
+            created: agent.created,
+          });
+      }
+    }
     for (const [id, session] of Object.entries(tokens)) {
       const missing = Object.fromEntries(
         Object.entries(session.days ?? {}).filter(
@@ -294,9 +318,57 @@ export function recoverTokens(
     }
     return { sessions: Object.keys(tokens).length, sessionDays: count };
   };
-  if (!write) return reconcile();
-  mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
-  return withLock(path + '.lock', reconcile);
+  let result: { sessions: number; sessionDays: number; reviews?: number };
+  if (!write) result = reconcile();
+  else {
+    mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
+    result = withLock(path + '.lock', reconcile);
+  }
+  const since = new Date(`${from}T00:00:00.000Z`);
+  const candidates = readAllReviews(deps.paths, { since }).filter((row) => {
+    if (row.status !== 'finished' || !row.archivedAt || !row.agent || row.cost)
+      return false;
+    const at = row.finishedAt ?? row.archivedAt;
+    const day = at.slice(0, 10);
+    return day >= from && day <= through;
+  });
+  if (candidates.length) {
+    const readCost = sessionCostReader(deps.dirs, team);
+    const updates = new Map<string, NonNullable<ReviewRequest['cost']>>();
+    for (const row of candidates) {
+      const createdMs = Date.parse(row.startedAt ?? '');
+      const reading = readCost(
+        row.agent!,
+        Number.isFinite(createdMs) ? createdMs : undefined,
+      );
+      const snap = snapshotAgents.get(row.agent!);
+      if (reading.status === 'ok') {
+        updates.set(row.id, {
+          amount: reading.amount,
+          at: row.finishedAt ?? row.archivedAt ?? deps.now().toISOString(),
+          model: reading.model ?? snap?.model ?? 'unknown',
+          created:
+            reading.created ??
+            snap?.created ??
+            row.startedAt ??
+            row.requestedAt,
+          ...(reading.estimated ? { estimated: true as const } : {}),
+        });
+      } else if (snap && reading.reason !== 'unpriced-model') {
+        updates.set(row.id, {
+          amount: snap.cost,
+          at: row.finishedAt ?? row.archivedAt ?? deps.now().toISOString(),
+          model: snap.model,
+          created: snap.created || row.startedAt || row.requestedAt,
+        });
+      }
+    }
+    const recovered = write
+      ? backfillReviewCosts(deps.paths, updates, { since })
+      : updates.size;
+    if (recovered) result.reviews = recovered;
+  }
+  return result;
 }
 
 export function readSnapshots(paths: Paths): Snapshot[] {
@@ -328,7 +400,7 @@ export function costSnapshots(paths: Paths, fromDay?: string): Snapshot[] {
       since && Number.isFinite(since.getTime()) ? { since } : {},
     ).flatMap((review) => {
       const cost = review.cost;
-      if (!cost || !review.agent) return [];
+      if (!cost || cost.estimated || !review.agent) return [];
       return [
         {
           ts: cost.at,
