@@ -807,6 +807,12 @@
             }
           }
         },
+        "folderRetentionDays": {
+          "description": "Days after archive and last change before the hourly sweep removes a finished review folder without content checks; 7 when absent, 0 switches it off.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3650
+        },
         "policy": {
           "type": "object",
           "additionalProperties": false,

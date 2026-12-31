@@ -37,7 +37,7 @@ import {
   type Stats,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { TASK_PROJECT } from './project.ts';
 import type { Roster } from './product.ts';
 import { agentRecords } from './context.ts';
@@ -71,6 +71,7 @@ import {
 } from './sweep-checkout.ts';
 
 import { abandonedProject, LOCAL_RUN_PREFIX } from './contract-directory.ts';
+import { DEFAULT_REVIEW_FOLDER_RETENTION_DAYS } from './project-operations.ts';
 import type { ProjectFile } from './project-types.ts';
 
 export interface SweepDeps {
@@ -78,6 +79,10 @@ export interface SweepDeps {
   scratchSweep?: readonly (NonNullable<ProjectFile['scratchSweep']> & {
     repo: string;
   })[];
+  /** Days after archive and last change before a finished review folder is removed without content checks (default 7; 0 switches it off). */
+  reviewFolderRetentionDays?: number;
+  /** Per-project-home overrides for `reviewFolderRetentionDays`, keyed by resolved home path. */
+  reviewFolderRetentionByHome?: Readonly<Record<string, number>>;
   early?: boolean;
   projects?: readonly { home: string; repo: string }[];
   paths: Paths;
@@ -563,18 +568,57 @@ export function sweep(deps: SweepDeps): SweepResult {
   };
 
   if (reviewPass) {
+    const defaultRetention =
+      deps.reviewFolderRetentionDays ?? DEFAULT_REVIEW_FOLDER_RETENTION_DAYS;
+    const retentionByHome = new Map<string, number>();
+    for (const [home, days] of Object.entries(
+      deps.reviewFolderRetentionByHome ?? {},
+    )) {
+      retentionByHome.set(resolve(home), days);
+      retentionByHome.set(real(home), days);
+    }
+    const retentionDaysFor = (home: string) =>
+      retentionByHome.get(real(home)) ??
+      retentionByHome.get(resolve(home)) ??
+      defaultRetention;
+    const expiredLimit = (name: string) => {
+      const record = readReviews().finished(name);
+      if (!record) return;
+      const days = retentionDaysFor(record.home);
+      if (!Number.isSafeInteger(days) || days <= 0) return;
+      const cutoff = now.getTime() - days * UNCHANGED_MS;
+      if (record.archivedAt >= cutoff) return;
+      return { days, cutoff };
+    };
+    const busyInEvidence = (name: string) => {
+      const paths = forms(join(deps.root, name));
+      const occupied = (one: string) =>
+        paths.some((dir) => one === dir || one.startsWith(dir + '/'));
+      if (
+        evidence.open.some(
+          (file) =>
+            occupied(file) ||
+            (file.includes(name) && forms(file).some(occupied)),
+        )
+      )
+        return 'open file';
+      if (names(evidence.commands, name)) return 'running command';
+    };
     let unavailable = 0;
     const ready = (name: string) => {
       const lookup = readReviews();
       const state = lookup(name, undefined, {});
       if (state === 'unavailable' && lookup(name) !== 'live') unavailable++;
+      const paths = forms(join(deps.root, name));
+      const occupied = (one: string) =>
+        paths.some((dir) => one === dir || one.startsWith(dir + '/'));
       return (
         state === 'verified' &&
         !names(evidence.handovers, name) &&
-        !evidence.ids.some((id) => name.includes(id)) &&
-        !evidence.worktrees.some((path) =>
-          path.startsWith(join(deps.root, name) + '/'),
-        )
+        !evidence.ids.some((id) =>
+          name.toLowerCase().includes(id.toLowerCase()),
+        ) &&
+        !evidence.worktrees.some(occupied)
       );
     };
     try {
@@ -583,6 +627,10 @@ export function sweep(deps: SweepDeps): SweepResult {
           home: deps.paths.root,
           root: deps.root,
           check: rootCheck(deps),
+          uid: deps.uid,
+          lstat: deps.lstat,
+          expiredLimit,
+          busy: busyInEvidence,
           authorize: (name) => {
             const refuse = (why: string) => {
               deps.out('kept ' + name + ': ' + why);
@@ -598,13 +646,24 @@ export function sweep(deps: SweepDeps): SweepResult {
               paths.some((dir) => one === dir || one.startsWith(dir + '/'));
             if (names(fresh.handovers, name))
               return refuse('named in handover');
-            if (fresh.ids.some((id) => name.includes(id)))
+            if (
+              fresh.ids.some((id) =>
+                name.toLowerCase().includes(id.toLowerCase()),
+              )
+            )
               return refuse('session identifier in name');
             if (fresh.workdirs.some(occupied))
               return refuse('active session directory');
             if (fresh.worktrees.some(occupied))
               return refuse('registered worktree');
-            if (fresh.open.some(occupied)) return refuse('open file');
+            if (
+              fresh.open.some(
+                (file) =>
+                  occupied(file) ||
+                  (file.includes(name) && forms(file).some(occupied)),
+              )
+            )
+              return refuse('open file');
             if (names(fresh.commands, name)) return refuse('running command');
             let workspaces;
             try {

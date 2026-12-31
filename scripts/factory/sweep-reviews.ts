@@ -163,7 +163,10 @@ export function sweepReviews(
   out: (s: string) => void,
   changes?: ReviewChanges,
 ) {
-  const byFolder = new Map<string, ReviewRequest | null>();
+  const byFolder = new Map<
+    string,
+    { home: string; row: ReviewRequest } | null
+  >();
   const latest = new Map<string, ReviewRequest>();
   let index = 0;
   let outside = 0;
@@ -274,7 +277,7 @@ export function sweepReviews(
     }
     for (const [id, row] of local) {
       const name = 'review-' + id;
-      byFolder.set(name, byFolder.has(name) ? null : row);
+      byFolder.set(name, byFolder.has(name) || !row ? null : { home, row });
       if (!row) continue;
       const key = pullKey(row);
       const was = latest.get(key);
@@ -288,13 +291,14 @@ export function sweepReviews(
         outside +
         ' historical review rows cannot qualify a folder',
     );
-  return (
+  const lookup = (
     name: string,
     proof?: CommitProof,
     finishedOnly?: { host?: string },
   ) => {
     if (!name.startsWith('review-')) return;
-    const row = byFolder.get(name);
+    const entry = byFolder.get(name);
+    const row = entry?.row;
     if (!row) return 'unavailable';
     if (finishedOnly && !finishedReview(row, finishedOnly.host))
       return 'unavailable';
@@ -316,4 +320,14 @@ export function sweepReviews(
       return changes?.changedPull(row) ? 'unavailable' : 'verified';
     return proof?.pull(row.repo, row.number, row.head) ? 'verified' : 'pending';
   };
+  return Object.assign(lookup, {
+    finished(name: string, host?: string) {
+      if (!name.startsWith('review-')) return;
+      const entry = byFolder.get(name);
+      if (!entry || !finishedReview(entry.row, host)) return;
+      const archivedAt = Date.parse(entry.row.archivedAt ?? '');
+      if (!Number.isFinite(archivedAt)) return;
+      return { home: entry.home, archivedAt };
+    },
+  });
 }

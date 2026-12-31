@@ -55,7 +55,7 @@ import {
 } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { basename, join } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
 import { realRunner, type Runner, type RunResult } from '../runner.ts';
@@ -5832,3 +5832,719 @@ test.each(['id', 'workdir'] as const)(
     expect(existsSync(folder), t.out.join(' ')).toBe(true);
   },
 );
+
+describe('finished review folder 7-day retention limit', () => {
+  const DAY = 24 * HOUR;
+
+  function finishedFolder(
+    t: ReturnType<typeof setup>,
+    rows: unknown[],
+    archivedAt: number,
+    overrides: Record<string, unknown> = {},
+  ) {
+    const id =
+      '93500000-1234-4234-8234-' + String(rows.length).padStart(12, '0');
+    rows.push({
+      id,
+      repo: PRODUCT_REPO,
+      number: 5,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: 'a'.repeat(40),
+      status: 'finished',
+      requestedAt: new Date(archivedAt - HOUR).toISOString(),
+      attempts: 1,
+      cost: {
+        amount: 0.12,
+        model: 'test',
+        at: new Date(archivedAt).toISOString(),
+        created: new Date(archivedAt).toISOString(),
+      },
+      archivedAt: new Date(archivedAt).toISOString(),
+      verdict: { word: 'APPROVE', id: 42 + rows.length },
+      ...overrides,
+    });
+    return { id, path: t.folder('review-' + id, { 'notes.md': 'done' }) };
+  }
+
+  function makeLocalCommit(dir: string) {
+    initReviewRepo(dir);
+    const git = reviewGit(dir);
+    git('commit', '--allow-empty', '-qm', 'reviewer local experiment');
+  }
+
+  function makeChangedFile(dir: string) {
+    initReviewRepo(dir);
+    writeFileSync(join(dir, 'file.txt'), 'local edit');
+  }
+
+  function makeUnknownOrigin(dir: string) {
+    initReviewRepo(dir);
+    reviewGit(dir)(
+      'remote',
+      'set-url',
+      'origin',
+      'https://github.com/other/repo.git',
+    );
+  }
+
+  test('folders with unconfirmed content are kept at 6 days and removed after 7 before slower content checks', () => {
+    const t = setup();
+    t.twice();
+    const rows: unknown[] = [];
+    const createdAt = Date.now();
+
+    const localCommit = finishedFolder(t, rows, createdAt);
+    makeLocalCommit(join(localCommit.path, 'code'));
+
+    const changedFile = finishedFolder(t, rows, createdAt);
+    makeChangedFile(join(changedFile.path, 'code'));
+
+    const unknownOrigin = finishedFolder(t, rows, createdAt);
+    makeUnknownOrigin(join(unknownOrigin.path, 'code'));
+
+    const stashed = finishedFolder(t, rows, createdAt);
+    initReviewRepo(join(stashed.path, 'code'));
+    writeFileSync(join(stashed.path, 'code', 'file.txt'), 'stashed');
+    reviewGit(join(stashed.path, 'code'))('stash', 'push', '-q', '-m', 'wip');
+
+    const bare = finishedFolder(t, rows, createdAt);
+    execFileSync('git', ['init', '--bare', '-q', join(bare.path, 'bare.git')]);
+
+    const locked = finishedFolder(t, rows, createdAt);
+    initReviewRepo(join(locked.path, 'code'));
+    writeFileSync(join(locked.path, 'code', '.git', 'index.lock'), '');
+
+    const unreadable = finishedFolder(t, rows, createdAt);
+    mkdirSync(join(unreadable.path, 'broken'));
+    writeFileSync(join(unreadable.path, 'broken', '.git'), 'corrupt');
+
+    const selfWorktree = finishedFolder(t, rows, createdAt);
+    const mainClone = join(selfWorktree.path, 'code');
+    initReviewRepo(mainClone);
+    execFileSync('git', [
+      '-C',
+      mainClone,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'scratch-wt',
+      join(selfWorktree.path, 'wt'),
+    ]);
+    writeFileSync(join(selfWorktree.path, 'wt', 'file.txt'), 'dirty wt');
+
+    // A linked worktree whose parent clone inside the same review was deleted.
+    const orphanedInternalWt = finishedFolder(t, rows, createdAt);
+    const deletedClone = join(orphanedInternalWt.path, 'code');
+    initReviewRepo(deletedClone);
+    execFileSync('git', [
+      '-C',
+      deletedClone,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'orphan-wt',
+      join(orphanedInternalWt.path, 'wt'),
+    ]);
+    rmSync(deletedClone, { recursive: true, force: true });
+
+    // A clone whose external worktree was already deleted without git worktree prune.
+    const staleOutboundWt = finishedFolder(t, rows, createdAt);
+    const staleClone = join(staleOutboundWt.path, 'code');
+    initReviewRepo(staleClone);
+    const deletedOutside = join(t.base, 'deleted-outside-wt');
+    execFileSync('git', [
+      '-C',
+      staleClone,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'stale-out-wt',
+      deletedOutside,
+    ]);
+    rmSync(deletedOutside, { recursive: true, force: true });
+
+    const recentlyTouched = finishedFolder(t, rows, createdAt);
+    makeChangedFile(join(recentlyTouched.path, 'code'));
+
+    const allExpired = [
+      localCommit,
+      changedFile,
+      unknownOrigin,
+      stashed,
+      bare,
+      locked,
+      unreadable,
+      selfWorktree,
+      orphanedInternalWt,
+      staleOutboundWt,
+    ];
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+
+    let ghCalls = 0;
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd === 'gh') {
+        ghCalls++;
+        return { code: 1, stdout: '', stderr: 'offline' };
+      }
+      return t.run(cmd, args, opts);
+    };
+
+    // At 6 days, every unconfirmed folder is still kept.
+    t.world.now = createdAt + 6 * DAY;
+    afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+    for (const item of [...allExpired, recentlyTouched])
+      expect(existsSync(item.path), item.id + ': ' + t.out.join('\n')).toBe(
+        true,
+      );
+
+    // At 7 days + 1 hour, simulate a touch at day 6 on recentlyTouched via lstat.
+    const touchedTime = createdAt + 6 * DAY;
+    const lstatWithTouch = (path: string) => {
+      const stat = lstatSync(path);
+      if (path === join(recentlyTouched.path, 'code', 'file.txt'))
+        stat.mtimeMs = touchedTime;
+      return stat;
+    };
+    ghCalls = 0;
+    using inspectSpy = vi.spyOn(reviewInspection, 'inspectReview');
+    t.world.now = createdAt + 7 * DAY + HOUR;
+    afterReviewSetup(t.world.now, () =>
+      t.pass('on', { run, lstat: lstatWithTouch }),
+    );
+    // All 8 expired folders were removed before slower content checks without
+    // invoking checkout inspection on any of them.
+    for (const item of allExpired) {
+      expect(existsSync(item.path), item.id + ': ' + t.out.join('\n')).toBe(
+        false,
+      );
+      expect(t.out).toContain(
+        `removed finished review-${item.id}: past the 7-day limit`,
+      );
+      expect(
+        inspectSpy.mock.calls.some((args) => args[1].startsWith(item.path)),
+      ).toBe(false);
+    }
+    // The folder touched at day 6 is still within 7 days of its last change.
+    expect(existsSync(recentlyTouched.path)).toBe(true);
+
+    // Once 7+ days pass after the day-6 touch, recentlyTouched is removed on
+    // the fast path with zero checkout inspections and zero GitHub calls.
+    ghCalls = 0;
+    inspectSpy.mockClear();
+    t.world.now = touchedTime + 7 * DAY + HOUR;
+    afterReviewSetup(t.world.now, () =>
+      t.pass('on', { run, lstat: lstatWithTouch }),
+    );
+    expect(ghCalls).toBe(0);
+    expect(inspectSpy).not.toHaveBeenCalled();
+    expect(existsSync(recentlyTouched.path)).toBe(false);
+    expect(t.out).toContain(
+      `removed finished review-${recentlyTouched.id}: past the 7-day limit`,
+    );
+  });
+
+  test('each remaining guard still keeps a finished review folder older than 7 days', () => {
+    const t = setup();
+    t.twice();
+    const rows: unknown[] = [];
+    const createdAt = Date.now();
+
+    const makeDirty = (overrides: Record<string, unknown> = {}) => {
+      const item = finishedFolder(t, rows, createdAt, overrides);
+      makeLocalCommit(join(item.path, 'code'));
+      return item;
+    };
+
+    const wrongOwner = makeDirty();
+    const nestedOwner = makeDirty();
+    const mounted = makeDirty();
+    const reserved = makeDirty();
+    writeFileSync(join(reserved.path, SESSION_MARKER), 'session-marker');
+
+    const namedHandover = makeDirty();
+    writeFileSync(
+      join(t.program, 'handover', 'platform-b.md'),
+      `Investigating review-${namedHandover.id}\n`,
+    );
+
+    const liveWorkdir = makeDirty();
+    t.world.agents.push({
+      id: '7777aaaa-1111-2222-3333-444444444444',
+      status: 'idle',
+      cwd: liveWorkdir.path,
+    } as never);
+
+    const liveIdMatch = finishedFolder(t, rows, createdAt, {
+      id: 'aaaa1234-1234-4234-8234-000000000099',
+    });
+    makeLocalCommit(join(liveIdMatch.path, 'code'));
+
+    const openFile = makeDirty();
+    t.world.open.push(join(openFile.path, 'code', 'file.txt'));
+
+    const runningCmd = makeDirty();
+    t.world.commands = `node script.js review-${runningCmd.id}\n`;
+
+    const workspaceHeld = makeDirty();
+
+    const repoWorktree = makeDirty();
+    t.world.worktrees.push(join(repoWorktree.path, 'wt'));
+
+    const externalRepo = join(t.base, 'external-repo');
+    initReviewRepo(externalRepo);
+    const externalWorktree = makeDirty();
+    execFileSync('git', [
+      '-C',
+      externalRepo,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'ext-wt',
+      join(externalWorktree.path, 'ext-wt'),
+    ]);
+
+    const outboundWorktree = makeDirty();
+    const outsideTarget = join(t.base, 'outside-wt');
+    execFileSync('git', [
+      '-C',
+      join(outboundWorktree.path, 'code'),
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'out-wt',
+      outsideTarget,
+    ]);
+
+    const bareOutboundWorktree = finishedFolder(t, rows, createdAt);
+    const bareSource = join(t.base, 'bare-seed');
+    initReviewRepo(bareSource);
+    const bareRepo = join(bareOutboundWorktree.path, 'bare.git');
+    execFileSync('git', ['clone', '--bare', '-q', bareSource, bareRepo]);
+    const bareOutsideTarget = join(t.base, 'bare-outside-wt');
+    execFileSync('git', [
+      '--git-dir',
+      bareRepo,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'bare-out-wt',
+      bareOutsideTarget,
+    ]);
+
+    // A locked outside worktree whose directory is currently missing (e.g. detached volume).
+    const lockedMissingOutbound = makeDirty();
+    const lockedOutsideTarget = join(t.base, 'locked-missing-wt');
+    execFileSync('git', [
+      '-C',
+      join(lockedMissingOutbound.path, 'code'),
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'locked-out-wt',
+      lockedOutsideTarget,
+    ]);
+    execFileSync('git', [
+      '-C',
+      join(lockedMissingOutbound.path, 'code'),
+      'worktree',
+      'lock',
+      lockedOutsideTarget,
+    ]);
+    rmSync(lockedOutsideTarget, { recursive: true, force: true });
+
+    // Folders without a valid finished verdict record stay untouched.
+    const noRecordId = '93500000-1234-4234-8234-999999999901';
+    const noRecordPath = t.folder('review-' + noRecordId, { 'notes.md': 'x' });
+    makeLocalCommit(join(noRecordPath, 'code'));
+
+    const noVerdict = makeDirty({ verdict: undefined });
+    const notFinished = makeDirty({ status: 'failed' });
+    const agentLost = makeDirty({ ended: 'agent-lost' });
+
+    // Conflicting duplicate record in a sibling home.
+    const conflicting = makeDirty();
+    const siblingHome = join(t.base, 'sibling-home');
+    mkdirSync(siblingHome, { mode: 0o700 });
+    writeFileSync(
+      join(siblingHome, 'review-sessions.json'),
+      JSON.stringify([
+        {
+          id: conflicting.id,
+          repo: PRODUCT_REPO,
+          number: 5,
+          reviewer: 'g5',
+          proofPlan: false,
+          head: 'b'.repeat(40),
+          status: 'finished',
+          requestedAt: new Date(createdAt - HOUR).toISOString(),
+          attempts: 1,
+          archivedAt: new Date(createdAt).toISOString(),
+          verdict: { word: 'APPROVE', id: 99 },
+        },
+      ]),
+    );
+
+    // A symlink direct child pointing at a real directory outside root.
+    const symlinkTarget = join(t.base, 'symlink-target');
+    mkdirSync(symlinkTarget);
+    writeFileSync(join(symlinkTarget, 'keep.txt'), 'precious');
+    const symlinkId = '93500000-1234-4234-8234-999999999902';
+    rows.push({
+      id: symlinkId,
+      repo: PRODUCT_REPO,
+      number: 5,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: 'a'.repeat(40),
+      status: 'finished',
+      requestedAt: new Date(createdAt - HOUR).toISOString(),
+      attempts: 1,
+      archivedAt: new Date(createdAt).toISOString(),
+      verdict: { word: 'APPROVE', id: 999 },
+    });
+    const symlinkPath = join(t.root, 'review-' + symlinkId);
+    symlinkSync(symlinkTarget, symlinkPath);
+
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+
+    const run: Runner = (cmd, args, opts) => {
+      if (cmd === 'paseo' && args[0] === 'workspace' && args[1] === 'ls')
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            { workspaceId: 'ws-1', cwd: workspaceHeld.path },
+          ]),
+          stderr: '',
+        };
+      return t.run(cmd, args, opts);
+    };
+    const lstat: SweepDeps['lstat'] = (path) => {
+      const stat = lstatSync(path);
+      if (path === wrongOwner.path) stat.uid = process.getuid!() + 1;
+      if (path === join(nestedOwner.path, 'notes.md'))
+        stat.uid = process.getuid!() + 1;
+      if (path === join(mounted.path, 'code')) stat.dev = stat.dev + 1;
+      return stat;
+    };
+
+    t.world.now = createdAt + 10 * DAY;
+    afterReviewSetup(t.world.now, () =>
+      t.pass('on', {
+        run,
+        lstat,
+        projects: [{ home: siblingHome, repo: PRODUCT_REPO }],
+      }),
+    );
+
+    for (const [label, path] of [
+      ['wrongOwner', wrongOwner.path],
+      ['nestedOwner', nestedOwner.path],
+      ['mounted', mounted.path],
+      ['reserved', reserved.path],
+      ['namedHandover', namedHandover.path],
+      ['liveWorkdir', liveWorkdir.path],
+      ['liveIdMatch', liveIdMatch.path],
+      ['openFile', openFile.path],
+      ['runningCmd', runningCmd.path],
+      ['workspaceHeld', workspaceHeld.path],
+      ['repoWorktree', repoWorktree.path],
+      ['externalWorktree', externalWorktree.path],
+      ['outboundWorktree', outboundWorktree.path],
+      ['bareOutboundWorktree', bareOutboundWorktree.path],
+      ['lockedMissingOutbound', lockedMissingOutbound.path],
+      ['noRecord', noRecordPath],
+      ['noVerdict', noVerdict.path],
+      ['notFinished', notFinished.path],
+      ['agentLost', agentLost.path],
+      ['conflicting', conflicting.path],
+    ] as const) {
+      expect(existsSync(path), `${label}: ${t.out.join('\n')}`).toBe(true);
+    }
+    expect(lstatSync(symlinkPath).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(symlinkTarget, 'keep.txt'), 'utf8')).toBe(
+      'precious',
+    );
+    expect(t.out).toContain(
+      `kept review-${workspaceHeld.id}: workspace in use`,
+    );
+    expect(t.out).toContain(
+      `kept review-${bareOutboundWorktree.id}: worktree registered outside folder`,
+    );
+    expect(t.out).toContain(
+      `kept review-${lockedMissingOutbound.id}: worktree registered outside folder`,
+    );
+  });
+
+  test('a relative outside worktree registration stays guarded when an ancestor above scratch root is a symlink', () => {
+    const t = setup();
+    const realParent = join(t.base, 'real', 'holder');
+    const realRoot = join(realParent, 'tmp');
+    mkdirSync(realRoot, { recursive: true, mode: 0o700 });
+    writeFileSync(join(realRoot, MARKER), MARKER_TEXT);
+    const parentLink = join(t.base, 'link-holder');
+    symlinkSync(realParent, parentLink);
+    const linkedRoot = join(parentLink, 'tmp');
+
+    expect(t.pass('on', { root: linkedRoot })).toBe('dry');
+    t.world.now += 24 * HOUR;
+    expect(t.pass('on', { root: linkedRoot })).toBe('swept');
+
+    const rows: unknown[] = [];
+    const createdAt = Date.now();
+    const id = '93500000-1234-4234-8234-000000000999';
+    rows.push({
+      id,
+      repo: PRODUCT_REPO,
+      number: 5,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: 'a'.repeat(40),
+      status: 'finished',
+      requestedAt: new Date(createdAt - HOUR).toISOString(),
+      attempts: 1,
+      cost: {
+        amount: 0.12,
+        model: 'test',
+        at: new Date(createdAt).toISOString(),
+        created: new Date(createdAt).toISOString(),
+      },
+      archivedAt: new Date(createdAt).toISOString(),
+      verdict: { word: 'APPROVE', id: 999 },
+    });
+    const folder = join(realRoot, 'review-' + id);
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'notes.md'), 'done');
+    const clone = join(folder, 'code');
+    makeLocalCommit(clone);
+
+    // Put the worktree beyond realParent so lexical resolution from linkedRoot
+    // escapes parentLink and misses the real target while realpathSync finds it.
+    const outsideTarget = join(t.base, 'real', 'relative-outside-wt');
+    execFileSync('git', [
+      '-C',
+      clone,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'rel-out-wt',
+      outsideTarget,
+    ]);
+    const wtAdmin = join(clone, '.git', 'worktrees', 'relative-outside-wt');
+    const relGitdir = relative(
+      realpathSync(wtAdmin),
+      join(outsideTarget, '.git'),
+    );
+    writeFileSync(join(wtAdmin, 'gitdir'), `${relGitdir}\n`);
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+
+    const linkedWtAdmin = join(
+      linkedRoot,
+      'review-' + id,
+      'code',
+      '.git',
+      'worktrees',
+      'relative-outside-wt',
+    );
+    expect(existsSync(resolve(realpathSync(linkedWtAdmin), relGitdir))).toBe(
+      true,
+    );
+    expect(existsSync(resolve(linkedWtAdmin, relGitdir))).toBe(false);
+
+    t.world.now = createdAt + 10 * DAY;
+    afterReviewSetup(t.world.now, () => t.pass('on', { root: linkedRoot }));
+
+    expect(existsSync(folder), t.out.join('\n')).toBe(true);
+    expect(t.out).toContain(
+      `kept review-${id}: worktree registered outside folder`,
+    );
+  });
+
+  test('an unreadable or vanishing expired folder does not block later folders in the same pass', () => {
+    const t = setup();
+    t.twice();
+    const rows: unknown[] = [];
+    const createdAt = Date.now();
+
+    const unsearchable = finishedFolder(t, rows, createdAt);
+    makeLocalCommit(join(unsearchable.path, 'code'));
+    // Only notes.md inside vanished, so deleting it on the 2nd lstat hits the
+    // realpathSync check right after the second walk completes.
+    const vanished = finishedFolder(t, rows, createdAt);
+    const removable = finishedFolder(t, rows, createdAt);
+    makeLocalCommit(join(removable.path, 'code'));
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+
+    chmodSync(unsearchable.path, 0o600);
+    onTestFinished(() => {
+      if (existsSync(unsearchable.path)) chmodSync(unsearchable.path, 0o700);
+    });
+
+    let vanishedReads = 0;
+    const lstat: SweepDeps['lstat'] = (path) => {
+      const stat = lstatSync(path);
+      if (path === join(vanished.path, 'notes.md') && ++vanishedReads === 2)
+        rmSync(vanished.path, { recursive: true, force: true });
+      return stat;
+    };
+
+    t.world.now = createdAt + 10 * DAY;
+    afterReviewSetup(t.world.now, () => t.pass('on', { lstat }));
+
+    expect(existsSync(unsearchable.path)).toBe(true);
+    expect(existsSync(vanished.path)).toBe(false);
+    expect(existsSync(removable.path), t.out.join('\n')).toBe(false);
+    expect(t.out).toContain(
+      `kept review-${unsearchable.id}: folder stat failed: EACCES`,
+    );
+    expect(t.out).toContain(
+      `kept review-${vanished.id}: changed scratch path (ENOENT)`,
+    );
+    expect(t.out).toContain(
+      `removed finished review-${removable.id}: past the 7-day limit`,
+    );
+  });
+
+  test.each([
+    'marker-removed',
+    'handover-added',
+    'open-file-added',
+    'review-changed',
+    'off-file-added',
+  ] as const)(
+    're-reading guards right before expired removal catches %s',
+    (kind) => {
+      const t = setup();
+      t.twice();
+      const rows: unknown[] = [];
+      const createdAt = Date.now();
+      const item = finishedFolder(t, rows, createdAt);
+      makeLocalCommit(join(item.path, 'code'));
+      const store = join(t.home, 'review-sessions.json');
+      writeFileSync(store, JSON.stringify(rows));
+
+      let lsofCalls = 0;
+      const run: Runner = (cmd, args, opts) => {
+        if (cmd === 'lsof' && ++lsofCalls === 2) {
+          if (kind === 'marker-removed') unlinkSync(join(t.root, MARKER));
+          if (kind === 'handover-added')
+            writeFileSync(
+              join(t.program, 'handover', 'platform-b.md'),
+              `reopened review-${item.id}\n`,
+            );
+          if (kind === 'open-file-added')
+            t.world.open.push(join(item.path, 'notes.md'));
+          if (kind === 'review-changed')
+            writeFileSync(
+              store,
+              JSON.stringify([
+                {
+                  ...(rows[0] as object),
+                  status: 'active',
+                  archivedAt: undefined,
+                },
+              ]),
+            );
+          if (kind === 'off-file-added')
+            writeFileSync(join(t.home, 'scratch-sweep.off'), '');
+        }
+        return t.run(cmd, args, opts);
+      };
+
+      t.world.now = createdAt + 10 * DAY;
+      afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+      expect(existsSync(item.path), `${kind}: ${t.out.join('\n')}`).toBe(true);
+    },
+  );
+
+  test('reviewFolderRetentionDays changes the limit and 0 switches it off', () => {
+    const t = setup();
+    t.twice();
+    const rows: unknown[] = [];
+    const createdAt = Date.now();
+    const shortLimit = finishedFolder(t, rows, createdAt);
+    makeLocalCommit(join(shortLimit.path, 'code'));
+    const switchedOff = finishedFolder(t, rows, createdAt);
+    makeChangedFile(join(switchedOff.path, 'code'));
+    writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+
+    // Switched off (0): kept even at 30 days.
+    t.world.now = createdAt + 30 * DAY;
+    afterReviewSetup(t.world.now, () =>
+      t.pass('on', { reviewFolderRetentionDays: 0 }),
+    );
+    expect(existsSync(shortLimit.path)).toBe(true);
+    expect(existsSync(switchedOff.path)).toBe(true);
+
+    // Custom 3-day limit: kept at 2 days, removed after 3 days.
+    t.world.now = createdAt + 2 * DAY;
+    afterReviewSetup(t.world.now, () =>
+      t.pass('on', { reviewFolderRetentionDays: 3 }),
+    );
+    expect(existsSync(shortLimit.path)).toBe(true);
+    expect(existsSync(switchedOff.path)).toBe(true);
+
+    t.world.now = createdAt + 3 * DAY + HOUR;
+    afterReviewSetup(t.world.now, () =>
+      t.pass('on', { reviewFolderRetentionDays: 3 }),
+    );
+    expect(existsSync(shortLimit.path)).toBe(false);
+    expect(existsSync(switchedOff.path)).toBe(false);
+    expect(t.out).toContain(
+      `removed finished review-${shortLimit.id}: past the 3-day limit`,
+    );
+    expect(t.out).toContain(
+      `removed finished review-${switchedOff.id}: past the 3-day limit`,
+    );
+  });
+
+  test('scratchSettings loads per-project reviewFolderRetentionDays with operating overrides and fails closed when unreadable', async () => {
+    const { commitOperations, operationsPath } =
+      await import('../project-operations.ts');
+    const root = realpathSync(testTempDir('scratch-retention-'));
+    const shop = { id: 'shop', home: '.', repo: 'acme/shop', enabled: true };
+    const blog = { id: 'blog', home: 'blog', repo: 'acme/blog', enabled: true };
+    const broken = {
+      id: 'broken',
+      home: 'broken',
+      repo: 'acme/broken',
+      enabled: true,
+    };
+    const registry = { version: 1 as const, projects: [shop, blog, broken] };
+    const plain = defaultProjectYaml().replace(
+      /scratchSweep:[\s\S]*?minAgeHours: 72\n/,
+      '',
+    );
+    projectFixture(
+      join(root, 'product'),
+      plain.replace(
+        '  scriptReadMarkdown:\n    - docs/program/team.md\n',
+        '  scriptReadMarkdown:\n    - docs/program/team.md\n  folderRetentionDays: 14\n',
+      ),
+    );
+    projectFixture(
+      join(root, 'blog', 'product'),
+      plain
+        .replace('repo: acme/shop', 'repo: acme/blog')
+        .replace('prefix: shop', 'prefix: blog'),
+    );
+    commitOperations(operationsPath(root, 'acme/blog'), {
+      reviewFolderRetentionDays: 0,
+    });
+
+    const loaded = await scratchSettings(root, registry);
+    expect(loaded.reviewFolderRetentionByHome).toEqual({
+      [root]: 14,
+      [join(root, 'blog')]: 0,
+      [join(root, 'broken')]: 0,
+    });
+  });
+});
