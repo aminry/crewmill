@@ -15,6 +15,7 @@ import {
   readCodexUsage,
   readSessionTokens,
   readUsage,
+  sessionCostReader,
   standaloneUsage,
   standardListPrice,
   taskUsageReader,
@@ -1187,5 +1188,201 @@ describe('dated list prices', () => {
     expect(Object.keys(usage).sort()).toEqual(['2026-12-31', '2027-01-01']);
     expect(usage['2026-12-31']?.dollars).toBeCloseTo(FLASH_2026, 6);
     expect(usage['2027-01-01']?.dollars).toBeCloseTo(FLASH_2027 + 0.5, 6);
+  });
+});
+
+describe('sessionCostReader', () => {
+  test('reads Claude, Antigravity, Codex, and standalone costs and classifies unavailable reasons', () => {
+    const h = home();
+    const conversations = join(dirname(h.dirs.agentsDir), 'conversations');
+    mkdirSync(conversations, { recursive: true });
+    const standaloneHome = testTempDir('session-cost-standalone-');
+    const dirs = {
+      ...h.dirs,
+      antigravityDirs: [conversations],
+      standaloneHome,
+    };
+
+    // 1. Claude session with plugin persistence and transcript.
+    const claudeAgent = AGENT(1);
+    const claudeSession = '11111111-1111-4111-8111-111111111111';
+    writeFileSync(
+      join(dirs.agentsDir, 'folder', `${claudeAgent}.json`),
+      JSON.stringify({
+        id: claudeAgent,
+        provider: 'claude',
+        cwd: CWD,
+        config: { model: 'claude-opus-5-6' },
+        labels: { team: TEAM, role: 'reviewer' },
+        createdAt: '2026-12-31T04:46:00.000Z',
+        persistence: {
+          metadata: {
+            pluginProviderPersistence: { data: { sessionId: claudeSession } },
+          },
+        },
+      }),
+    );
+    h.write(join(dirs.projectsDir, MANGLED, `${claudeSession}.jsonl`), [
+      line({
+        id: 'm-claude',
+        ts: '2026-12-31T04:48:00.000Z',
+        model: 'claude-opus-5-6',
+        input: 500_000,
+        output: 50_000,
+      }),
+    ]);
+
+    // 2. Antigravity session with SQLite conversation database.
+    const agAgent = AGENT(2);
+    const agCascade = '22222222-2222-4222-8222-222222222222';
+    writeFileSync(
+      join(dirs.agentsDir, 'folder', `${agAgent}.json`),
+      JSON.stringify({
+        id: agAgent,
+        provider: 'antigravity',
+        config: { model: 'claude-opus-5-5' },
+        labels: { team: TEAM, role: 'reviewer' },
+        createdAt: '2026-12-31T04:50:00.000Z',
+        persistence: {
+          sessionId: 'opaque',
+          metadata: {
+            pluginProviderPersistence: { data: { sessionId: agCascade } },
+          },
+        },
+      }),
+    );
+    const db = new DatabaseSync(join(conversations, `${agCascade}.db`));
+    db.exec(
+      'CREATE TABLE steps (idx integer PRIMARY KEY, metadata blob); CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);',
+    );
+    db.prepare('INSERT INTO steps VALUES (?, ?)').run(
+      0,
+      pb([1, pb([1, Date.parse('2026-12-31T04:51:00Z') / 1000], [2, 0])]),
+    );
+    db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      0,
+      pb([
+        1,
+        pb(
+          [3, 1402],
+          [4, pb([1, 1402], [2, 500_000], [3, 50_000], [5, 0])],
+          [19, 'claude-opus-5-5-high'],
+          entry('request_id', 'ag-req-1'),
+          entry('last_step_index', '0'),
+          entry('root_cascade_id', agCascade),
+        ),
+      ]),
+    );
+    db.close();
+
+    // 3. Codex session on an unpriced model (gpt-6.2-astra) -> non-retryable.
+    const astraAgent = AGENT(3);
+    const astraThread = '33333333-3333-4333-8333-333333333333';
+    h.agent(3, {
+      provider: 'codex',
+      role: 'reviewer',
+      session: astraThread,
+      created: '2026-12-31T04:55:00.000Z',
+    });
+    h.write(
+      join(
+        dirs.codexSessionsDir,
+        '2026',
+        '12',
+        '31',
+        `rollout-2026-12-31T04-55-00-${astraThread}.jsonl`,
+      ),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-31T04:55:00.000Z',
+          type: 'turn_context',
+          payload: { model: 'gpt-6.2-astra' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T04:56:00.000Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'r-astra',
+            usage: {
+              input_tokens: 1000,
+              cached_input_tokens: 0,
+              cache_write_input_tokens: 0,
+              output_tokens: 200,
+            },
+          },
+        }),
+      ],
+    );
+
+    // 4. Claude session whose transcript is missing -> retryable.
+    h.agent(4, {
+      provider: 'claude',
+      role: 'reviewer',
+      session: '44444444-4444-4444-8444-444444444444',
+    });
+
+    // 5. Claude session whose transcript exists but has no usage lines yet -> retryable.
+    const emptySession = '55555555-5555-4555-8555-555555555555';
+    h.agent(5, {
+      provider: 'claude',
+      role: 'reviewer',
+      session: emptySession,
+    });
+    h.write(join(dirs.projectsDir, MANGLED, `${emptySession}.jsonl`), [user]);
+
+    // 6. Unsupported provider -> non-retryable.
+    h.agent(6, { provider: 'devin', role: 'reviewer' });
+
+    const read = sessionCostReader(dirs, TEAM);
+    expect(read(claudeAgent, Date.parse('2026-12-31T04:46:00Z'))).toEqual({
+      status: 'ok',
+      amount: 3,
+      provider: 'claude',
+      model: 'claude-opus-5-6',
+      created: '2026-12-31T04:46:00.000Z',
+      unpriced: 0,
+    });
+    expect(read(agAgent, Date.parse('2026-12-31T04:50:00Z'))).toEqual({
+      status: 'ok',
+      amount: 3,
+      provider: 'antigravity',
+      model: 'claude-opus-5-5',
+      created: '2026-12-31T04:50:00.000Z',
+      unpriced: 0,
+    });
+    expect(read(astraAgent)).toEqual({
+      status: 'unavailable',
+      reason: 'unpriced-model',
+      retryable: false,
+    });
+    expect(read(AGENT(4))).toEqual({
+      status: 'unavailable',
+      reason: 'transcript-missing',
+      retryable: true,
+    });
+    expect(read(AGENT(5))).toEqual({
+      status: 'unavailable',
+      reason: 'no-usage-recorded',
+      retryable: true,
+    });
+    expect(read(AGENT(6))).toEqual({
+      status: 'unavailable',
+      reason: 'unsupported-provider-devin',
+      retryable: false,
+    });
+
+    // 7. Missing Paseo store -> non-retryable store-unavailable.
+    const emptyRead = sessionCostReader(
+      {
+        ...dirs,
+        agentsDir: join(testTempDir('no-paseo-store-'), 'agents'),
+      },
+      TEAM,
+    );
+    expect(emptyRead(claudeAgent)).toEqual({
+      status: 'unavailable',
+      reason: 'store-unavailable',
+      retryable: false,
+    });
   });
 });

@@ -34,10 +34,11 @@ import type { ContextDirs } from '../context.ts';
 import type { Usage } from '../tokens.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { factoryPaths } from '../log.ts';
-import { FACTORY, PRODUCT_REPO } from '../project.ts';
+import { readAllReviews, readReviewArchive } from '../review-request.ts';
+import { sweepReviews } from '../sweep-reviews.ts';
+import { FACTORY, PRODUCT_REPO, PROJECT, REVIEW_ROLES } from '../project.ts';
 import type { RunResult } from '../runner.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { PROJECT } from '../project.ts';
 
 const snap = (
   ts: string,
@@ -1360,5 +1361,198 @@ describe('the review cost report by tier', () => {
     expect(text).toContain(
       'G5 median request-to-launch after cutover: 5.0 min (n=1).',
     );
+  });
+
+  test('recoverTokens previews and backfills missing costs on live and archived finished reviews', () => {
+    const t = setup();
+    const liveAgent = '33333333-3333-4333-8333-333333333333';
+    const liveSession = '44444444-4444-4444-8444-444444444444';
+    const archivedAgent = '55555555-5555-4555-8555-555555555555';
+    const archivedCascade = '66666666-6666-4666-8666-666666666666';
+    const conversations = join(dirname(t.dirs.agentsDir), 'conversations');
+    mkdirSync(conversations, { recursive: true });
+    const dirs = { ...t.dirs, antigravityDirs: [conversations] };
+    const deps = { ...t.deps, dirs };
+
+    // Live finished review (Claude) with no cost recorded.
+    writeFileSync(
+      join(t.dirs.agentsDir, 'wt', `${liveAgent}.json`),
+      JSON.stringify({
+        id: liveAgent,
+        provider: 'claude',
+        cwd: '/wt/platform',
+        config: { model: 'claude-opus-5-6' },
+        labels: { team: PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: '2026-12-12T04:46:00Z',
+        lastActivityAt: '2026-12-12T04:50:00Z',
+        persistence: { sessionId: liveSession },
+      }),
+    );
+    writeFileSync(
+      join(t.dirs.projectsDir, '-wt-platform', `${liveSession}.jsonl`),
+      `${request('live-req-1', '2026-12-12T04:48:00Z', [250_000, 0, 0, 50_000])}\n`,
+    );
+
+    // Archived finished review (Antigravity) with no cost recorded.
+    writeFileSync(
+      join(t.dirs.agentsDir, 'wt', `${archivedAgent}.json`),
+      JSON.stringify({
+        id: archivedAgent,
+        provider: 'antigravity',
+        config: { model: 'gemini-4-neon' },
+        labels: { team: PROJECT.team, role: REVIEW_ROLES.g6.label },
+        createdAt: '2026-12-12T05:00:00Z',
+        lastActivityAt: '2026-12-12T05:05:00Z',
+        persistence: {
+          sessionId: 'opaque',
+          metadata: {
+            pluginProviderPersistence: {
+              data: { sessionId: archivedCascade },
+            },
+          },
+        },
+      }),
+    );
+    const varint = (value: number) => {
+      const bytes: number[] = [];
+      let rest = value;
+      while (rest >= 0x80) {
+        bytes.push((rest % 0x80) | 0x80);
+        rest = Math.floor(rest / 0x80);
+      }
+      bytes.push(rest);
+      return Buffer.from(bytes);
+    };
+    const pb = (...fields: [number, number | string | Buffer][]) =>
+      Buffer.concat(
+        fields.map(([no, value]) => {
+          if (typeof value === 'number')
+            return Buffer.concat([varint(no * 8), varint(value)]);
+          const bytes = typeof value === 'string' ? Buffer.from(value) : value;
+          return Buffer.concat([
+            varint(no * 8 + 2),
+            varint(bytes.length),
+            bytes,
+          ]);
+        }),
+      );
+    const mapEntry = (key: string, value: string): [number, Buffer] => [
+      20,
+      pb([1, key], [2, value]),
+    ];
+    const db = new DatabaseSync(join(conversations, `${archivedCascade}.db`));
+    db.exec(
+      'CREATE TABLE steps (idx integer PRIMARY KEY, metadata blob); CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);',
+    );
+    db.prepare('INSERT INTO steps VALUES (?, ?)').run(
+      0,
+      pb([1, pb([1, Date.parse('2026-12-12T05:02:00Z') / 1000], [2, 0])]),
+    );
+    db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      0,
+      pb([
+        1,
+        pb(
+          [3, 1532],
+          [4, pb([1, 1532], [2, 1_000_000], [3, 100_000], [5, 0])],
+          [19, 'gemini-4-neon'],
+          mapEntry('request_id', 'ag-recover-1'),
+          mapEntry('last_step_index', '0'),
+          mapEntry('root_cascade_id', archivedCascade),
+        ),
+      ]),
+    );
+    db.close();
+
+    const liveRow = {
+      id: '77777777-7777-4777-8777-777777777777',
+      repo: PRODUCT_REPO,
+      number: 61,
+      reviewer: 'g5' as const,
+      proofPlan: false,
+      head: 'a'.repeat(40),
+      requestedAt: '2026-12-12T04:45:00Z',
+      startedAt: '2026-12-12T04:46:00Z',
+      finishedAt: '2026-12-12T04:49:00Z',
+      archivedAt: '2026-12-12T04:50:00Z',
+      status: 'finished' as const,
+      attempts: 1,
+      agent: liveAgent,
+      verdict: { word: 'APPROVE' as const, id: 101 },
+      costMissing: 'transcript-missing',
+    };
+    const archivedRow = {
+      id: '88888888-8888-4888-8888-888888888888',
+      repo: PRODUCT_REPO,
+      number: 62,
+      reviewer: 'g6' as const,
+      proofPlan: false,
+      head: 'b'.repeat(40),
+      requestedAt: '2026-12-12T04:59:00Z',
+      startedAt: '2026-12-12T05:00:00Z',
+      finishedAt: '2026-12-12T05:04:00Z',
+      archivedAt: '2026-12-12T05:05:00Z',
+      status: 'finished' as const,
+      attempts: 1,
+      agent: archivedAgent,
+      verdict: { word: 'APPROVE' as const, id: 102 },
+    };
+    writeFileSync(
+      join(t.paths.root, 'review-sessions.json'),
+      `${JSON.stringify([liveRow])}\n`,
+    );
+    writeFileSync(
+      join(t.paths.root, 'review-sessions-archive-2026-12.jsonl'),
+      `${JSON.stringify(archivedRow)}\n`,
+    );
+
+    // Preview reports both reviews without modifying files.
+    const preview = recoverTokens(deps, '2026-12-12', '2026-12-12', false);
+    expect(preview.reviews).toBe(2);
+    expect(readAllReviews(t.paths).every((row) => row.cost === undefined)).toBe(
+      true,
+    );
+
+    // Write backfills both live and archived rows and clears costMissing.
+    const written = recoverTokens(deps, '2026-12-12', '2026-12-12', true);
+    expect(written.reviews).toBe(2);
+    // Re-running is idempotent.
+    const again = recoverTokens(deps, '2026-12-12', '2026-12-12', true);
+    expect(again.reviews).toBeUndefined();
+
+    const rows = readAllReviews(t.paths);
+    const liveAfter = rows.find((row) => row.id === liveRow.id)!;
+    const archivedAfter = readReviewArchive(t.paths).find(
+      (row) => row.id === archivedRow.id,
+    )!;
+    // Claude Opus 5.5 (request helper default): 250k input ($1.00) + 50k output ($1.00) = $2.00.
+    expect(liveAfter.cost).toMatchObject({
+      amount: 2,
+      model: 'claude-opus-5-6',
+      at: '2026-12-12T04:49:00Z',
+    });
+    expect(liveAfter.costMissing).toBeUndefined();
+    // Gemini 4 Neon: 1M input ($3.00) + 100k output ($1.50) = $4.50.
+    expect(archivedAfter.cost).toMatchObject({
+      amount: 4.5,
+      model: 'gemini-4-neon',
+      at: '2026-12-12T05:04:00Z',
+    });
+
+    // Day report counts both without double-counting estimated tokens.
+    const report = dayReport(costSnapshots(t.paths), stateWith(), '2026-12-12');
+    expect(report.total).toBeCloseTo(6.5, 6);
+    expect(report.estimated).toBe(0);
+
+    // Sweep still accepts both updated rows cleanly.
+    const warnings: string[] = [];
+    const verdict = sweepReviews(
+      new Set([t.paths.root]),
+      new Set([PRODUCT_REPO.toLowerCase()]),
+      (line) => warnings.push(line),
+    );
+    expect(warnings).toEqual([]);
+    expect(verdict(`review-${liveRow.id}`)).toBe('verified');
+    expect(verdict(`review-${archivedRow.id}`)).toBe('verified');
   });
 });
