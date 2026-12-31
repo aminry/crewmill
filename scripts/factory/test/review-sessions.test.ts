@@ -32,7 +32,7 @@ import { useNamePolicy } from '../../ci/project-names.ts';
 import { NAME, TEST_POLICY } from '../../ci/test/name-policy-fixture.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import type { Accounts } from '../capacity.ts';
+import { readAccounts, type Accounts } from '../capacity.ts';
 import { costSnapshots } from '../cost.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { processStart, type LockOptions } from '../lock.ts';
@@ -730,6 +730,7 @@ function fixture() {
     extra: {
       reviewLimits?: { g5: number; g6: number };
       projectCaps?: Parameters<typeof dispatchReviews>[0]['projectCaps'];
+      seenLimits?: Parameters<typeof dispatchReviews>[0]['seenLimits'];
       lost?: Parameters<typeof dispatchReviews>[0]['lost'];
       runtime?: Parameters<typeof dispatchReviews>[0]['runtime'];
     } = {},
@@ -1144,6 +1145,131 @@ test('a proof-plan request left from before one-review mode is retired without a
   expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
   tellLost(f, { ...readReviews(f.paths)[0]!, status: 'failed' });
   expect(f.sends).toEqual([]);
+});
+
+test('the review job checks a full third-party window before starting either gate', () => {
+  const f = fixture();
+  const poll = f.now();
+  const observed = new Date(poll.getTime() + 5000);
+  const resetsAt = new Date(poll.getTime() + 59 * 60000).toISOString();
+  writeFileSync(
+    join(f.paths.root, 'usage-history.jsonl'),
+    JSON.stringify({
+      at: poll.toISOString(),
+      readings: [
+        {
+          account: 'antigravity-claude',
+          window: 'weekly',
+          usedPct: 100,
+          observedAt: observed.toISOString(),
+          resetsAt,
+        },
+      ],
+      sessions: null,
+    }) + '\n',
+  );
+  f.advance(2);
+  expect(f.ask(FACTORY.repo, 42, 'g5')).toBe(0);
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.jobPass();
+  expect(f.agents).toHaveLength(2);
+  for (const one of f.agents)
+    expect(one.provider).not.toContain('antigravity/claude');
+});
+
+const quotaStop =
+  '⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 55m42s.';
+
+test.each([
+  'free',
+  'limited',
+  'verdict',
+  'tool',
+  'unknown',
+  'retry archive',
+  'running',
+  'user',
+])('an idle reviewer at quota: %s', (scenario) => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  const base = runtimeFor(f.run);
+  const until = new Date(f.now().getTime() + 2 * 3600000).toISOString();
+  const runtime = {
+    ...base,
+    logs: (id: string) => ({
+      sessionId: id,
+      raw: quotaStop,
+      messages:
+        scenario === 'tool'
+          ? []
+          : [
+              {
+                id: 'answer',
+                type:
+                  scenario === 'user'
+                    ? ('user_message' as const)
+                    : ('assistant_message' as const),
+                text:
+                  scenario === 'verdict'
+                    ? 'APPROVE: ' + quotaStop
+                    : scenario === 'unknown'
+                      ? quotaStop.replace('55m42s', 'unknown')
+                      : quotaStop,
+              },
+            ],
+    }),
+  };
+  const pass = () =>
+    f.jobPass({
+      runtime,
+      seenLimits: () =>
+        ['antigravity-gemini', 'claude'].map((account) => ({
+          account,
+          seen: f.now(),
+          until: new Date(until),
+          session: '00000000',
+        })),
+    });
+  pass();
+  const agent = f.agents[0]!;
+  expect(agent.provider).toContain('antigravity/');
+  if (scenario !== 'running') agent.status = 'idle';
+  if (scenario === 'retry archive') f.controls.archiveDown = true;
+  const reset = new Date(
+    f.now().getTime() + (scenario === 'unknown' ? 3600 : 3342) * 1000,
+  ).toISOString();
+  if (scenario === 'limited') pass();
+  else f.jobPass({ runtime });
+  if (scenario === 'retry archive') {
+    expect(readReviews(f.paths)[0]).toMatchObject({
+      status: 'active',
+      quotaStop: true,
+    });
+    f.controls.archiveDown = false;
+    f.jobPass({ runtime });
+  }
+  if (['verdict', 'tool', 'running', 'user'].includes(scenario)) {
+    expect(f.archived).toEqual([]);
+    expect(readAccounts(f.paths.root)).toEqual({});
+    return;
+  }
+  expect(f.archived).toEqual([agent.id]);
+  expect(readAccounts(f.paths.root)['antigravity-claude']?.until).toBe(reset);
+  if (scenario === 'limited') {
+    expect(f.status().join(' ')).toContain(reset);
+    expect(readReviews(f.paths)[0]).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+    });
+    return;
+  }
+  if (scenario !== 'retry archive') f.jobPass({ runtime });
+  expect(f.agents).toHaveLength(1);
+  expect(f.agents[0]?.provider).not.toBe(agent.provider);
+  expect(readReviews(f.paths)[0]?.agent).toBe(f.agents[0]?.id);
+  expect(readReviews(f.paths)).toMatchObject([
+    { status: 'active', round: 1, attempts: 1 },
+  ]);
 });
 
 test('G6 sessions run concurrently, are separate from the roster and respect provider and role limits', () => {
@@ -5153,7 +5279,7 @@ test('status says when no provider account has room, and when a failed start ret
     claude: limit,
   });
   expect(f.status()[0]).toContain(
-    'G6 queue (waiting: no provider account has room): 1. ',
+    'G6 queue (waiting: no provider account has room, next reset 2026-12-20T00:00:00Z): 1. ',
   );
   f.controls.broken.add(42);
   f.jobPass();

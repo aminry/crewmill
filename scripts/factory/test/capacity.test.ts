@@ -435,8 +435,8 @@ describe('crewmill capacity', () => {
         NO_READING,
         'roles:',
         "  security would start on antigravity/gemini-4-neon: antigravity-gemini has no weekly reading vs claude unknown (limited until 2026-12-10T05:00:00.000Z) (no reading: the role's own order)",
-        '  backend-a would wait: no account has room: codex has no weekly reading (limited until 2026-12-10T07:27:00.000Z), claude has no weekly reading (limited until 2026-12-10T05:00:00.000Z)',
-        '  design would wait: no account has room: claude has no weekly reading (limited until 2026-12-10T05:00:00.000Z)',
+        '  backend-a would wait: no account has room: codex has no weekly reading (limited until 2026-12-10T07:27:00.000Z), claude has no weekly reading (limited until 2026-12-10T05:00:00.000Z), next reset 2026-12-10T05:00:00.000Z',
+        '  design would wait: no account has room: claude has no weekly reading (limited until 2026-12-10T05:00:00.000Z), next reset 2026-12-10T05:00:00.000Z',
       ],
     );
   });

@@ -56,7 +56,11 @@ Provider windows without a percentage or reset, and per-model windows other than
 The router refuses an account on readings only when its current five-hour or weekly usage reaches 100% (less `secondSessionMarginPct` for a second session); real limit errors, ended subscriptions and active reservations still exclude an account.
 Projected quota balances starts across accounts and never holds a builder back; when every open account projects over target, the router still starts on the account with the most room and logs it.
 At `usage.weeklyPct` weekly usage (by default 90%) the collect job sends one line per account per reset cycle to the desk through the roster.
-The existing limit-error path still handles sessions that actually stop.
+Check the latest unexpired poll for each account and window when the capacity snapshot disagrees with the routing projection.
+The poll history can still show a full window that the snapshot missed.
+A projection at 100% alone leaves the account eligible.
+A session's final quota warning holds its account across all roles until reset.
+The review job retries the same request on another account and the watch job handles standing seats as usual.
 See: `scripts/factory/usage.ts` and `USAGE_POLICY` in `scripts/factory/project.ts`.
 
 ## Let the headroom router spread the starts

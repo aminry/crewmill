@@ -12,6 +12,7 @@ export default {
   ],
   async run(rest) {
     const { PRODUCT } = await import('../project.ts');
+    const { runtimeFor } = await import('../runtime/index.ts');
     const { limitOf, recordedLimits } = await import('../limit-resume.ts');
     const { realRunner } = await import('../runner.ts');
     const { projectWorktrees } = await import('../session-listing.ts');
@@ -55,6 +56,7 @@ export default {
             sharedRoot(paths),
           )
         : undefined;
+    const runtime = runtimeFor(realRunner, { root: sharedRoot(paths) });
     const result = recycle(
       {
         paths,
@@ -96,7 +98,7 @@ export default {
         ],
         checkout,
         scratch,
-        limit: (id) => limitOf(id, process.env),
+        limit: (id) => limitOf(id, process.env, undefined, undefined, runtime),
         seenLimits: () => recordedLimits(process.env, new Date()),
         out: (line) =>
           process.stdout.write(`${new Date().toISOString()} ${line}\n`),

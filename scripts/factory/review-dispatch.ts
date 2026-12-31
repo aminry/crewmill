@@ -39,6 +39,7 @@ export interface Dispatch {
   job?: string;
   recycle?: string;
   noRoom?: Reviewer[];
+  resets?: Partial<Record<Reviewer, string>>;
   /** An account has capacity but no reachable host can take its provider. */
   noHost?: Reviewer[];
   /** The roles whose queued reviews the pass left waiting because every slot was in use. */
@@ -86,6 +87,11 @@ export function readDispatch(paths: Pick<Paths, 'root'>): Dispatch {
     (capRaw.running as number) >= 0
       ? { limit: capRaw.limit as number, running: capRaw.running as number }
       : undefined;
+  const rawResets =
+    body.resets && typeof body.resets === 'object'
+      ? (body.resets as Record<string, unknown>)
+      : undefined;
+  const resets = { g5: time(rawResets?.g5), g6: time(rawResets?.g6) };
   const atInstallationCap = roles(body.atInstallationCap);
   const full = roles(body.full);
   const noHost = roles(body.noHost);
@@ -96,6 +102,7 @@ export function readDispatch(paths: Pick<Paths, 'root'>): Dispatch {
     job: time(body.job),
     recycle: time(body.recycle),
     noRoom: roles(body.noRoom),
+    ...(resets.g5 || resets.g6 ? { resets } : {}),
     ...(noHost.length ? { noHost } : {}),
     ...(full.length ? { full } : {}),
     ...(atInstallationCap.length && installationCap
@@ -432,6 +439,7 @@ export function reviewQueueLines(
       limits,
       role.filter(occupiesSlot).length >= limits[reviewer],
     );
+    const reset = dispatch.resets?.[reviewer];
     const why =
       wait?.reason === 'slots'
         ? ` (waiting: all ${wait.limit} slots in use)`
@@ -440,7 +448,7 @@ export function reviewQueueLines(
           : wait?.reason === 'hosts'
             ? ' (waiting: no reachable review host has a free slot for its provider)'
             : wait?.reason === 'accounts'
-              ? ' (waiting: no provider account has room)'
+              ? ` (waiting: no provider account has room${reset ? ', next reset ' + reset : ''})`
               : wait?.reason === 'supervisor'
                 ? ` (waiting: the standalone supervisor is not running, first found down at ${clock(Date.parse(dispatch.supervisorDown!))})`
                 : '';

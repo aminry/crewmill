@@ -64,15 +64,26 @@ const CODEX =
 /** Known limit headers, even when no reset is given. */
 const USAGE_LIMIT =
   /^You(?:'|’)ve hit your (?:(?:\d{1,2}-hour|weekly|daily|session|usage) )?limit(?=[\s.,!·]|$)/;
+const QUOTA_NOTICE =
+  /^(?:⚠️? )?third-party quota reached\.(?: Please switch to Gemini models or upgrade your subscription to increase your limits\.)?(?: Resets in [^.\n]{1,60}\.?)?$/i;
 const ANTIGRAVITY_LIMIT =
   /^(?:⚠️? )?(5-hour|weekly) (?:(third-party|Gemini) )?usage limit reached\./i;
+
+function providerHeader(message: string) {
+  const usage = ANTIGRAVITY_LIMIT.exec(message);
+  if (usage) return { window: usage[1], pool: usage[2]?.toLowerCase() };
+  return QUOTA_NOTICE.test(message)
+    ? { window: undefined, pool: 'third-party' }
+    : null;
+}
 const COUNTDOWN =
   /\bResets in\s+(?:(\d)d\s*)?(?:(\d{1,3})h\s*)?(?:(\d{1,2})m\s*)?(?:(\d{1,2})s)?\s*\.?$/i;
 const UNKNOWN_RESET_MS = 60 * MINUTE;
 
 function antigravityReset(error: string, at: Date): Date | null {
-  const header = ANTIGRAVITY_LIMIT.exec(error);
-  const match = header && COUNTDOWN.exec(error);
+  const header = providerHeader(error);
+  if (!header) return null;
+  const match = COUNTDOWN.exec(error);
   if (!match) return null;
   const [, days, hours, minutes, seconds] = match;
   if ([days, hours, minutes, seconds].every((value) => value === undefined))
@@ -82,7 +93,7 @@ function antigravityReset(error: string, at: Date): Date | null {
     Number(hours ?? 0) * 3600 +
     Number(minutes ?? 0) * 60 +
     Number(seconds ?? 0);
-  const maxHours = header[1]!.toLowerCase() === 'weekly' ? 7 * 24 : 5;
+  const maxHours = header.window?.toLowerCase() === 'weekly' ? 7 * 24 : 5;
   if (
     Number(minutes ?? 0) >= 60 ||
     Number(seconds ?? 0) >= 60 ||
@@ -241,7 +252,7 @@ function recordError(record: Record<string, unknown>) {
 function reportedReset(message: string, at: Date, zone?: string) {
   return (
     limitReset(message, at, zone) ??
-    (USAGE_LIMIT.test(message) || ANTIGRAVITY_LIMIT.test(message)
+    (USAGE_LIMIT.test(message) || providerHeader(message)
       ? new Date(at.getTime() + UNKNOWN_RESET_MS)
       : null)
   );
@@ -300,6 +311,7 @@ export function limitOf(
   env: NodeJS.ProcessEnv,
   conversations: readonly string[] = defaultContextDirs().antigravityDirs ?? [],
   zone = localZone(),
+  runtime?: AgentRuntime,
 ): Date | null {
   if (!UUID.test(id)) return null;
   const standalone = standaloneStore(env);
@@ -327,7 +339,36 @@ export function limitOf(
   const latest = conversationErrors(record, conversations)
     .filter((one) => one.at.getTime() >= turn)
     .sort((a, b) => b.at.getTime() - a.at.getTime())[0];
-  return latest ? reportedReset(latest.message, latest.at, zone) : null;
+  if (latest) return reportedReset(latest.message, latest.at, zone);
+  const at = new Date(
+    String(record.lastActivityAt ?? record.attentionTimestamp),
+  );
+  return runtime && at.getTime() >= turn
+    ? (sessionQuota(runtime, id, at)?.until ?? null)
+    : null;
+}
+
+// A review can finish idle with a provider notice as its only answer.
+// Read one unfiltered item so a tool result cannot expose an earlier answer.
+export function sessionQuota(
+  runtime: AgentRuntime,
+  id: string,
+  at: Date,
+): SeenLimit | null {
+  try {
+    const last = runtime.logs(id, 1).messages.at(-1);
+    if (
+      last?.type !== 'assistant_message' ||
+      !QUOTA_NOTICE.test(last.text.trim())
+    )
+      return null;
+    const until =
+      antigravityReset(last.text.trim(), at) ??
+      new Date(at.getTime() + UNKNOWN_RESET_MS);
+    return { account: ANTIGRAVITY_CLAUDE, seen: at, until, session: id };
+  } catch {
+    return null;
+  }
 }
 
 /** The account name reaches the log and the capacity file. */
@@ -396,12 +437,12 @@ export function recordedLimits(
     if (error) errors.push(error);
     const model = (record.config as { model?: unknown } | undefined)?.model;
     for (const { message, at } of errors) {
-      const match = ANTIGRAVITY_LIMIT.exec(message);
+      const match = providerHeader(message);
       if (provider === 'antigravity' && !match) continue;
       if (provider !== 'antigravity' && match) continue;
       const until = reportedReset(message, at, zone);
       if (at > now || !until || until <= now) continue;
-      const pool = match?.[2]?.toLowerCase();
+      const pool = match?.pool;
       const account =
         pool === 'third-party'
           ? ANTIGRAVITY_CLAUDE
@@ -485,7 +526,7 @@ export function resumeLimited(deps: {
     if (replaced) continue;
     let reset;
     try {
-      reset = limitOf(one.id, deps.env, deps.conversations);
+      reset = limitOf(one.id, deps.env, deps.conversations, undefined, runtime);
     } catch {
       deps.out('limit reset: cannot read Paseo session store');
       continue;

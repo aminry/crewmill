@@ -38,7 +38,7 @@
 // A working session is never moved: only a new session, or one stuck at its
 // limit, takes a route.
 import type { FactoryState } from './fold.ts';
-import { isBuilderRole, seatOf, USAGE_POLICY } from './project.ts';
+import { GATES, isBuilderRole, seatOf, USAGE_POLICY } from './project.ts';
 import { GEMINI_CLI, KNOWN_ACCOUNTS } from './model-routes.ts';
 import { routingSettings } from './project-operations.ts';
 import type { RoutingSettings } from './project-types.ts';
@@ -56,6 +56,7 @@ import {
 } from './capacity.ts';
 import {
   accountEndsAt,
+  routingReadings,
   usageExhausted,
   usageText,
   type FactorySessions,
@@ -214,6 +215,12 @@ export type Route =
     }
   | { entry: null; reason: string; candidates: Candidate[] };
 
+export function nextReset(candidates: readonly Candidate[]) {
+  return candidates
+    .flatMap((one) => (one.until ? [one.until] : []))
+    .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+}
+
 const pct = (value: number) => `${Math.round(value)}%`;
 const clock = (at: string | number) =>
   new Date(at).toISOString().slice(11, 16) + 'Z';
@@ -269,9 +276,13 @@ export class Router {
   private readonly planned = new Map<string, { starts: number; pct: number }>();
   private readonly chosen = new Map<string, Choice>();
   private readonly input: RouterInput;
+  private readonly hardUsage: UsageReadings;
   private providersRead: ProvidersReading | null | undefined;
 
   constructor(input: RouterInput) {
+    // A projection can see a poll missing from the snapshot. Use its actual
+    // reading for the hard stop too, even when too old to rank starts.
+    this.hardUsage = routingReadings(input.history, input.usage, input.now);
     this.input = input;
     this.policy = input.policy ?? routePolicy();
     const { routes, now } = input;
@@ -367,7 +378,7 @@ export class Router {
     builderStart = false,
     placement?: (entry: Entry) => boolean,
   ): Candidate[] {
-    const { accounts, usage, now, inactiveRoles } = this.input;
+    const { accounts, now, inactiveRoles } = this.input;
     const target = this.policy.targetPct - margin;
     const seen = new Set<string>();
     const list: Candidate[] = [];
@@ -401,8 +412,11 @@ export class Router {
         defers = true;
       } else {
         const error = limitedUntil(accounts, account, now);
-        const reading = usageExhausted(usage, account, now, margin);
-        until = reading && (!error || reading > error) ? reading : error;
+        const reading = usageExhausted(this.hardUsage, account, now, margin);
+        until =
+          reading && (!error || Date.parse(reading) > Date.parse(error))
+            ? reading
+            : error;
         if (until) {
           hard = `limited until ${until}`;
           defers = !!reading;
@@ -707,7 +721,14 @@ export class Router {
         ? this.builderRoute(role)
         : this.route(role);
       if (!route) return `  ${role}: no entry`;
-      if (!route.entry) return `  ${role} would wait: ${route.reason}`;
+      if (
+        !route.entry ||
+        (!route.room && GATES.some((gate) => gate === role))
+      ) {
+        const reset = nextReset(route.candidates);
+        const why = route.entry ? 'no account has room' : route.reason;
+        return `  ${role} would wait: ${why}${reset ? ', next reset ' + reset : ''}`;
+      }
       return `  ${role} would start on ${route.entry.provider}/${route.entry.model}: ${route.reason}`;
     });
   }
@@ -826,6 +847,7 @@ export function capacityLines(
       ...Object.keys(accounts),
     ]),
   ];
+  const hardUsage = routingReadings(history, usage, now);
   const projections = projectUsage(
     history,
     usage,
@@ -844,8 +866,8 @@ export function capacityLines(
   for (const [index, name] of names.entries()) {
     const until = limitedUntil(accounts, name, now);
     const limit = accounts[name];
-    const forecast = usageExhausted(usage, name, now);
-    const readings = usageText(usage, name, now);
+    const forecast = usageExhausted(hardUsage, name, now);
+    const readings = usageText(hardUsage, name, now);
     const ended = expiredAt(name, now);
     const capacity = ended
       ? 'subscription ended at ' + ended
