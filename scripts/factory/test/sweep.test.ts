@@ -100,9 +100,7 @@ test.each(['dry', 'on'])('sweep %s reports completed passes', async (mode) => {
   vi.stubEnv('FACTORY_SCRATCH', t.root);
   vi.stubEnv('PASEO_HOME', t.base);
   vi.stubEnv('FACTORY_SWEEP', mode);
-  vi.useFakeTimers({ toFake: ['Date'] });
   try {
-    vi.setSystemTime(t.world.now);
     vi.spyOn(runner, 'realRunner').mockImplementation(t.run);
     vi.spyOn(product, 'readRoster').mockReturnValue({ g6: GATE } as never);
     const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
@@ -116,6 +114,9 @@ test.each(['dry', 'on'])('sweep %s reports completed passes', async (mode) => {
     } finally {
       unlock();
     }
+    // Lock contention uses a real wall deadline. Only freeze time after it.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(t.world.now);
     // Exercise the pressure wrapper and ordinary entry with the same rules.
     const host = await import('../host-readings.ts');
     vi.spyOn(host, 'freeDiskPercent').mockReturnValue(mode === 'dry' ? 3 : 50);

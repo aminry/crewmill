@@ -381,6 +381,11 @@ test('only a fresh install initializes the private handovers', () => {
   expect(existsSync(program)).toBe(false);
   rmSync(join(env.FACTORY_HOME, 'scratch-sweep.json'), { force: true });
   expect(tick('backup').status).toBe(1);
+  // Simulate the next due wake following reinstallation. A recent start
+  // skips before the CLI can check the missing program handovers.
+  const stamp = join(env.FACTORY_HOME, 'scratch-sweep.start');
+  expect(Number(readFileSync(stamp, 'utf8'))).toBeGreaterThan(0);
+  writeFileSync(stamp, String(Math.floor(Date.now() / 1000) - 3600) + '\n');
   expect(tick('sweep').status).toBe(1);
 });
 
