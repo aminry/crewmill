@@ -22,7 +22,9 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { commandNames, InstallationError } from './installation.ts';
+import { installationDashboardUrl } from './dashboard-address.ts';
+import { FACTORY_CONFIG } from './project-bootstrap.ts';
+import { commandNames, InstallationError, withName } from './installation.ts';
 import {
   DEFAULT_PORTS,
   defaultHome,
@@ -180,11 +182,27 @@ export function installationsCommand(
         })),
       ].map((row) => ({ ...row, present: deps.exists(row.home) }));
       if (json) deps.out(JSON.stringify(rows, null, 2));
-      else
-        for (const row of rows)
-          deps.out(
-            `${row.name.padEnd(12)} ${row.home}  dashboard http://127.0.0.1:${row.port}/  ${row.commands.join(', ')}${row.present ? '' : '  (no home yet)'}`,
+      else {
+        const legacy = legacyInstallationIfValid();
+        for (const row of rows) {
+          const active =
+            row.name === (deps.env.FACTORY_INSTALLATION || 'default');
+          const folder =
+            row.name !== 'default'
+              ? withName(FACTORY_CONFIG, row.name)
+              : legacy && row.home === join(deps.home, legacy.home)
+                ? legacy.configDir
+                : FACTORY_CONFIG;
+          const url = installationDashboardUrl(
+            join(deps.home, folder, 'dashboard.json'),
+            row.home,
+            active ? deps.env.FACTORY_PROJECT_ID : undefined,
           );
+          deps.out(
+            `${row.name.padEnd(12)} ${row.home}  dashboard ${url ?? `http://127.0.0.1:${row.port}/`}  ${row.commands.join(', ')}${row.present ? '' : '  (no home yet)'}`,
+          );
+        }
+      }
       return 0;
     }
     if (verb === 'register') {

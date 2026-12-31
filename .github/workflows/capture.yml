@@ -3,31 +3,48 @@ on:
   workflow_dispatch:
     inputs:
       pr:
-        description: Open pull request against the current main revision
+        description: Open pull request against main
         required: true
         type: string
 permissions: {}
 jobs:
   resolve:
     permissions:
+      contents: read
       pull-requests: read
     if: github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
       head: ${{ steps.pin.outputs.head }}
+      base: ${{ steps.pin.outputs.base }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - id: pin
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
         run: |
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
-          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -er \
-            'select(.state == "open" and .base.ref == "main" and .base.sha == env.GITHUB_SHA) | .head.sha')
+          pair=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -er \
+            'select(.state == "open" and .base.ref == "main" and (.base.repo.id | tostring) == env.GITHUB_REPOSITORY_ID) | [.base.sha,.head.sha] | @tsv')
+          read -r base head <<< "$pair"
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          node scripts/ci/capture-links.ts pin "$base"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           [[ "$head" =~ ^[0-9a-f]{40}$ ]]
           echo "head=$head" >> "$GITHUB_OUTPUT"
   capture:
+    name: Inbox ${{ inputs.pr }} ${{ needs.resolve.outputs.head }} ${{ needs.resolve.outputs.base }} ${{ matrix.side }}
     needs: resolve
     permissions:
       contents: read
@@ -51,6 +68,51 @@ jobs:
       - name: Capture the fixed revision
         env:
           PR: ${{ inputs.pr }}
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
           SIDE: ${{ matrix.side }}
         run: node scripts/ci/capture.ts
+      - name: Prepare fixed downloads on the hosted runner
+        id: sanitize
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-pil tesseract-ocr
+          /usr/bin/python3 scripts/ci/test_capture_clean.py
+          /usr/bin/python3 scripts/ci/capture-clean.py
+      - name: Validate the final 8 MiB download limit
+        id: limit
+        if: ${{ !cancelled() }}
+        env:
+          SANITIZER_OUTCOME: ${{ steps.sanitize.outcome }}
+        run: |
+          test "$SANITIZER_OUTCOME" = success
+          python3 - <<'PY'
+          import os
+          import stat
+          from pathlib import Path
+
+          folder = Path("downloads")
+          mode = folder.lstat().st_mode
+          if not stat.S_ISDIR(mode) or not (mode & 0o444) or not os.access(folder, os.R_OK | os.X_OK):
+              raise SystemExit("Unsafe download directory")
+          files = set(folder.iterdir())
+          receipt = folder / "result.txt"
+          if receipt not in files or files - {receipt, folder / "inbox.png"}:
+              raise SystemExit("Unexpected download contents")
+          total = 0
+          for path in files:
+              info = path.lstat()
+              if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+                  raise SystemExit("Unsafe download entry")
+              total += info.st_size
+          if total > 8 * 1024 * 1024:
+              raise SystemExit("Download exceeds 8 MiB")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() && steps.sanitize.outcome == 'success' && steps.limit.outcome == 'success' }}
+        with:
+          name: inbox-${{ matrix.side }}-${{ github.run_attempt }}
+          path: downloads/
+          if-no-files-found: error
+          retention-days: 7

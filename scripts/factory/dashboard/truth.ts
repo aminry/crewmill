@@ -49,6 +49,8 @@ keepRelease(resolve(import.meta.dirname, '../../..'));
 const exec = promisify(execFile);
 const repo = PRODUCT_DIR;
 const config = loadConfig();
+// This job starts at the installation home. Snapshot replay resolves its
+// registered project from this home, independently of CLI routing.
 const paths = factoryPaths({ ...process.env, FACTORY_HOME: config.dataDir });
 
 const repoRunner: Runner = (command, args, options) => {

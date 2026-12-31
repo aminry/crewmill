@@ -1,17 +1,31 @@
-import { existsSync, rmSync, readdirSync, realpathSync } from 'node:fs';
+import {
+  readFileSync,
+  existsSync,
+  rmSync,
+  readdirSync,
+  realpathSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { writePrivate } from './seat-state.ts';
+import { MISSING_INDEX } from './checkout-state.ts';
+import { inspectionError } from './scratch-tree.ts';
 import { finishedReview } from './sweep-reviews.ts';
 import {
+  hasReviewDownloads,
   inspectFolders,
   pruneReviewDownloads,
   type FolderReading,
 } from './runner-folders.ts';
 import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import { rootFault, type RootCheck } from './scratch-root.ts';
-import { CommitProof } from './sweep-checkout.ts';
+import { CHECKOUTS_PER_TICK, CommitProof } from './sweep-checkout.ts';
 import type { Runner } from './runner.ts';
 import type { ReviewRequest } from './review-request.ts';
 import type { AgentRuntime } from './runtime/runtime.ts';
+
+// A newly unreadable store during pruning or removal can conceal a conflict.
+// Abort this batch without advancing the cursor on stale evidence.
+export class ReviewStoreChanged extends Error {}
 
 interface Cleanup {
   home: string;
@@ -46,7 +60,8 @@ function release(
         !existsSync(join(deps.home, 'scratch-sweep.off'))
       )
         prune(path);
-    } catch {
+    } catch (error) {
+      if (error instanceof ReviewStoreChanged) throw error;
       deps.out('kept downloads for ' + basename(path) + ': unavailable');
     }
   };
@@ -89,8 +104,15 @@ function release(
       if (!ready(name)) continue;
       remove(item);
       deps.out('removed finished ' + name);
-    } catch {
-      deps.out('kept ' + name + ': changed or in use');
+    } catch (error) {
+      if (error instanceof ReviewStoreChanged) throw error;
+      const cause = inspectionError(error);
+      deps.out(
+        'kept ' +
+          name +
+          ': changed or in use' +
+          (cause === 'unknown error' ? '' : ' (' + cause + ')'),
+      );
     }
   }
 }
@@ -99,6 +121,7 @@ function cleanLocalReviews(
   deps: Cleanup,
   paths: string[],
   ready: (name: string) => boolean,
+  hourly = false,
 ) {
   const { root, home, active, run } = deps;
   const safe = () =>
@@ -117,20 +140,43 @@ function cleanLocalReviews(
   )
     throw Error('invalid review path');
   if (!safe()) throw Error('untrusted scratch root');
-  const inspect = (paths: string[]) =>
-    inspectFolders(home, active, run, paths, root, deps.cwd).scratch;
+  const inspect = (
+    paths: string[],
+    listing?: 'shortlist' | { started: number },
+  ) =>
+    inspectFolders(home, active, run, paths, root, deps.cwd, listing).scratch;
+  const started = Date.now();
+  const reached = inspect(paths, hourly ? 'shortlist' : undefined);
+  if (hourly) {
+    const missing = reached.filter(
+      (item) => item.keep === MISSING_INDEX,
+    ).length;
+    deps.out(`review folders kept for ${MISSING_INDEX}: ${missing}`);
+  }
+  if (reached.length < paths.length)
+    deps.out(
+      `scratch listing time exhausted: ${paths.length - reached.length} review folders not reached`,
+    );
   release(
     deps,
-    inspect(paths),
+    reached,
     ready,
     (item) => {
       if (!safe()) throw Error('scratch root changed');
-      const again = inspect([item.path])[0];
-      if (
-        !again ||
-        again.keep ||
-        JSON.stringify(again) !== JSON.stringify(item)
-      )
+      const again = inspect([item.path], hourly ? { started } : undefined)[0];
+      if (again?.keep) {
+        deps.out('recheck kept ' + basename(item.path) + ': ' + again.keep);
+        throw Error('scratch changed');
+      }
+      if ((again?.clones?.length ?? 0) > (item.clones?.length ?? 0)) {
+        deps.out(
+          'recheck kept ' +
+            basename(item.path) +
+            ': additional checkout found during full inspection',
+        );
+        throw Error('scratch changed');
+      }
+      if (!again || JSON.stringify(again) !== JSON.stringify(item))
         throw Error('scratch changed');
       if (!safe() || dirname(realpathSync(item.path)) !== realpathSync(root))
         throw Error('changed scratch path');
@@ -138,20 +184,30 @@ function cleanLocalReviews(
       rmSync(item.path, { recursive: true });
     },
     (path) => {
+      // A partial listing cannot grant permission to prune downloads.
+      if (hourly) {
+        if (!hasReviewDownloads(path)) return;
+        const full = inspect([path])[0];
+        if (!full || full.reserved || (full.keep && !full.disposableDownloads))
+          return;
+      }
       if (allowed(path))
         pruneReviewDownloads(home, active, run, path, root, deps.cwd, () =>
           allowed(path),
         );
     },
   );
+  return reached.at(-1)?.path;
 }
 
 export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
   const name = 'review-' + row.id;
   if (!REVIEW_FOLDER.test(name) || !finishedReview(row, row.host)) return;
+  let check = 'local authorization';
   try {
     const ready = (folder: string) => folder === name;
     if (row.host) {
+      check = 'runner lookup';
       const host = deps.reviewHost?.(row.host);
       if (!host?.scratch) throw Error('runner unavailable');
       const path = join(host.scratch, name);
@@ -159,6 +215,7 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
         !existsSync(join(deps.home, 'scratch-sweep.off')) &&
         deps.authorize(name, row.host);
       if (!idle()) throw Error('runner workspace in use');
+      check = 'runner listing';
       const entries = host
         .scratchEntries(deps.out, name)
         .scratch.filter((one) => one.path === path);
@@ -177,36 +234,66 @@ export function retiredFolder(deps: Cleanup, row: ReviewRequest) {
       );
     } else {
       const path = join(deps.root, name);
-      if (existsSync(path) && deps.authorize(name))
+      if (existsSync(path) && deps.authorize(name)) {
+        check = 'local inspection';
         cleanLocalReviews(deps, [path], ready);
+      }
     }
-  } catch {
-    deps.out('kept ' + name + ': review inspection unavailable');
+  } catch (error) {
+    deps.out(
+      'kept ' +
+        name +
+        ': review inspection unavailable: ' +
+        check +
+        ': ' +
+        inspectionError(error),
+    );
   }
 }
 
 // An independent hourly slice keeps going even between daily scratch listings.
 // Rotate past expensive or permanently dirty checkouts.
-export function drainReviews(
-  deps: Cleanup,
-  ready: (name: string) => boolean,
-  now: Date,
-) {
+export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
   const paths = readdirSync(deps.root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .filter((name) => REVIEW_FOLDER.test(name) && ready(name))
     .sort();
-  if (!paths.length) return;
-  const perHour = 64;
-  const start = (Math.floor(now.getTime() / 3600000) * perHour) % paths.length;
+  if (!paths.length) {
+    deps.out(`review folders kept for ${MISSING_INDEX}: 0`);
+    return;
+  }
+  const perHour = 4 * CHECKOUTS_PER_TICK;
+  const file = join(deps.home, 'scratch-review-cursor');
+  let cursor = '';
+  try {
+    cursor = readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const start = Math.max(
+    0,
+    paths.findIndex((name) => name > cursor),
+  );
   const batch = paths
     .slice(start)
     .concat(paths.slice(0, start))
     .slice(0, perHour);
-  cleanLocalReviews(
-    deps,
-    batch.map((name) => join(deps.root, name)),
-    ready,
-  );
+  let last: string | undefined;
+  try {
+    last = cleanLocalReviews(
+      deps,
+      batch.map((name) => join(deps.root, name)),
+      ready,
+      true,
+    );
+  } catch (error) {
+    if (!(error instanceof ReviewStoreChanged)) throw error;
+    deps.out(
+      'review store unavailable: stopping before the next removal, cursor retained',
+    );
+    return;
+  }
+  // The next tick can resume even after this folder has been removed.
+  if (last) writePrivate(file, basename(last));
 }

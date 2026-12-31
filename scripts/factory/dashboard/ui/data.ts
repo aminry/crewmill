@@ -19,6 +19,10 @@ export interface Fresh {
 }
 
 export interface AskCard {
+  project?: string;
+  instance?: number;
+  question?: string;
+  boundOptions?: Option[];
   key: string;
   slug: string;
   title: string;
@@ -145,6 +149,7 @@ export interface ViewData {
   needs: number;
   /** The view model, without its asks (see `asks`). */
   model: Model | null;
+  inboxAsks?: (AskCard & { interactive: boolean })[];
   asks: AskCard[];
   requests?: (Pick<
     import('../../inbox.ts').OwnerItem,

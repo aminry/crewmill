@@ -1984,7 +1984,24 @@ A session on a remote host runs `crewmill`, `crewmill-task` and `gh` as relay cl
   The runner lists the branch and base it registered outside the guest mounts.
   A throwaway container with a read-only checkout and no network runs the Git checks before retirement.
   Branch publication comes from the installation relay.
-  A guest that lies about being clean can lose its own unpushed edits when the published head matches, so push frequently.
+  Each container generation gets a mode 0700 bind directory below `container-scratch/` with a separate host-only session marker and ownership record.
+  Rootless bind mounts cannot impose the old tmpfs size limit on an arbitrary host filesystem because per-directory project quotas require filesystem support and administrator setup.
+  Budget disk separately for the runner home and retained copies.
+  A runner records the recovery receipt and directory identities in the host session before calling Podman to remove the container.
+  A restart and each three-minute maintenance pass retry that receipt under the workspace lock.
+  Review runner errors for unresolved sessions and unknown engine IDs.
+  Keep the receipt and recovery directory together until removal finishes.
+  The runner refuses missing or shared scratch and only accepts a stopped container whose labels, mounts, image, checkout and ID match its record.
+  Recovery requires Node 24 at `/usr/local/bin/node` and Git at `/usr/bin/git` in the verified Linux image.
+  The offline helper visits up to 500,000 entries across 48 directory levels and reads up to 50,000 selected files, 64 MiB per file and 512 MiB in total.
+  Clean tracked files travel in the bundle, with deletions listed under `deleted` in the manifest.
+  Sweep inspections discard their temporary archives after reading the verified state.
+  The final removal check takes a fresh copy and retains it before removing the stopped session.
+  It saves private copies under `recovery/` and keeps each stopped workspace on an export failure.
+  Only open a copy with `verified.json` in a fresh offline sandbox without credentials, and treat every path and byte as untrusted.
+  Clone `history.bundle` with hooks disabled, check the recorded head and branch in `manifest.json`, and inspect each numbered blob under `blobs/` before copying it to its recorded checkout or scratch path.
+  A `HOLD` beside the session marker points to an incomplete export for lead inspection.
+  Keep the original stopped workspace and all verified copies until handoff is confirmed.
   The relay forwards into `forward/relay.sock` so reconnecting can replace the socket without exposing the runner home.
   The image must supply Codex and the relay clients on its own PATH, and a writable `/opt/worker` for the unprivileged runner UID.
   Retiring a worktree also requires its head to match its branch on origin.
@@ -3020,13 +3037,25 @@ The private commit cache has an integrity digest and a damaged or unreadable fil
 The cache cannot prove that a folder is inactive or unchanged.
 A clean two-parent merge also qualifies when Git reproduces its exact tree and both parents are saved.
 It keeps the folder on uncertain evidence.
-The review job checks a finished review's own folder immediately after its verdict, archive and cost are recorded.
+The review job checks a finished review's own folder immediately after its verdict and archive are recorded.
 It rechecks idle processes, folder ownership and contents, and requires upstream confirmation of every checkout tip including reflog entries.
-Loose files, folders, links and untracked checkout files are scratch once the review has a posted verdict, archived session and recorded cost.
+Loose files, folders, links and untracked checkout files are scratch once the review has a posted verdict and archived session.
 The sweep removes links without following them.
 If checkout proof fails, the job can still prune idle downloads directly under the review and ignored node_modules inside a checkout when neither HEAD nor the index tracks them.
-The armed hourly scratch sweep retries up to 64 finished reviews separately from its daily listing, without the quiet day or listing delay.
-At 300 arrivals per day this leaves room to inspect up to 1,236 older folders in 24 hourly passes.
+The armed hourly scratch sweep retries up to 384 finished reviews separately from its daily listing, without the quiet day or listing delay.
+The shortlist collects Git tips before checking the index and working tree, so one GitHub request can confirm up to 96 distinct commits.
+Only a full inspection with matching checkout evidence can authorize removal.
+The pass reads the review records once and checks file identities, sizes and change times again before removal.
+The sweep rereads only changed files, at most 128 times per file per pass.
+A change to a folder's own records or a conflicting owner defers that folder alone.
+The daily sweep carries its unchanged listing to the next pass.
+A newly unreadable source or the read limit stops the hourly batch, while unrelated daily scratch can still proceed.
+A missing entry during inspection permits one fresh traversal within the deadline.
+Unreadable content and incomplete checkouts stay in place, with the failing operation and error code logged when available.
+The hourly listing reports how many folders it kept for a missing Git index, separately from an index of the wrong type.
+The eight-second listing resumes after the last folder reached in name order, wraps at the end and logs one count for the rest of a timed-out batch.
+It skips package trees under node_modules and defers regular file checks outside Git metadata to the full inspection before removal.
+That inspection rejects writes since listing began and checks owners, mounts, links and hidden checkouts even inside packages.
 The disk warning reports review folders and measured bytes when they exceed a tenth of available space.
 
 The sweep reads each registered project's current review table, legacy history and monthly archives.
@@ -3189,6 +3218,7 @@ The sweep always keeps the default branch and release or releases names and thei
 Each project advances through up to twelve names per hour at background disk and CPU priority, while the shared GitHub quota permits.
 The project's `branch-sweep.json` records the cursor and the evidence for each listed candidate under `branch-sweep.lock`.
 A later visit must find the same heads and the same closed pull request at least seven days past closure.
+Remote deletion also requires a confirmed merge of that pull request.
 The head must still match GitHub's pull ref, even where the upstream branch is gone.
 A protected GitHub branch, an open pull using the name as head or base, a worktree using it (including a rebase or bisect), differing heads or an uncertain read keeps the branch.
 The job logs the branch name, commit and pull number before a leased deletion.

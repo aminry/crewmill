@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { validRepository } from './scratch-git.ts';
 
@@ -10,6 +10,14 @@ export function githubRepo(url: string) {
   return match && validRepository(match[1]!)
     ? match[1]!.toLowerCase()
     : undefined;
+}
+
+export const MISSING_INDEX = 'missing Git index';
+
+export function indexProblem(metadata: string) {
+  const index = lstatSync(join(metadata, 'index'), { throwIfNoEntry: false });
+  if (!index) return MISSING_INDEX;
+  if (!index.isFile()) return 'invalid Git index';
 }
 
 export function metadataProblem(metadata: string) {

@@ -56,12 +56,25 @@ export interface WebAuthnAssertion {
   signature: string;
 }
 
+// V3 hashes the ordered list once. Every resolve carries all signed items.
+// This lets a project replay just its own log even if a sibling refused.
+export const MAX_BATCH = 12;
+export const MAX_BATCH_BYTES = 48 * 1024;
+export interface AnswerBatch {
+  v: 3;
+  origin: string;
+  nonce: string;
+  expires_at: string;
+  items: (AskChallengePayload & { project: string })[];
+}
+
 /**
  * The passkey metadata stored in `fields.passkey` on an `owner:<device>`
  * resolve event in events.jsonl. Every field is public WebAuthn assertion data
  * or the public challenge parameters needed for independent fold replay.
  */
 export interface PasskeyField extends WebAuthnAssertion {
+  batch?: AnswerBatch;
   origin: string;
   nonce: string;
   expires_at: string;
@@ -189,7 +202,9 @@ export function canonicalJson(value: unknown): string {
 }
 
 /** The 32-byte WebAuthn challenge digest for an ask answer payload. */
-export function challengeBytes(payload: AskChallengePayload): Buffer {
+export function challengeBytes(
+  payload: AskChallengePayload | AnswerBatch,
+): Buffer {
   return createHash('sha256').update(canonicalJson(payload), 'utf8').digest();
 }
 
@@ -634,6 +649,84 @@ export function buildAskChallengePayload(input: {
 }
 
 /** Validate the shape of `fields.passkey` on an `owner:<device>` resolve event. */
+function exactBatchFields(value: object, allowed: readonly string[]) {
+  return (
+    !Array.isArray(value) &&
+    Object.keys(value).every((k) => allowed.includes(k))
+  );
+}
+
+function validBatchItem(item: AnswerBatch['items'][number]) {
+  if (
+    !item ||
+    item.v !== 2 ||
+    !exactBatchFields(item, [
+      'v',
+      'project',
+      'repository',
+      'ask',
+      'instance',
+      'question',
+      'options',
+      'answer_kind',
+      'answer',
+      'answer_text',
+      'note',
+      'origin',
+      'nonce',
+      'expires_at',
+      'issue',
+    ])
+  )
+    return false;
+  if (
+    !isRepository(item.repository) ||
+    typeof item.project !== 'string' ||
+    !/^(?:[a-z][a-z0-9-]{0,30})?$/.test(item.project) ||
+    typeof item.ask !== 'string' ||
+    !/^[a-z0-9][a-z0-9-]{0,63}$/.test(item.ask) ||
+    !Number.isSafeInteger(item.instance) ||
+    item.instance < 1 ||
+    typeof item.question !== 'string' ||
+    !item.question.trim() ||
+    !Array.isArray(item.options) ||
+    typeof item.answer !== 'string' ||
+    !item.answer.trim() ||
+    typeof item.note !== 'string' ||
+    (item.issue !== undefined &&
+      (typeof item.issue !== 'string' || !/^[1-9]\d{0,6}$/.test(item.issue))) ||
+    (item.answer_text !== undefined &&
+      (typeof item.answer_text !== 'string' || !item.answer_text.trim()))
+  )
+    return false;
+
+  if (item.answer_kind !== 'choice')
+    return (
+      !item.options.length &&
+      item.answer_text === undefined &&
+      (item.answer_kind === 'text' ||
+        (item.answer_kind === 'ack' && item.answer === 'ack'))
+    );
+  const ids = new Set<string>();
+  if (item.options.length < 2) return false;
+  for (const opt of item.options) {
+    if (
+      !opt ||
+      !exactBatchFields(opt, ['id', 'label']) ||
+      typeof opt.id !== 'string' ||
+      !/^[\w-]{1,16}$/.test(opt.id) ||
+      ids.has(opt.id) ||
+      typeof opt.label !== 'string' ||
+      !opt.label.trim()
+    )
+      return false;
+    ids.add(opt.id);
+  }
+  return ids.has(item.answer)
+    ? item.answer_text === undefined
+    : item.answer === 'other' && item.answer_text !== undefined;
+}
+
 export function passkeyFieldProblem(raw: unknown): string | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw))
     return 'an owner resolve needs `fields.passkey`';
@@ -647,6 +740,7 @@ export function passkeyFieldProblem(raw: unknown): string | undefined {
     'nonce',
     'expires_at',
     'repository',
+    'batch',
     'issue',
   ]);
   for (const key of Object.keys(obj))
@@ -683,6 +777,43 @@ export function passkeyFieldProblem(raw: unknown): string | undefined {
     Number.isNaN(Date.parse(obj.expires_at))
   )
     return 'passkey.expires_at must be a UTC timestamp';
+  if (obj.batch !== undefined) {
+    const batch = obj.batch as AnswerBatch;
+    if (
+      !batch ||
+      !exactBatchFields(batch, [
+        'v',
+        'origin',
+        'nonce',
+        'expires_at',
+        'items',
+      ]) ||
+      batch.v !== 3 ||
+      batch.origin !== obj.origin ||
+      batch.nonce !== obj.nonce ||
+      batch.expires_at !== obj.expires_at ||
+      !Array.isArray(batch.items) ||
+      !batch.items.length ||
+      batch.items.length > MAX_BATCH
+    )
+      return 'invalid answer batch';
+
+    if (Buffer.byteLength(JSON.stringify(batch)) > MAX_BATCH_BYTES)
+      return 'signed list is too large';
+    const seen = new Set<string>();
+    for (const item of batch.items) {
+      if (
+        !validBatchItem(item) ||
+        item.origin !== batch.origin ||
+        item.nonce !== batch.nonce ||
+        item.expires_at !== batch.expires_at
+      )
+        return 'invalid batch item';
+      const key = JSON.stringify([item.project, item.ask]);
+      if (seen.has(key)) return 'duplicate batch item';
+      seen.add(key);
+    }
+  }
   return undefined;
 }
 
@@ -690,6 +821,8 @@ export type VerifyResult =
   { ok: true; key: OwnerKey } | { ok: false; reason: string };
 
 export interface VerifyOptions {
+  /** Trusted registration of the log being checked, empty for a standalone log. */
+  expectedProject?: string;
   /** Exact configured origin (`https://<tailnet_host>[:port]`); required on server. */
   expectedOrigin?: string;
   /** Expected RP ID (defaults to expectedOrigin's hostname or payload.origin's hostname). */
@@ -701,7 +834,7 @@ export interface VerifyOptions {
  * and registered owner keys (G6 V1).
  */
 export function verifyPasskeyAssertion(
-  assertion: WebAuthnAssertion,
+  assertion: WebAuthnAssertion & { batch?: AnswerBatch },
   payload: AskChallengePayload,
   keys: readonly OwnerKey[],
   options: VerifyOptions = {},
@@ -709,6 +842,31 @@ export function verifyPasskeyAssertion(
   if (!Number.isSafeInteger(payload.instance) || payload.instance < 1)
     return { ok: false, reason: 'ask instance is missing or invalid' };
 
+  const batch = assertion.batch;
+  if (batch) {
+    if (batch.v !== 3)
+      return { ok: false, reason: 'unsupported answer batch version' };
+    if (
+      !Array.isArray(batch.items) ||
+      !batch.items.length ||
+      batch.items.length > MAX_BATCH
+    )
+      return { ok: false, reason: 'invalid batch size' };
+    if (
+      batch.origin !== payload.origin ||
+      batch.nonce !== payload.nonce ||
+      batch.expires_at !== payload.expires_at
+    )
+      return { ok: false, reason: 'batch parameters do not match answer' };
+    const project = options.expectedProject ?? '';
+    if (
+      !batch.items.some(
+        (item) =>
+          canonicalJson(item) === canonicalJson({ ...payload, project }),
+      )
+    )
+      return { ok: false, reason: 'answer does not match signed batch' };
+  }
   const parsedPayloadOrigin = parseHttpsOrigin(payload.origin);
   if (!parsedPayloadOrigin)
     return { ok: false, reason: 'payload origin is not a valid https origin' };
@@ -721,11 +879,16 @@ export function verifyPasskeyAssertion(
       };
   }
 
-  return verifyWebAuthnAssertion(assertion, challengeBytes(payload), keys, {
-    origin: parsedPayloadOrigin.origin,
-    hostname:
-      options.expectedRpId?.toLowerCase() ?? parsedPayloadOrigin.hostname,
-  });
+  return verifyWebAuthnAssertion(
+    assertion,
+    challengeBytes(batch ?? payload),
+    keys,
+    {
+      origin: parsedPayloadOrigin.origin,
+      hostname:
+        options.expectedRpId?.toLowerCase() ?? parsedPayloadOrigin.hostname,
+    },
+  );
 }
 
 /** Verify the assertion shared by ask answers and owner key changes. */

@@ -22,7 +22,6 @@ export function finishedReview(row: ReviewRequest, host?: string) {
     row.status === 'finished' &&
     !row.ended &&
     retired(row) &&
-    !!row.cost &&
     !!verdict &&
     ['APPROVE', 'CHANGES', 'WITHDRAWN'].includes(verdict.word) &&
     Number.isSafeInteger(verdict.id) &&
@@ -30,10 +29,139 @@ export function finishedReview(row: ReviewRequest, host?: string) {
   );
 }
 
+// Index the raw rows as the normal reader visits them. A new queue write
+// must not send us through every project's history again. Preserve duplicates
+// and invalid rows with a recognizable ID, including other projects' claims.
+function rowsById(rows: readonly unknown[]) {
+  const index = new Map<string, string>();
+  for (const row of rows) {
+    const id = (row as Partial<ReviewRequest> | null)?.id;
+    if (typeof id === 'string' && UUID.test(id))
+      index.set(id, (index.get(id) ?? '') + JSON.stringify(row) + '\n');
+  }
+  return index;
+}
+
+function liveRows(file: string) {
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (!stat.isFile()) throw Error('invalid live table');
+  const rows: unknown = JSON.parse(readFileSync(file, 'utf8'));
+  if (!Array.isArray(rows)) throw Error('invalid live reviews');
+  return rows as unknown[];
+}
+
+// A stable fault is isolated by the original per-store reader. A newly
+// unreadable file or home can hide a duplicate owner and fails closed.
+function versions(homes: ReadonlySet<string>) {
+  const files = new Map<string, string | null>();
+  for (const home of homes) {
+    const live = join(home, 'review-sessions.json');
+    let archives: string[];
+    try {
+      archives = reviewArchiveFiles(home);
+    } catch {
+      files.set(home, null);
+      archives = [];
+    }
+    for (const file of [live, ...archives]) {
+      try {
+        const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+        if (!stat) continue;
+        files.set(
+          file,
+          stat.isFile()
+            ? [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(
+                ':',
+              )
+            : null,
+        );
+      } catch {
+        files.set(file, null);
+      }
+    }
+  }
+  return files;
+}
+
+// Two full hourly batches of churn per file, independent of backlog size.
+// A changed row can only revoke evidence during this pass, never grant it.
+export class ReviewChanges {
+  private files: ReturnType<typeof versions>;
+  private readonly rows = new Map<string, Map<string, string>>();
+  private readonly reads = new Map<string, number>();
+  private readonly changed = new Set<string>();
+  private readonly pulls = new Set<string>();
+  private readonly homes: ReadonlySet<string>;
+  constructor(homes: ReadonlySet<string>) {
+    this.homes = homes;
+    this.files = versions(homes);
+  }
+  record(file: string, values: readonly unknown[]) {
+    this.rows.set(file, rowsById(values));
+  }
+  changedPull(row: ReviewRequest) {
+    return this.pulls.has(pullKey(row));
+  }
+  private revoke(id: string, lines: string | undefined) {
+    this.changed.add('review-' + id);
+    for (const line of lines?.trimEnd().split('\n') ?? []) {
+      const row = parseReviewRow(JSON.parse(line));
+      const repo = row && repositoryAfterRename(FACTORY.repo, row.repo);
+      if (row && repo) this.pulls.add(pullKey({ ...row, repo }));
+    }
+  }
+  current(name: string) {
+    if (this.changed.has(name)) return false;
+    const now = versions(this.homes);
+    let refreshed = false;
+    for (const file of new Set([...this.files.keys(), ...now.keys()])) {
+      const before = this.files.get(file);
+      const after = now.get(file);
+      if (before === after) continue;
+      if (before === null || after === null) return undefined;
+      const reads = this.reads.get(file) ?? 0;
+      if (reads >= 128) return undefined;
+      refreshed = true;
+      this.reads.set(file, reads + 1);
+      try {
+        const old = this.rows.get(file);
+        if (before !== undefined && !old) return undefined;
+        const rows =
+          after === undefined
+            ? []
+            : basename(file) === 'review-sessions.json'
+              ? liveRows(file)
+              : readArchiveSlice(file).values;
+        const next = rowsById(rows);
+        for (const [id, lines] of old ?? [])
+          if (next.get(id) !== lines) this.revoke(id, lines);
+        for (const [id, lines] of next)
+          if (old?.get(id) !== lines) this.revoke(id, lines);
+        this.rows.set(file, next);
+      } catch {
+        return undefined;
+      }
+    }
+    // Do not publish a mixed view if another writer raced the refresh.
+    if (refreshed) {
+      const final = versions(this.homes);
+      if (
+        final.size !== now.size ||
+        [...now].some(([file, version]) => final.get(file) !== version)
+      )
+        return false;
+    }
+    this.files = now;
+    return !this.changed.has(name);
+  }
+}
+
 export function sweepReviews(
   homes: ReadonlySet<string>,
   projects: ReadonlySet<string>,
   out: (s: string) => void,
+  changes?: ReviewChanges,
 ) {
   const byFolder = new Map<string, ReviewRequest | null>();
   const latest = new Map<string, ReviewRequest>();
@@ -112,15 +240,11 @@ export function sweepReviews(
     };
     const file = join(home, 'review-sessions.json');
     try {
-      const stat = lstatSync(file, { throwIfNoEntry: false });
-      if (stat) {
-        if (!stat.isFile()) throw new Error('not a regular file');
-        const rows: unknown = JSON.parse(readFileSync(file, 'utf8'));
-        if (!Array.isArray(rows)) throw new Error('invalid live reviews');
-        rows.forEach((item, i) =>
-          accept(item, source + ' live row ' + (i + 1), true),
-        );
-      }
+      const rows = liveRows(file);
+      changes?.record(file, rows);
+      rows.forEach((value, i) =>
+        accept(value, source + ' live row ' + (i + 1), true),
+      );
     } catch {
       out('unreadable ' + source + ' live table');
       continue;
@@ -133,6 +257,7 @@ export function sweepReviews(
           const batch = readArchiveSlice(archive, 0, (line) =>
             damaged.add(line),
           );
+          changes?.record(archive, batch.values);
           let at = 0;
           for (const value of batch.values) {
             while (damaged.has(++at)) out('unreadable ' + tag + ' line ' + at);
@@ -188,7 +313,7 @@ export function sweepReviews(
       Date.parse(later.requestedAt) > Date.parse(row.requestedAt) &&
       later.head !== row.head
     )
-      return 'verified';
+      return changes?.changedPull(row) ? 'unavailable' : 'verified';
     return proof?.pull(row.repo, row.number, row.head) ? 'verified' : 'pending';
   };
 }

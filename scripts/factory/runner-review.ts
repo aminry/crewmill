@@ -4,6 +4,8 @@ import {
   existsSync,
   lstatSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
 } from 'node:fs';
@@ -13,6 +15,7 @@ import {
   checkoutChanges,
   githubRepo,
   metadataProblem,
+  indexProblem,
 } from './checkout-state.ts';
 import { validRepository } from './scratch-git.ts';
 
@@ -56,6 +59,85 @@ export interface ReviewReading {
   needsCompletion?: true;
 }
 
+// Only propose a batch. Never use these hints as evidence of a clean
+// checkout. Git must independently reproduce the entire sorted set, origin,
+// HEAD and checkout identity in the full reading before removal.
+// Fall back to Git for nonstandard layouts and large metadata.
+function proposedTips(source: string, identity: string, until: number) {
+  let remaining = 1024 * 1024;
+  const read = (file: string) => {
+    const stat = lstatSync(file);
+    remaining -= stat.size;
+    if (!stat.isFile() || Date.now() >= until)
+      throw Error('unsafe git metadata');
+    if (remaining < 0) return '';
+    return readFileSync(file, 'utf8').trim();
+  };
+  const config = read(join(source, 'config'));
+  const urls = [...config.matchAll(/^[ \t]*url[ \t]*=[ \t]*(\S+)[ \t]*$/gm)];
+  if (urls.length !== 1 || !config.includes('[remote "origin"]')) return;
+  const repository = githubRepo(urls[0]![1]!);
+  if (!repository) return;
+  const refs = new Map<string, string>();
+  const packed = join(source, 'packed-refs');
+  if (existsSync(packed)) {
+    for (const line of read(packed).split('\n')) {
+      if (line.startsWith('#')) continue;
+      const [tip, ref] = line.split(' ');
+      if (!oid(tip) || !ref?.startsWith('refs/')) return;
+      refs.set(ref, tip);
+      if (refs.size > 96) return;
+    }
+  }
+  const tips = new Set<string>();
+  for (const folder of ['refs', 'logs']) {
+    const top = join(source, folder);
+    if (!existsSync(top)) continue;
+    const dirs = [top];
+    let count = 0;
+    for (const dir of dirs) {
+      if (Date.now() >= until || !lstatSync(dir).isDirectory()) return;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (++count > 256) return;
+        const file = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          dirs.push(file);
+          continue;
+        }
+        const content = read(file);
+        if (folder === 'refs') {
+          // A loose tag can point at an annotated tag object. Only Git
+          // can peel that object to the commit required by the proof.
+          const name = file.slice(source.length + 1);
+          if (name.startsWith('refs/tags/')) return;
+          refs.set(name, content);
+        } else {
+          // A reset can leave the only copy of a tip on either side of
+          // the transition. Never parse identities or messages as tips.
+          for (const line of content.split('\n')) {
+            for (const tip of line.slice(0, 81).split(' ')) {
+              if (!oid(tip)) return;
+              if (tip !== '0'.repeat(40)) tips.add(tip);
+            }
+          }
+        }
+      }
+    }
+  }
+  const resolve = (ref: string) =>
+    ref.startsWith('ref: ') ? refs.get(ref.slice(5)) : ref;
+  const head = resolve(read(join(source, 'HEAD')));
+  if (!oid(head)) return;
+  tips.add(head);
+  for (const value of refs.values()) {
+    const tip = resolve(value);
+    if (!oid(tip)) return;
+    tips.add(tip);
+  }
+  const clone = { identity, repository, head, commits: [...tips].sort() };
+  if (remaining >= 0 && validClones([clone])) return clone;
+}
+
 // Git discovers only our private metadata directory. Treat origin as data,
 // never load includes, filters, hooks or filesystem monitors from the guest.
 export function inspectReview(
@@ -63,6 +145,7 @@ export function inspectReview(
   directory: string,
   reading: ReviewReading | 'dependencies',
   until: number,
+  shortlist = false,
 ) {
   const source = join(directory, '.git');
   const stat = lstatSync(source, { bigint: true });
@@ -70,6 +153,22 @@ export function inspectReview(
   if (existsSync(join(source, 'commondir'))) return 'linked checkout';
   const problem = metadataProblem(source);
   if (problem) return problem;
+  // A clone interrupted before checkout can have objects and refs but
+  // no index. Never infer that its working tree is clean.
+  const index = indexProblem(source);
+  if (index) return index;
+  const identity = JSON.stringify([
+    directory,
+    String(stat.dev),
+    String(stat.ino),
+  ]);
+  if (shortlist && reading !== 'dependencies') {
+    const hint = proposedTips(source, identity, until);
+    if (hint) {
+      reading.clones.push(hint);
+      return;
+    }
+  }
   const temp = mkdtempSync(join(home, '.review-read-'));
   try {
     const git = (...args: string[]) => {
@@ -93,13 +192,27 @@ export function inspectReview(
           },
         },
       );
+      // An absent config key is a negative answer, like a non-ignored path.
+      const negative = args[0] === 'config' || args[0] === 'check-ignore';
+      const absent = negative && result.code === 1 && !result.stdout;
       if (
-        (result.code && !(args[0] === 'check-ignore' && result.code === 1)) ||
+        (result.code && !absent) ||
         result.signal ||
         result.stderr ||
         result.stdout.includes('\uFFFD')
       )
-        throw Error('git inspection failed');
+        throw Error(
+          'review git ' +
+            args[0] +
+            ' ' +
+            (result.signal
+              ? 'signal'
+              : result.code
+                ? 'exit ' + result.code
+                : result.stderr
+                  ? 'stderr'
+                  : 'encoding'),
+        );
       return result.stdout;
     };
     let bytes = 0;
@@ -129,8 +242,10 @@ export function inspectReview(
       });
     }
     if (
-      !lstatSync(join(temp, 'index')).isFile() ||
-      !lstatSync(join(source, 'objects')).isDirectory()
+      !lstatSync(join(temp, 'index'), { throwIfNoEntry: false })?.isFile() ||
+      !lstatSync(join(source, 'objects'), {
+        throwIfNoEntry: false,
+      })?.isDirectory()
     )
       return 'unreadable object store';
     symlinkSync(join(source, 'objects'), join(temp, 'objects'));
@@ -174,11 +289,6 @@ export function inspectReview(
       .trim()
       .split('\n');
     const commits = [...new Set(tips)].sort();
-    const identity = JSON.stringify([
-      directory,
-      String(stat.dev),
-      String(stat.ino),
-    ]);
     const clone = { identity, repository, head, commits };
     if (!validClones([clone])) return 'invalid or excessive checkout tips';
     // Include ignored files too. A legacy listing must prove a strict clone.

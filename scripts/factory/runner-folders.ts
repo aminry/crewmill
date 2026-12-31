@@ -1,3 +1,4 @@
+import { RECOVERY_HOLD, savedState } from './container-recovery.ts';
 import { REVIEW_FOLDER } from './runtime/runtime.ts';
 import {
   inspectReview,
@@ -8,12 +9,15 @@ import { reservedSession, markedSession } from './scratch-root.ts';
 import {
   containerPolicy,
   retireContainers,
+  pendingRemoval,
   removeGuestDirectory,
   registration as readRegistration,
   registrationPath,
   inspectGit,
   checkIdle,
   stopForInspection,
+  saveForInspection,
+  withContainerFence,
 } from './runner-container.ts';
 import {
   writeFileSync,
@@ -101,6 +105,35 @@ export function workspaceGit(
         ![cleanupStatus().join(' '), 'rev-parse HEAD'].includes(args.join(' '))
       )
         throw Error('unsupported private Git inspection');
+      let state;
+      try {
+        state = withContainerFence(home, cwd, () => {
+          stopForInspection(home, cwd, runner);
+          const archive = saveForInspection(home, cwd, runner);
+          if (!archive) return;
+          try {
+            return savedState(archive);
+          } finally {
+            rmSync(archive, { recursive: true });
+          }
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message === RECOVERY_HOLD)
+          return { code: 1, stdout: '', stderr: RECOVERY_HOLD };
+        throw error;
+      }
+      if (state) {
+        return {
+          code: 0,
+          stdout:
+            args[0] === 'rev-parse'
+              ? state.head + '\n'
+              : state.dirty
+                ? 'dirty\n'
+                : '',
+          stderr: '',
+        };
+      }
       const checked = inspectGit(containers, cwd, args, runner);
       if (
         checked.stderr ||
@@ -163,6 +196,8 @@ export function workspaceGit(
         !/^refs\/(heads|remotes\/origin)\//.test(source)
       )
         throw Error('invalid private checkout');
+      if (pendingRemoval(home, path))
+        throw Error('container retirement pending');
       const file = registrationPath(home, path);
       if (existsSync(file)) throw Error('private checkout already registered');
       if (
@@ -308,6 +343,7 @@ export function inspectFolders(
   only?: string | string[],
   scratch = root(home, 'scratch'),
   cwd = process.cwd(),
+  listing?: 'shortlist' | { started: number },
 ) {
   const trees = only ? [] : folders(root(home, 'worktrees'));
   const scratchFolders =
@@ -334,20 +370,38 @@ export function inspectFolders(
     if (names(ps.stdout, basename(path)))
       return hold('a running command names it');
     const review = REVIEW_FOLDER.test(basename(path));
-    const reading: ReviewReading = { clones: [] };
-    const { clones } = reading;
     if (Date.now() >= until) return hold('scratch listing time exhausted');
-    const tree = walk(
-      { lstat: lstatSync },
-      scratch,
-      path,
-      Infinity,
-      review ? (dir) => inspectReview(home, dir, reading, until) : undefined,
-      review,
-      until,
-      review,
-      review,
-    );
+    const scan = () => {
+      const reading: ReviewReading = { clones: [] };
+      const tree = walk(
+        { lstat: lstatSync },
+        scratch,
+        path,
+        Infinity,
+        review
+          ? (dir) =>
+              inspectReview(home, dir, reading, until, listing === 'shortlist')
+          : undefined,
+        review,
+        until,
+        review,
+        review,
+        review ? listing : undefined,
+      );
+      return { tree, reading };
+    };
+    let result = scan();
+    // Retry one vanished entry from the root. Discard partial clone evidence.
+    // Never skip the missing path in place or retry past the batch deadline.
+    if (
+      review &&
+      'keep' in result.tree &&
+      result.tree.vanished &&
+      Date.now() < until
+    )
+      result = scan();
+    const { tree, reading } = result;
+    const { clones } = reading;
     if ('keep' in tree) {
       const stopped = hold(tree.keep);
       return review && tree.disposableDownloads
@@ -364,7 +418,7 @@ export function inspectFolders(
     return {
       path,
       newest: tree.newest,
-      ...(tree.needsCompletion || reading.needsCompletion
+      ...(listing || tree.needsCompletion || reading.needsCompletion
         ? { needsCompletion: true as const }
         : {}),
       ...(clones.length
@@ -379,6 +433,18 @@ export function inspectFolders(
           .map((one) => join(dir, one.name))
       : [];
   }
+  if (listing === 'shortlist') {
+    const reached: FolderReading[] = [];
+    for (const path of scratchFolders) {
+      if (Date.now() >= until) break;
+      const item = inspect(path);
+      // Retry the interrupted checkout with a fresh slice. Always advance
+      // past one that consumed a whole slice on its own.
+      if (reached.length && item.keep && Date.now() >= until) break;
+      reached.push(item);
+    }
+    return { scratch: reached, worktrees: trees };
+  }
   return {
     scratch: scratchFolders.map(inspect),
     worktrees: trees,
@@ -391,6 +457,27 @@ export function removeFolder(
   active: string[],
   run: Runner = realRunner,
   containers = containerPolicy(home),
+) {
+  const remove = () => removeLocked(home, item, active, run, containers);
+  // The wire strips exception text. Only a dedicated, fail-closed
+  // removal result can carry a recovery refusal to the installation.
+  try {
+    return containers && 'repository' in item
+      ? withContainerFence(home, item.path, remove)
+      : remove();
+  } catch (error) {
+    if (error instanceof Error && error.message === RECOVERY_HOLD)
+      return { removed: false, recoveryHold: true };
+    throw error;
+  }
+}
+
+function removeLocked(
+  home: string,
+  item: Removal,
+  active: string[],
+  run: Runner,
+  containers: ReturnType<typeof containerPolicy>,
 ) {
   const { path } = item;
   // Only direct children qualify. Check the roots and child again on
@@ -450,12 +537,16 @@ export function removeFolder(
       const data = readRegistration(home, path);
       if (data && data.project !== basename(repository))
         throw Error('foreign private checkout');
-      const unregister = () => {
-        retireContainers(home, path, run);
+      const unregister = (saved?: string) => {
+        retireContainers(home, path, run, saved);
         removeGuestDirectory(path);
         rmSync(registrationPath(home, path), { force: true });
         return { removed: true };
       };
+      if (pendingRemoval(home, path)) {
+        checkIdle(home, path);
+        return unregister();
+      }
       if (!found && item.expected === 'missing') {
         checkIdle(home, path);
         return unregister();
@@ -475,7 +566,23 @@ export function removeFolder(
       stopForInspection(home, path, run);
       const open = openPaths(run);
       if (!open || open(path)) throw Error('worktree open or unreadable');
-      const status = git(path, cleanupStatus());
+      const saved = saveForInspection(home, path, run);
+      if (saved) {
+        const state = savedState(saved);
+        if (
+          state.dirty ||
+          state.branch !== 'ref: ' + data.branch ||
+          state.head !== item.guestReportedHead ||
+          state.head !== item.publishedHead
+        ) {
+          rmSync(saved, { recursive: true });
+          return { removed: false, dirty: true };
+        }
+        return unregister(saved);
+      }
+      // The removal fence is already held here. Only a registered checkout
+      // that has never had a session can reach this fallback.
+      const status = inspectGit(containers, path, cleanupStatus(), run);
       const head = inspectGit(
         containers,
         path,
@@ -618,6 +725,16 @@ function* reviewPackages(top: string, device: number, until: number) {
       continue;
     }
   }
+}
+
+// This probe can only avoid a redundant full inspection. The pruning
+// pass discovers candidates again and proves each one independently.
+export function hasReviewDownloads(path: string) {
+  const until = Date.now() + 8000;
+  for (const { child } of reviewPackages(path, lstatSync(path).dev, until)) {
+    if (lstatSync(child, { throwIfNoEntry: false })?.isDirectory()) return true;
+  }
+  return false;
 }
 
 // Only direct, reproducible directories in an idle review. A failed inspection

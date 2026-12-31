@@ -18,11 +18,13 @@ import {
   removeGuestDirectory,
   stopContainer,
   retireContainers,
+  reconcileRetirements,
 } from '../runner-container.ts';
 import type { TurnLaunch } from '../runtime/standalone/turn-host.ts';
 import { it, expect, vi, afterEach } from 'vitest';
 import {
   lstatSync,
+  readdirSync,
   linkSync,
   realpathSync,
   mkdirSync,
@@ -38,7 +40,13 @@ import {
 import { join, dirname } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { background, handler, relayClients } from '../runner-daemon.ts';
+import * as execution from '../runner.ts';
+import {
+  background,
+  handler,
+  relayClients,
+  workReport,
+} from '../runner-daemon.ts';
 import { SESSION_MARKER } from '../scratch-root.ts';
 import {
   inspectFolders,
@@ -53,6 +61,43 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
+import { bindScratch, durable, provision } from '../container-recovery.ts';
+
+function stopped(home: string, session: string) {
+  const data = JSON.parse(
+    readFileSync(join(home, 'sessions', session, 'container.json'), 'utf8'),
+  );
+  const mounts = [
+    { Source: data.cwd, Destination: data.cwd, Type: 'bind', RW: true },
+    {
+      Source: durable(home, data.name, data.generation),
+      Destination: join(home, 'scratch'),
+      Type: 'bind',
+      RW: true,
+      Options: ['nosuid', 'nodev', 'noexec'],
+    },
+  ];
+  return [
+    data.id,
+    data.image.slice(7),
+    data.cwd,
+    data.name,
+    data.generation,
+    'false',
+    JSON.stringify(mounts),
+  ].join('\n');
+}
+
+function fakeSave(words: readonly string[], head = 'a'.repeat(40)) {
+  const dest = words.find((x) => x.endsWith(':/save:rw'))!.slice(0, -9);
+  writeFileSync(join(dest, 'history.bundle'), 'fixture');
+  writeFileSync(
+    join(dest, 'manifest.json'),
+    JSON.stringify({ head, branch: 'ref: refs/heads/one', dirty: false }),
+  );
+  return 'verified';
+}
+
 it('refuses container configuration before the native runner can take a turn', () => {
   const home = realpathSync(testTempDir('container-refusal-'));
   const native = handler(home);
@@ -118,6 +163,34 @@ it('keeps the guest checkout and exchange outside the private scratch listing', 
     ).toThrow();
 });
 
+const maintenance: Parameters<typeof workReport>[1] = {
+  op: 'work',
+  session: 'maintenance',
+  active: [],
+  budgetGb: 0,
+  usedPct: 50,
+  stopPct: 95,
+};
+
+it('continues enforcing disk limits when engine inventory fails', () => {
+  const home = realpathSync(testTempDir('maintenance-'));
+  const cache = join(home, 'cache', 'old');
+  mkdirSync(cache, { recursive: true });
+  writeFileSync(join(cache, 'large'), 'x'.repeat(4096));
+  const alert = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const engine = vi
+    .spyOn(execution, 'realRunner')
+    .mockReturnValue({ code: 125, stdout: '', stderr: 'engine unavailable' });
+  expect(workReport(home, maintenance, policy).budgetGb).toBe(0);
+  expect(
+    engine.mock.calls.some(
+      ([cmd, args]) => cmd === 'podman' && args[0] === 'ps',
+    ),
+  ).toBe(true);
+  expect(alert).toHaveBeenCalledWith('runner cannot read container inventory');
+  expect(existsSync(cache)).toBe(false);
+});
+
 it('keeps private Git histories apart and holds dirty and unpublished checkouts', () => {
   const home = realpathSync(testTempDir('private-git-'));
   const repo = join(home, 'checkouts', 'factory');
@@ -174,6 +247,8 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   writeFileSync(join(home, 'private', 'broken', 'project'), 'factory');
   const path = tree('one');
   let refuse = false;
+  let stuck = false;
+  let failedExport = false;
   const order: string[] = [];
   const run: Runner = (cmd, words) => {
     const ok = (stdout: string, code = 0) => ({ code, stdout, stderr: '' });
@@ -194,6 +269,13 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
     expect(cmd).toBe('podman');
     if (words[0] === 'info') return ok('linux true');
     if (words[0] === 'image') return ok(policy.image.slice(7));
+    if (words[1] === 'exists')
+      return ok('', order.includes('rm') && !refuse && !stuck ? 1 : 0);
+    if (words[0] === 'container') return ok(stopped(home, 'one'));
+    if (words.includes('--entrypoint=/usr/local/bin/node'))
+      return failedExport
+        ? ok('', 1)
+        : ok(fakeSave(words, git(path, 'rev-parse', 'HEAD')));
     if (words[0] === 'rm') return ok('', refuse ? 1 : 0);
     if (words[0] === 'stop') return ok('');
     expect(words).not.toContain('--env');
@@ -421,10 +503,22 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   const name = createHash('sha256')
     .update(JSON.stringify([home, 'one']))
     .digest('hex');
+  const owner = {
+    home,
+    session: 'one',
+    generation: 'sample',
+    name: 'cm-' + name,
+    id: 'f'.repeat(64),
+    cwd: path,
+    image: policy.image,
+  };
+  provision(home, owner.name, owner.generation);
+  bindScratch(owner);
   mkdirSync(dirname(attached), { recursive: true });
   writeFileSync(
     attached,
     JSON.stringify({
+      generation: owner.generation,
       name: 'cm-' + name,
       session: 'one',
       id: 'f'.repeat(64),
@@ -435,6 +529,23 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
     }),
   );
   order.length = 0;
+  const inspect = () =>
+    workspaceGit(home, path, ['rev-parse', 'HEAD'], undefined, policy, run);
+  expect(inspect().stdout).toBe(reported() + '\n');
+  expect(order.indexOf('stop')).toBeLessThan(order.indexOf('run'));
+  expect(order).toContain('stop');
+  expect(inspect().stdout).toBe(reported() + '\n');
+  expect(readdirSync(join(home, 'recovery'))).toEqual([]);
+  failedExport = true;
+  expect(inspect()).toMatchObject({
+    code: 1,
+    stderr: 'container recovery quarantined',
+  });
+  expect(existsSync(path)).toBe(true);
+  expect(retire()).toEqual({ removed: false, recoveryHold: true });
+  rmSync(join(dirname(durable(home, owner.name, owner.generation)), 'HOLD'));
+  failedExport = false;
+  order.length = 0;
   refuse = true;
   expect(() => retire()).toThrow(/podman rm failed/);
   expect(existsSync(path)).toBe(true);
@@ -444,11 +555,64 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   expect(existsSync(attached)).toBe(true);
   expect(existsSync(metadata)).toBe(true);
   refuse = false;
+  stuck = true;
+  expect(() => retire()).toThrow('container still present');
+  expect(existsSync(attached)).toBe(true);
+  expect(existsSync(durable(home, owner.name, owner.generation))).toBe(true);
+  const receipt = join(dirname(attached), 'retirement.json');
+  const unresolved = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    reconcileRetirements(home, (cmd, args, options) =>
+      args[0] === 'ps'
+        ? { code: 0, stdout: owner.id + ' ' + owner.name, stderr: '' }
+        : run(cmd, args, options),
+    );
+    expect(unresolved.mock.calls).toEqual([
+      [
+        'runner retained an unresolved container session',
+        owner.session,
+        owner.id,
+      ],
+    ]);
+    expect(existsSync(receipt)).toBe(true);
+  } finally {
+    unresolved.mockRestore();
+  }
+  stuck = false;
+  // Keep the original directories alive so inode reuse cannot hide a swap.
+  const scratch = dirname(durable(home, owner.name, owner.generation));
+  for (const [target, reason] of [
+    [path, 'retirement ownership changed'],
+    [scratch, 'scratch identity changed'],
+  ] as const) {
+    renameSync(target, target + '.original');
+    mkdirSync(target, { mode: 0o700 });
+    expect(() => retireContainers(home, path, run)).toThrow(reason);
+    expect(existsSync(target)).toBe(true);
+    expect(existsSync(receipt)).toBe(true);
+    rmSync(target, { recursive: true });
+    renameSync(target + '.original', target);
+  }
+  const original = readFileSync(metadata, 'utf8');
+  writeFileSync(
+    metadata,
+    JSON.stringify({ ...JSON.parse(original), base: 'b'.repeat(40) }),
+  );
+  expect(() => retireContainers(home, path, run)).toThrow(
+    'retirement ownership changed',
+  );
+  expect(existsSync(metadata)).toBe(true);
+  expect(existsSync(receipt)).toBe(true);
+  writeFileSync(metadata, original);
   const realRemove = vi.mocked(rmSync).getMockImplementation()!;
   const remove = vi.mocked(rmSync);
-  let interrupt = path;
+  let interrupt = durable(home, owner.name, owner.generation);
   remove.mockImplementation((name, opts) => {
-    if (name === interrupt) throw Error('interrupted deletion');
+    if (name === interrupt) {
+      if (name === durable(home, owner.name, owner.generation))
+        realRemove(name, opts);
+      throw Error('interrupted deletion');
+    }
     return realRemove(name, opts);
   });
   const retry = () =>
@@ -460,6 +624,17 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
       policy,
     );
   expect(() => retire()).toThrow(/interrupted deletion/);
+  expect(existsSync(interrupt)).toBe(false);
+  expect(JSON.parse(readFileSync(receipt, 'utf8'))).toMatchObject({
+    removed: true,
+    emptied: false,
+  });
+  interrupt = path;
+  expect(() => retire()).toThrow(/interrupted deletion/);
+  expect(existsSync(dirname(durable(home, owner.name, owner.generation)))).toBe(
+    false,
+  );
+  expect(existsSync(join(home, 'container-scratch'))).toBe(true);
   expect(existsSync(attached)).toBe(false);
   expect(existsSync(path)).toBe(true);
   expect(existsSync(metadata)).toBe(true);
@@ -467,7 +642,40 @@ it('keeps private Git histories apart and holds dirty and unpublished checkouts'
   expect(() => published.remove()).toThrow(/interrupted deletion/);
   expect(existsSync(path)).toBe(false);
   expect(existsSync(metadata)).toBe(true);
+  interrupt = receipt;
+  expect(() => retry()).toThrow(/interrupted deletion/);
+  expect(existsSync(metadata)).toBe(false);
+  expect(() =>
+    workspaceGit(
+      home,
+      repo,
+      ['worktree', 'add', '-b', 'one', '--', path, 'refs/remotes/origin/main'],
+      undefined,
+      policy,
+    ),
+  ).toThrow('container retirement pending');
+  expect(existsSync(path)).toBe(false);
+  expect(existsSync(metadata)).toBe(false);
   remove.mockImplementation(realRemove);
+  const alert = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    vi.spyOn(execution, 'realRunner').mockImplementation((cmd, args) => ({
+      code: args[1] === 'exists' ? 1 : 0,
+      stdout:
+        cmd === 'podman' && args[0] === 'ps'
+          ? 'a'.repeat(64) + ' cm-orphan'
+          : '',
+      stderr: '',
+    }));
+    workReport(home, maintenance, policy);
+    expect(alert).toHaveBeenCalledWith(
+      'runner found an unregistered container',
+      'a'.repeat(64),
+    );
+    expect(existsSync(join(dirname(attached), 'retirement.json'))).toBe(false);
+  } finally {
+    alert.mockRestore();
+  }
   expect(retry()).toEqual({ removed: true });
   expect(existsSync(metadata)).toBe(false);
   expect(retry()).toEqual({ removed: true });
@@ -509,7 +717,16 @@ function exerciseContainer(configured: boolean) {
   const run: Runner = (cmd, words) => {
     expect(cmd).toBe('podman');
     calls.push(words);
-    const code = words[1] === 'exists' ? 1 : 0;
+    if (words[2] === '--format' && words[3]?.includes('.Mounts'))
+      return { code: 0, stdout: stopped(home, session), stderr: '' };
+    if (words[0] === 'image') return { code: 0, stdout: digest, stderr: '' };
+    if (words[0] === 'run')
+      return { code: 0, stdout: fakeSave(words), stderr: '' };
+    const code =
+      words[1] === 'exists' &&
+      (words[2] !== id || calls.some((call) => call[0] === 'rm'))
+        ? 1
+        : 0;
     const stdout =
       words[0] === 'info'
         ? 'linux true'
@@ -611,6 +828,16 @@ function exerciseContainer(configured: boolean) {
       /foreign container/,
     );
     expect(calls.some((a) => a[0] === 'rm')).toBe(false);
+    const orphan: Runner = (cmd, words) =>
+      words[1] === 'exists'
+        ? { code: 0, stdout: '', stderr: '' }
+        : words[1] === 'inspect'
+          ? { code: 0, stdout: words.at(-1)!, stderr: '' }
+          : run(cmd, words);
+    expect(() => prepareContainer(home, rehearsal, turn(1), orphan)).toThrow(
+      /unregistered container/,
+    );
+    expect(calls.some((a) => a[0] === 'rm')).toBe(false);
     expect(() =>
       prepareContainer(
         home,
@@ -683,12 +910,26 @@ function exerciseContainer(configured: boolean) {
         image,
       ]),
     );
-    expect(create).toContain(join(home, 'scratch') + ':rw,size=256m,mode=1777');
+    const info = JSON.parse(
+      readFileSync(join(home, 'sessions', session, 'container.json'), 'utf8'),
+    );
+    const privatePath = join(
+      home,
+      'container-scratch',
+      'session-' + info.name + '-' + info.generation,
+      'files',
+    );
+    const privateMount =
+      privatePath + ':' + join(home, 'scratch') + ':nosuid,nodev,noexec,rw';
+    expect(create).toContain(privateMount);
+    expect(realpathSync(privatePath)).toBe(privatePath);
+    expect(lstatSync(privatePath).uid).toBe(process.getuid!());
+    expect(lstatSync(privatePath).mode & 0o7777).toBe(0o700);
+    writeFileSync(join(privatePath, 'proof'), 'retained');
     expect(first.args).toContain('FACTORY_SCRATCH=' + join(home, 'scratch'));
     expect(create.filter((x) => x.startsWith(home + ':'))).toHaveLength(0);
-    expect(
-      create.filter((x) => x.endsWith(':rw') || x.endsWith(':ro')),
-    ).toEqual([
+    expect(create.filter((_, i) => create[i - 1] === '--volume')).toEqual([
+      privateMount,
       cwd + ':' + cwd + ':rw',
       ...(configured
         ? [
@@ -749,6 +990,7 @@ function exerciseContainer(configured: boolean) {
       { ...turn(2), shared: [{ path: shared, data: null }] },
       run,
     );
+    expect(readFileSync(join(privatePath, 'proof'), 'utf8')).toBe('retained');
     rmSync(file);
     symlinkSync(join(home, 'sessions', session, 'container.json'), file);
     expect(existsSync(locked)).toBe(false);
@@ -774,10 +1016,38 @@ function exerciseContainer(configured: boolean) {
       expect(readFileSync(shared, 'utf8')).toBe('from guest');
     }
     expect(warn).toHaveBeenCalledTimes(3);
+    const recordPath = join(home, 'sessions', session, 'container.json');
+    const snapshot = readFileSync(recordPath, 'utf8');
+    const missing = JSON.parse(snapshot);
+    delete missing.generation;
+    writeFileSync(recordPath, JSON.stringify(missing));
+    expect(() => prepareContainer(home, rehearsal, turn(5), run)).toThrow(
+      /invalid container identity/,
+    );
+    writeFileSync(recordPath, snapshot);
+    const hold = join(dirname(privatePath), 'HOLD');
+    writeFileSync(hold, 'fixture');
+    expect(() => prepareContainer(home, rehearsal, turn(5), run)).toThrow(
+      /quarantined/,
+    );
+    rmSync(hold);
+    const marker = join(dirname(privatePath), SESSION_MARKER);
+    const original = readFileSync(marker, 'utf8');
+    writeFileSync(marker, original + '-sibling');
+    expect(() => retireContainers(home, cwd, run)).toThrow(/scratch/);
+    expect(calls.some((args) => args[0] === 'rm')).toBe(false);
+    writeFileSync(marker, original);
+    const stale = { ...missing, generation: 'stale' };
+    writeFileSync(recordPath, JSON.stringify(stale));
+    expect(() => retireContainers(home, cwd, run)).toThrow();
+    expect(calls.some((args) => args[0] === 'rm')).toBe(false);
+    writeFileSync(recordPath, snapshot);
     retireContainers(home, cwd, run);
     expect(calls.filter((a) => a[0] === 'create')).toHaveLength(1);
     expect(calls.filter((a) => a[0] === 'stop')).toHaveLength(4);
-    expect(calls.at(-1)).toEqual(['rm', '--ignore', id]);
+    expect(calls).toContainEqual(['rm', '--ignore', id]);
+    expect(calls.at(-1)).toEqual(['container', 'exists', missing.name]);
+    expect(existsSync(dirname(privatePath))).toBe(false);
   } finally {
     warn.mockRestore();
   }
@@ -821,7 +1091,38 @@ it('settles the guest on terminal poll and forced stop, leaving the TERM grace i
       'case "$1" in',
       ' info) echo "linux true";;',
       ' image) echo "' + policy.image.slice(7) + '";;',
-      ' container) if [ "$2" = exists ]; then exit 1; fi; echo "' +
+      ' create) for word in "$@"; do case "$word" in crewmill.generation=*) echo "${word#*=}" > "' +
+        home +
+        '/gen";; crewmill.session=*) echo "${word#*=}" > "' +
+        home +
+        '/label";; esac; done;;',
+      ' container) case "$4" in *Mounts*) cat "' +
+        home +
+        '/label" "' +
+        home +
+        '/gen" > /dev/null; echo "' +
+        'e'.repeat(64) +
+        '"; echo "' +
+        'a'.repeat(64) +
+        '"; echo "' +
+        cwd +
+        '"; cat "' +
+        home +
+        '/label" "' +
+        home +
+        '/gen"; echo false; label=$(cat "' +
+        home +
+        '/label"); gen=$(cat "' +
+        home +
+        '/gen"); echo \'[{"Source":"' +
+        cwd +
+        '","Destination":"' +
+        cwd +
+        '","Type":"bind","RW":true},{"Source":"' +
+        home +
+        '/container-scratch/session-\'"$label-$gen"\'/files","Destination":"' +
+        home +
+        '/scratch","Type":"bind","RW":true,"Options":["nosuid","nodev","noexec"]}]\';exit;; esac; if [ "$2" = exists ]; then exit 1; fi; echo "' +
         'e'.repeat(64) +
         '\n' +
         'a'.repeat(64) +

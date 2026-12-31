@@ -35,6 +35,7 @@
 // A bare number is a pull request; a plan task ID is a task.
 // The writer is FACTORY_AGENT_ROLE plus the first 8 digits of the session's ID
 // (PASEO_AGENT_ID, or CREWMILL_SESSION_ID on the standalone runtime).
+import { ownerDashboardUrl } from './dashboard/src/config.ts';
 import {
   type FactoryState,
   type SubjectState,
@@ -1857,6 +1858,15 @@ export function run(argv: string[], io: Io): number {
     io.out(
       `${event.subject}: ${event.op}${event.state ? ` ${event.state}` : ''} at ${event.ts}`,
     );
+    if (event.op === 'ask' && event.fields?.for === 'owner') {
+      const link = ownerDashboardUrl(
+        io.env,
+        io.env.HOME,
+        undefined,
+        event.subject.slice(4),
+      );
+      if (link) io.out('Dashboard: ' + link);
+    }
     return 0;
   } catch (error) {
     if (error instanceof Usage) {

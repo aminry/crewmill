@@ -1,0 +1,37 @@
+name: Container recovery
+on:
+  pull_request:
+    paths:
+      - scripts/factory/runner-container.ts
+      - scripts/factory/runner-folders.ts
+      - scripts/factory/container-recovery.ts
+      - scripts/factory/save-container.ts
+      - scripts/factory/scratch-root.ts
+      - scripts/ci/container-recovery.ts
+      - .github/workflows/container-recovery.yml
+permissions:
+  contents: read
+jobs:
+  crash:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Kill and recover a synthetic rootless session
+        run: |
+          command -v podman
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          mkdir -p "$RUNNER_TEMP/build-context"
+          podman build -t localhost/recovery-fixture -f - "$RUNNER_TEMP/build-context" <<'EOF'
+          FROM docker.io/library/node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f
+          RUN test -x /usr/bin/git && command -v findmnt
+          EOF
+          node scripts/ci/container-recovery.ts

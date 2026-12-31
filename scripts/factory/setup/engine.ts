@@ -460,6 +460,7 @@ async function showDetection(io: SetupIo, step: string, detected: Detected) {
 async function finishSetup(
   deps: EngineDeps,
   result: NonNullable<Check['result']>,
+  repo?: string,
 ) {
   const { commandNames, installationName } = await import('../installation.ts');
   const { cli, task } = commandNames(installationName(deps.env));
@@ -468,9 +469,16 @@ async function finishSetup(
   out('  Lead: ' + (result.lead ?? 'none seated'));
   if (result.dashboard) {
     try {
-      const { loadConfig } = await import('../dashboard/src/config.ts');
+      const { loadConfig, ownerDashboardUrl } =
+        await import('../dashboard/src/config.ts');
       const { port } = loadConfig(deps.env, deps.userHome);
-      out(`  Dashboard: http://127.0.0.1:${port}/`);
+      const url = ownerDashboardUrl(
+        { ...deps.env, FACTORY_INSTALLATION_HOME: deps.home },
+        deps.userHome,
+        repo,
+      );
+      if (url) out('  Dashboard: ' + url);
+      else out(`  Dashboard: http://127.0.0.1:${port}/`);
     } catch {
       out(`  Dashboard: check the address with ${cli} installations`);
     }
@@ -1462,7 +1470,12 @@ async function setupRun(
       );
   if (io.showDetails && !options.only && result.runner) {
     if (publicAnswers(answering).firstWork === 'goal') result.needsWork = false;
-    await finishSetup(deps, result);
+    const repo = publicAnswers(answering).repo;
+    await finishSetup(
+      deps,
+      result,
+      typeof repo === 'string' ? repo : undefined,
+    );
   } else io.out('setup: every step is done');
   return 0;
 }

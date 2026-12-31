@@ -9,6 +9,7 @@
 // (runner.ts's `realRunner`), so no posting path can skip it. It refuses rather
 // than rewrites, since several callers compare what GitHub stored with what
 // they sent.
+import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { policyMatches, withoutMachineLines } from '../ci/project-names.ts';
@@ -194,17 +195,55 @@ export function ghApiArgs(args: readonly string[]): GhApiArgs {
   return { options, positional };
 }
 
+// Accept only an inline document. Other fields can override the operation
+// through gh's nested field syntax, and typed values can read from disk.
+function singleQuery({ positional, options }: GhApiArgs) {
+  if (positional.length !== 1 || positional[0] !== 'graphql') return false;
+  if (options.length !== 1) return false;
+  const field = options[0]!;
+  if (
+    !['field', 'raw-field'].includes(field.name) ||
+    !field.value.startsWith('query=')
+  )
+    return false;
+  try {
+    // Most factory commands never send GraphQL. Load its parser only here.
+    // If unavailable, the request stays subject to the write guard.
+    const { parse } = createRequire(import.meta.url)(
+      'graphql/language/parser.js',
+    ) as typeof import('graphql/language/parser.js');
+    const { definitions } = parse(field.value.slice(6), { maxTokens: 20000 });
+    const operations = definitions.filter(
+      (node) => node.kind === 'OperationDefinition',
+    );
+    return (
+      operations.length === 1 &&
+      operations[0]!.operation === 'query' &&
+      definitions.every(
+        (node) =>
+          node.kind === 'OperationDefinition' ||
+          node.kind === 'FragmentDefinition',
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Whether a `gh` call writes: an API call with fields, input or a write method, or a writing subcommand. */
 export function ghWrites(args: readonly string[]): boolean {
   const [group, verb] = args;
   if (group === 'api') {
-    const { options } = ghApiArgs(args);
-    // The last method given is the one gh uses.
-    const method = options.filter((option) => option.name === 'method').at(-1);
-    if (method) return method.value.toUpperCase() !== 'GET';
-    return options.some((option) =>
+    const api = ghApiArgs(args);
+    const { options } = api;
+    const payload = options.some((option) =>
       ['field', 'raw-field', 'input'].includes(option.name),
     );
+    // Even an explicit GET must not exempt an ambiguous GraphQL payload.
+    if (api.positional.includes('graphql') && payload) return !singleQuery(api);
+    // The last method given is the one gh uses.
+    const method = options.filter((option) => option.name === 'method').at(-1);
+    return method ? method.value.toUpperCase() !== 'GET' : payload;
   }
   return (group === 'pr' || group === 'issue') && WRITES.has(verb ?? '');
 }

@@ -1,6 +1,38 @@
 import { markedSession, SESSION_MARKER } from './scratch-root.ts';
+import { indexProblem } from './checkout-state.ts';
 import { lstatSync, readdirSync, type Stats } from 'node:fs';
 import { basename, join } from 'node:path';
+
+// Only return diagnostic labels we control. Messages can contain private
+// filesystem paths, Git output or parts of the live review table.
+export function inspectionError(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (typeof code === 'string' && /^E[A-Z0-9_]{1,32}$/.test(code)) return code;
+  if (error instanceof Error) {
+    if (
+      /^review git [a-z-]+ (signal|exit [0-9]+|stderr|encoding)$/.test(
+        error.message,
+      )
+    )
+      return error.message;
+    if (
+      [
+        'checkout time exhausted',
+        'metadata exceeds copy limit',
+        'unsafe git metadata',
+        'untrusted scratch root',
+        'runner unavailable',
+        'runner workspace in use',
+        'invalid review store',
+      ].includes(error.message)
+    )
+      return error.message;
+    if (error instanceof SyntaxError) return 'invalid JSON';
+    if (error instanceof TypeError) return 'type error';
+  }
+  return 'unknown error';
+}
+
 export interface Size {
   own: number;
   linked: Map<string, { blocks: number; links: number; seen: number }>;
@@ -25,7 +57,12 @@ export function merge(into: Size, from: Size) {
 }
 
 export type Tree =
-  | { keep: string; newest?: number; disposableDownloads?: true }
+  | {
+      keep: string;
+      newest?: number;
+      disposableDownloads?: true;
+      vanished?: true;
+    }
   | { newest: number; size: Size; needsCompletion?: true; loose?: true };
 
 /** Walks a folder without following links; stops at the first reason to keep it. */
@@ -41,6 +78,7 @@ export function walk(
   until = Infinity,
   projectAge = false,
   review: boolean | 'downloads' | 'dependencies' = false,
+  listing?: 'shortlist' | { started: number },
 ): Tree {
   const size = emptySize();
   let newest = 0;
@@ -53,13 +91,15 @@ export function walk(
   let checkout = false;
   let loose = false;
   let needsCompletion = false;
-  const stack = [{ path: top, inside: false }];
+  let check = 'root stat';
+  const stack = [{ path: top, inside: false, deferredPackage: false }];
   try {
     // The root's, so a volume mounted on the folder itself is seen too.
     const device = deps.lstat(root).dev;
     while (stack.length) {
       if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
-      const { path, inside } = stack.pop()!;
+      const { path, inside, deferredPackage } = stack.pop()!;
+      check = 'entry stat';
       const found = deps.lstat(path);
       if (review && found.uid !== process.getuid?.())
         return { keep: 'another user owns review content' };
@@ -81,10 +121,36 @@ export function walk(
       const changed = Math.max(found.mtimeMs, found.ctimeMs);
       if (!projectAge && changed >= changedSince)
         return { keep: 'changed in the last 24 h' };
-      newest = Math.max(newest, changed);
+      // A finished review's shortlist records directory changes. The
+      // removal check must see every file, including ignored packages, and
+      // reject any write since the shortlist started.
+      if (typeof listing === 'object' && changed >= listing.started)
+        return { keep: 'changed during inspection' };
+      // Compare only the directories seen in both passes. A package's
+      // descendants still pass every check above and below on the final walk.
+      // Compare checkout roots in both readings. Only the final walk visits
+      // their working trees, checking every timestamp against the start.
+      if (!listing || (found.isDirectory() && !deferredPackage && !inside))
+        newest = Math.max(newest, changed);
       if (found.isDirectory()) {
         size.own += found.blocks * 512;
-        const entries = readdirSync(path);
+        const work = listing && !path.toLowerCase().split('/').includes('.git');
+        const shortlist = work && listing === 'shortlist';
+        const packages =
+          !!work && path !== top && basename(path) === 'node_modules';
+        if (packages) {
+          // Treat a package directory outside a checkout as loose content
+          // in both readings, even if empty. Both require completion.
+          if (!inside) loose = true;
+          if (shortlist) continue;
+        }
+        check = 'directory listing';
+        const children = shortlist
+          ? readdirSync(path, { withFileTypes: true })
+          : undefined;
+        const entries = children
+          ? children.map((entry) => entry.name)
+          : readdirSync(path);
         const download =
           review === 'downloads' ||
           review === 'dependencies' ||
@@ -99,12 +165,30 @@ export function walk(
         const tracked = inside || entries.includes('.git');
         if (review === true && !tracked && path !== top && !download)
           needsCompletion = true;
-        for (const name of entries) {
+        for (const [index, name] of entries.entries()) {
           if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
           if (name.toLowerCase() === '.git') {
             checkout = true;
             if (download) return refuseWork('unexpected checkout location');
             if (!inspect) return { keep: 'holds a git checkout' };
+            // Reject an incomplete clone before walking its objects. Only
+            // probe through a real directory, never through a .git link.
+            if (
+              review === true &&
+              listing === 'shortlist' &&
+              children?.[index]?.isDirectory()
+            ) {
+              check = 'checkout index stat';
+              const metadata = join(path, name);
+              if (
+                lstatSync(join(metadata, 'objects'), {
+                  throwIfNoEntry: false,
+                })?.isDirectory()
+              ) {
+                const problem = indexProblem(metadata);
+                if (problem) return { keep: problem };
+              }
+            }
             if (projectAge) {
               if (deferred.length >= 32)
                 return { keep: 'folder exceeds checkout budget' };
@@ -114,6 +198,9 @@ export function walk(
               if (keep) return { keep };
             }
           }
+          // Defer the checkout contents, including hidden checkouts. A
+          // nested clone found on the full walk makes the evidence differ.
+          if (shortlist && tracked && name.toLowerCase() !== '.git') continue;
           // A bare store has no checkout whose files and refs we can prove.
           if (
             name === 'HEAD' &&
@@ -123,6 +210,12 @@ export function walk(
             })?.isDirectory()
           )
             return { keep: 'possible bare repository' };
+          // Retain loose-note evidence in the listing even when deferring
+          // file metadata until the final inspection.
+          if (children?.[index]?.isFile() && name.toLowerCase() !== '.git') {
+            if (!tracked) loose = true;
+            continue;
+          }
           if (
             review === true &&
             !tracked &&
@@ -131,7 +224,11 @@ export function walk(
             !deps.lstat(join(path, name)).isDirectory()
           )
             needsCompletion = true;
-          stack.push({ path: join(path, name), inside: tracked });
+          stack.push({
+            path: join(path, name),
+            inside: tracked,
+            deferredPackage: deferredPackage || packages,
+          });
         }
       } else {
         // The ownership marker counts toward size and age, but is not user work.
@@ -165,14 +262,20 @@ export function walk(
     if (inspect)
       for (const dir of deferred) {
         if (Date.now() >= until) return { keep: 'folder exceeds time limit' };
+        check = 'checkout';
         const keep = inspect(dir);
         if (keep)
           return Date.now() >= until
             ? { keep: 'folder exceeds time limit' }
             : refuseWork(keep);
       }
-  } catch {
-    return { keep: 'something in it could not be read' };
+  } catch (error) {
+    if (!review) return { keep: 'something in it could not be read' };
+    const code = inspectionError(error);
+    return {
+      keep: check + ' failed: ' + code,
+      ...(listing && code === 'ENOENT' ? { vanished: true as const } : {}),
+    };
   }
   if (
     review &&

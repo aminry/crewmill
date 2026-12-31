@@ -1,3 +1,4 @@
+import { trackRequest } from '../relay/in-flight.ts';
 import { linkSync } from 'node:fs';
 import { basename } from 'node:path';
 import { SESSION_MARKER } from '../scratch-root.ts';
@@ -759,6 +760,23 @@ function runnerFixture(upstream?: Runner) {
     },
   };
 }
+
+test('a private runner workspace survives a push that outlived its grant', () => {
+  const f = runnerFixture();
+  const workspace = f.retain('draining');
+  const release = trackRequest(f.install, workspace.session, process.pid);
+  try {
+    f.pass();
+    f.pass();
+    expect(existsSync(workspace.cwd)).toBe(true);
+    expect(f.logs.join('\n')).toContain('relay request still draining');
+  } finally {
+    release();
+  }
+  f.pass();
+  f.pass();
+  expect(existsSync(workspace.cwd)).toBe(false);
+});
 
 test('the returning runner keeps a release in a local heir, an orphan and its scratch folder', () => {
   const f = runnerFixture();
@@ -2372,6 +2390,62 @@ test('the same operating keep protects a clean standalone record, doctor and exp
   }
 });
 
+test.each(['status', 'HEAD'])(
+  'a refused container export at %s retains the workspace and reaches the lead',
+  (step) => {
+    const f = runnerFixture();
+    const held = f.retain('recovery-refusal');
+    const call: Call = (request) => {
+      if (request.op === 'hello')
+        return { ...(f.call(request) as object), containers: true };
+      if (
+        request.op === 'git' &&
+        request.cwd === held.cwd &&
+        request.args.includes(step)
+      )
+        return {
+          code: 1,
+          stdout: '',
+          stderr: 'container recovery quarantined',
+        };
+      return f.call(request);
+    };
+    f.pass({ remoteCall: () => call });
+    expect(f.told.join(' ')).toContain('container recovery quarantined');
+    expect(existsSync(held.cwd)).toBe(true);
+  },
+);
+
+test('the lead hears about a hold raised during final recorded removal', () => {
+  const publish: Runner = (cmd, args, options) => {
+    if (cmd === 'git' && args[0] === 'check-ref-format')
+      return { code: 0, stdout: '', stderr: '' };
+    if (cmd === 'git' && args[2] === 'ls-remote')
+      return {
+        code: 0,
+        stdout: git(f.repo, 'rev-parse', 'HEAD') + '\t' + args.at(-1) + '\n',
+        stderr: '',
+      };
+    return f.deps().run(cmd, args, options);
+  };
+  const f = runnerFixture(publish);
+  const held = f.retain('archive-held');
+  let attempted = false;
+  const call: Call = (request) => {
+    if (request.op === 'remove' && request.item.path === held.cwd) {
+      attempted = true;
+      return { removed: false, recoveryHold: true };
+    }
+    return f.call(request);
+  };
+  const pass = () => f.pass({ run: publish, remoteCall: () => call });
+  pass();
+  pass();
+  expect(attempted).toBe(true);
+  expect(f.told.join(' ')).toContain('container recovery quarantined');
+  expect(existsSync(held.cwd)).toBe(true);
+});
+
 test('archiving and the two retained sweep passes use the installation runner for publication', () => {
   const lookups: string[] = [];
   const upstream: Runner = (command, words, options) => {
@@ -2412,6 +2486,7 @@ test('archiving and the two retained sweep passes use the installation runner fo
 test.each([
   'eligible',
   'cost missing',
+  'cost and verdict missing',
   'other runner',
   'dry',
   'held',
@@ -2459,8 +2534,11 @@ test.each([
           ...(!active
             ? {
                 archivedAt: now,
-                verdict: { word: 'APPROVE', id: 42 },
-                ...(kind === 'cost missing'
+                verdict:
+                  kind === 'cost and verdict missing'
+                    ? undefined
+                    : { word: 'APPROVE', id: 42 },
+                ...(kind.startsWith('cost')
                   ? {}
                   : {
                       cost: {
@@ -2499,11 +2577,10 @@ test.each([
         record(true);
     },
   });
-  expect(attempted, f.logs.join(' ')).toBe(kind === 'eligible');
+  const eligible = kind === 'eligible' || kind === 'cost missing';
+  expect(attempted, f.logs.join(' ')).toBe(eligible);
   if (kind === 'changed') expect(f.logs.join(' ')).toContain('after recheck');
-  expect(existsSync(folder), result + ' ' + f.logs.join(' ')).toBe(
-    kind !== 'eligible',
-  );
+  expect(existsSync(folder), result + ' ' + f.logs.join(' ')).toBe(!eligible);
 });
 
 test('runner review clones require clean isolated reads, upstream proof and a matching final reading', () => {
@@ -2903,6 +2980,9 @@ test('runner review clones require clean isolated reads, upstream proof and a ma
       JSON.stringify([
         {
           ...review,
+          // A legacy verdict predates host attribution. Without a host it
+          // cannot authorize the first armed pass on this runner.
+          host: paid ? review.host : undefined,
           verdict: verified ? review.verdict : undefined,
           ...(paid
             ? {
