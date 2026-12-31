@@ -33,7 +33,7 @@ elif command -v ionice >/dev/null; then
   priority=(ionice -c 3 "${priority[@]}")
 fi
 # Fence concurrent starts and bound the entire job, including the daily sweep.
-exec python3 - "$home" "${priority[@]}" node --disable-warning=ExperimentalWarning --experimental-strip-types \
+exec python3 -I - "$home" "${priority[@]}" node --disable-warning=ExperimentalWarning --experimental-strip-types \
   "$factory_scripts/factory.ts" sweep <<'PYTHON'
 import fcntl
 import os
@@ -58,14 +58,33 @@ with open(stamp + ".lock", "a") as lock:
             sys.exit(0)
     except (OSError, ValueError):
         pass
-    job = subprocess.Popen(sys.argv[2:], start_new_session=True)
+    # Remember a stop even when it arrives while Popen is creating the group.
+    job = None
+    stopping = None
+
+    def stop(signum, frame):
+        global stopping
+        stopping = 128 + signum
+        if job is not None:
+            raise SystemExit(stopping)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     try:
+        job = subprocess.Popen(sys.argv[2:], start_new_session=True)
+        if stopping:
+            sys.exit(stopping)
         with tempfile.NamedTemporaryFile(dir=home, delete=False) as temp:
             temp.write(f"{started}\n".encode())
         os.replace(temp.name, stamp)
         sys.exit(job.wait(timeout=29 * 60))
+    except subprocess.TimeoutExpired:
+        print("scratch sweep stopped: 29 minute pass limit reached", file=sys.stderr)
+        sys.exit(124)
     finally:
-        if job.poll() is None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if job is not None and job.poll() is None:
             os.killpg(job.pid, signal.SIGKILL)
             job.wait()
 PYTHON

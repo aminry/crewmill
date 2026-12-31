@@ -163,7 +163,7 @@ test('doctor identifies the missing private handover directory and explicit repa
   expect(await runDoctorSteps(deps)).toBe(1);
   expect(out.join(' ')).toContain(
     join(home, 'handover') +
-      ': private handover folder missing: run crewmill seat init --repair-handover',
+      ': private handover folder missing: check the backup first, then if no private handovers existed run crewmill seat init --repair-handover',
   );
 });
 

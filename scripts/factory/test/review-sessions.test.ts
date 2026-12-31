@@ -8152,7 +8152,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,resul
       f.tick({}, 'on', { reviewProgram: program });
       expect(existsSync(folder)).toBe(true);
       expect(f.warnings.join(' ')).toContain(
-        'private handover folder missing: run crewmill seat init --repair-handover',
+        'private handover folder missing: check the backup first, then if no private handovers existed run crewmill seat init --repair-handover',
       );
       expect(
         seatCommand(

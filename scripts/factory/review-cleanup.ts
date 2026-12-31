@@ -29,7 +29,6 @@ export class ReviewStoreChanged extends Error {}
 
 // Local retirement runs outside the dispatch lock. Leave the shared runner
 // queue and the cheap shortlist on their original eight-second slices.
-const REVIEW_PASS_MS = 24 * 60_000;
 
 interface Cleanup {
   home: string;
@@ -111,6 +110,10 @@ function release(
       deps.out('removed finished ' + name);
     } catch (error) {
       if (error instanceof ReviewStoreChanged) throw error;
+      if (Date.now() >= deadline) {
+        deps.out('deferred ' + name + ': review time budget exhausted');
+        return item.path;
+      }
       const cause = inspectionError(error);
       deps.out(
         'kept ' +
@@ -278,7 +281,11 @@ export function retiredFolder(
 
 // An independent hourly slice keeps going even between daily scratch listings.
 // Rotate past expensive or permanently dirty checkouts.
-export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
+export function drainReviews(
+  deps: Cleanup,
+  ready: (name: string) => boolean,
+  budgetMs: number,
+) {
   const paths = readdirSync(deps.root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
@@ -288,7 +295,7 @@ export function drainReviews(deps: Cleanup, ready: (name: string) => boolean) {
     deps.out(`review folders kept for ${MISSING_INDEX}: 0`);
     return;
   }
-  const deadline = Date.now() + REVIEW_PASS_MS;
+  const deadline = Date.now() + budgetMs;
   const file = join(deps.home, 'scratch-review-cursor');
   let cursor = '';
   try {

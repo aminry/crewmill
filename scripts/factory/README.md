@@ -3072,15 +3072,18 @@ The sweep removes links without following them.
 If checkout proof fails, the job can still prune idle downloads directly under the review and ignored node_modules inside a checkout when neither HEAD nor the index tracks them.
 The armed hourly scratch sweep retries finished reviews separately from its daily listing, without the quiet day or listing delay.
 It rotates through the eligible folders once, starting another batch of up to 384 after each eight-second shortlist for up to 24 minutes.
+When the daily rotation also needs work, the finished review budget is 12 minutes so the daily queue and size report get their own time.
 Local full inspections at retirement and recheck each get 30 seconds.
 Retirement shares 90 seconds across a dispatch pass and logs how many folders await the hourly sweep when that time runs out.
 The scheduler wakes every five minutes and starts a pass when an hour has elapsed since the previous start.
 The scheduled pass has a 29-minute limit including daily work.
 Run `crewmill sweep` directly for a manual pass outside the schedule.
+Manual and scheduled passes share the same exclusive lock.
 Doctor flags an older hourly definition for reinstallation with the existing sweep mode.
 If an initialized home loses its private handover directory, restore its standing handovers from backup.
 Only after verifying there were no private handovers may the owner shell or current lead run `crewmill seat init --repair-handover` in that project.
-It creates an empty owner-only directory only for version 1 state with no recorded decision, including retired roles.
+The command creates an empty directory with mode 0700 only for version 1 state with no recorded decision, including retired roles.
+An archived legacy roster requires restoration even if the imported roster recorded no stop.
 For indexed checkouts the shortlist collects Git tips before checking the index and working tree, so one GitHub request can confirm up to 96 distinct commits.
 A checkout without an index requires a complete review record and a readable HEAD tree.
 The inspector accepts an empty working tree or a partial checkout whose remaining files match HEAD in bytes and executable mode.

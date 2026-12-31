@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -175,6 +176,23 @@ test('reads historical seat decisions and applies only standing stops', () => {
     'securityReviewer',
   ]);
   expect(readStoppedRoles(t.home)).toEqual(new Set(['g6', 'security']));
+});
+
+test('an imported private handover remains mandatory even without stops', () => {
+  const t = setup();
+  writeFileSync(
+    t.legacyRoster,
+    readFileSync(t.legacyRoster, 'utf8').split('- Stopped:')[0]!,
+  );
+  expect(t.command(['import', t.program])).toBe(0);
+  expect(readSeatState(t.home)?.decisions).toEqual([]);
+  const directory = join(t.home, 'handover');
+  expect(existsSync(join(directory, 'lead.md'))).toBe(true);
+  rmSync(directory, { recursive: true });
+  expect(() => t.command(['init', '--repair-handover'])).toThrow(
+    'check the backup first and restore private standing handovers',
+  );
+  expect(existsSync(directory)).toBe(false);
 });
 
 test('repair refuses retired roles and existing paths and preserves state', () => {

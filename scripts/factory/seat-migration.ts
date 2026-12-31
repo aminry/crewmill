@@ -7,6 +7,7 @@ import { parseRoster } from './product.ts';
 import { KEY, ROW, seedRoster } from './roster.ts';
 import {
   HANDOVER_DIR,
+  ARCHIVED_ROSTER,
   readSeatState,
   rosterPath,
   saveSeatState,
@@ -16,7 +17,6 @@ import {
 
 const STANDING_HANDOVERS = ['lead.md', 'g5-reviewer-2.md', 'g5.md', 'g6.md'];
 const LEGACY_ROSTER = 'team-brief.md';
-const ARCHIVED_ROSTER = 'legacy-team-brief.md';
 
 function statOf(path: string) {
   try {

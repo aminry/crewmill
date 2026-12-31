@@ -106,6 +106,16 @@ test.each(['dry', 'on'])('sweep %s reports completed passes', async (mode) => {
     vi.spyOn(runner, 'realRunner').mockImplementation(t.run);
     vi.spyOn(product, 'readRoster').mockReturnValue({ g6: GATE } as never);
     const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const unlock = takeLock(join(t.home, 'scratch-pass.lock'));
+    try {
+      expect(await sweepCommand.run([])).toBe(0);
+      expect(output.mock.calls.flat().join('')).toContain(
+        'scratch sweep already running',
+      );
+      expect(existsSync(history)).toBe(false);
+    } finally {
+      unlock();
+    }
     // Exercise the pressure wrapper and ordinary entry with the same rules.
     const host = await import('../host-readings.ts');
     vi.spyOn(host, 'freeDiskPercent').mockReturnValue(mode === 'dry' ? 3 : 50);
@@ -2357,6 +2367,8 @@ describe('the scratch sweep', () => {
         symlinkSync(join(t.program, 'handover'), join(t.home, 'handover'));
       expect(t.pass()).toBe('refused');
       expect(t.out.join('\n')).toContain('the handovers could not be read');
+      if (kind === 'missing')
+        expect(t.out.join(' ')).toContain('check the backup first');
       expect(existsSync(kept)).toBe(true);
     },
   );
@@ -3599,6 +3611,35 @@ test.each(['retirement', 'hourly'])(
     expect(existsSync(path), t.out.join(' ')).toBe(false);
   },
 );
+
+test('a due daily listing still measures kept sizes after the twelve-minute review slice', () => {
+  const { t, rows, add } = reviewBacklog();
+  const first = add();
+  const next = add();
+  t.folder('shop-new-data');
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  t.world.now += 24 * HOUR;
+  const now = t.world.now;
+  using clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  let snapshots = 0;
+  const run: Runner = (cmd, args, opts) => {
+    if (cmd === 'ps' && ++snapshots === 2) {
+      clock
+        .mockReturnValue(now + 12 * 60_000)
+        .mockReturnValueOnce(now)
+        .mockReturnValueOnce(now)
+        .mockReturnValueOnce(now);
+    }
+    return t.run(cmd, args, opts);
+  };
+  t.pass('on', { run });
+  expect(readFileSync(join(t.home, 'scratch-review-cursor'), 'utf8')).toBe(
+    basename(first),
+  );
+  expect(existsSync(next)).toBe(true);
+  expect(t.out.join(' ')).toContain('largest kept');
+  expect(t.out.join(' ')).not.toContain('tick time budget spent');
+});
 
 test('slow listings resume in the same pass until the deadline and rotate next hour', () => {
   const { t, rows, add } = reviewBacklog();
