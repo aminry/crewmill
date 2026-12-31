@@ -285,9 +285,26 @@ with open(sys.argv[1] + '.lock', 'a') as lock:
     String(Math.floor(Date.now() / 1000) + 600),
     String(Math.floor(Date.now() / 1000) - 3600),
   ]) {
-    writeFileSync(stamp, value + '\n');
+    writeFileSync(stamp, value + ' 0\n');
     expect(wake()).toBe('isolated-gh');
   }
+  // Scheduler health follows real passes only. A later successful wake clears the refusal.
+  const failed = Math.floor(Date.now() / 1000) + ' 1\n';
+  writeFileSync(stamp, failed);
+  const skipped = spawnSync(
+    '/usr/bin/env',
+    [
+      '-i',
+      ...fields,
+      '/bin/bash',
+      join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh'),
+    ],
+    { encoding: 'utf8' },
+  );
+  expect([skipped.status, skipped.stdout, skipped.stderr]).toEqual([1, '', '']);
+  writeFileSync(stamp, '1 1\n');
+  expect(wake()).toBe('isolated-gh');
+  expect(wake()).toBe('');
   // Use the real wrapper and priority tools. Only shorten the timeout in
   // the fixture copy. Keep both the CLI and its helper alive until stopped.
   const tickFile = join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh');

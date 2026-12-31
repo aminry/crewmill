@@ -3077,6 +3077,7 @@ Local full inspections at retirement and recheck each get 30 seconds.
 Retirement shares 90 seconds across a dispatch pass and logs how many folders await the hourly sweep when that time runs out.
 The scheduler wakes every five minutes and starts a pass when an hour has elapsed since the previous start.
 The scheduled pass has a 29-minute limit including daily work.
+Early wakes return the last completed exit code silently so doctor and the watch continue to show a failed pass until a due pass succeeds.
 Run `crewmill sweep` directly for a manual pass outside the schedule.
 Manual and scheduled passes share the same exclusive lock.
 Doctor flags an older hourly definition for reinstallation with the existing sweep mode.

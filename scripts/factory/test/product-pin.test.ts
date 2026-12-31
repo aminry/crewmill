@@ -384,9 +384,15 @@ test('only a fresh install initializes the private handovers', () => {
   // Simulate the next due wake following reinstallation. A recent start
   // skips before the CLI can check the missing program handovers.
   const stamp = join(env.FACTORY_HOME, 'scratch-sweep.start');
-  expect(Number(readFileSync(stamp, 'utf8'))).toBeGreaterThan(0);
-  writeFileSync(stamp, String(Math.floor(Date.now() / 1000) - 3600) + '\n');
+  expect(readFileSync(stamp, 'utf8')).toMatch(/^[1-9]\d+ 0\n$/);
+  writeFileSync(stamp, String(Math.floor(Date.now() / 1000) - 3600) + ' 0\n');
   expect(tick('sweep').status).toBe(1);
+  const failed = readFileSync(stamp, 'utf8');
+  expect(failed).toMatch(/^[1-9]\d+ 1\n$/);
+  const early = tick('sweep');
+  expect(early.status).toBe(1);
+  expect(early.stdout + early.stderr).toBe('');
+  expect(readFileSync(stamp, 'utf8')).toBe(failed);
 });
 
 test('an interrupted product setup does not publish an incomplete clone', () => {

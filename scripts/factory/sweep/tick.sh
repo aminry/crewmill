@@ -4,16 +4,20 @@
 # FACTORY_SWEEP only. Each hour continues any unfinished part of the daily sweep.
 set -euo pipefail
 # Skip early wakes before loading the project or rotating logs.
-recent_start() {
-  local stamp=$1 last now
+skip_early_wake() {
+  local stamp=$1 last now result
   [[ -f $stamp && ! -L $stamp ]] || return 1
-  IFS= read -r last 2>/dev/null <"$stamp" || return 1
+  IFS=" " read -r last result 2>/dev/null <"$stamp" || return 1
   [[ $last =~ ^[1-9][0-9]{0,10}$ ]] || return 1
   now=$(date +%s) || return 1
-  ((last <= now && now - last < 3600))
+  ((last <= now && now - last < 3600)) || return 1
+  # Doctor and the watch see only the latest scheduler exit. An early wake
+  # must not clear a failure. Pending passes go through the lock below.
+  [[ $result =~ ^(0|[1-9][0-9]{0,2})$ ]] && ((result <= 255)) || return 1
+  exit "$result"
 }
-if [[ -n ${FACTORY_HOME:-} ]] && recent_start "$FACTORY_HOME/scratch-sweep.start"; then
-  exit 0
+if [[ -n ${FACTORY_HOME:-} ]]; then
+  skip_early_wake "$FACTORY_HOME/scratch-sweep.start" || true
 fi
 factory_scripts=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=scripts/factory/project-env.sh
@@ -51,11 +55,20 @@ with open(stamp + ".lock", "a") as lock:
     except BlockingIOError:
         sys.exit(0)
     started = int(time.time())
+
+    def record(result):
+        with tempfile.NamedTemporaryFile(dir=home, delete=False) as temp:
+            temp.write(f"{started} {result}\n".encode())
+        os.replace(temp.name, stamp)
+
     try:
         with open(stamp, encoding="ascii") as file:
-            previous = int(file.read(32))
-        if 0 <= started - previous < 3600:
-            sys.exit(0)
+            previous, result = file.read(32).split()
+        if 0 <= started - int(previous) < 3600:
+            # A pending stamp with an unlocked job was interrupted.
+            code = 1 if result == "pending" else int(result)
+            if 0 <= code <= 255:
+                sys.exit(code)
     except (OSError, ValueError):
         pass
     # Remember a stop even when it arrives while Popen is creating the group.
@@ -74,12 +87,15 @@ with open(stamp + ".lock", "a") as lock:
         job = subprocess.Popen(sys.argv[2:], start_new_session=True)
         if stopping:
             sys.exit(stopping)
-        with tempfile.NamedTemporaryFile(dir=home, delete=False) as temp:
-            temp.write(f"{started}\n".encode())
-        os.replace(temp.name, stamp)
-        sys.exit(job.wait(timeout=29 * 60))
+        record("pending")
+        code = job.wait(timeout=29 * 60)
+        if code < 0:
+            code = 128 - code
+        record(code)
+        sys.exit(code)
     except subprocess.TimeoutExpired:
         print("scratch sweep stopped: 29 minute pass limit reached", file=sys.stderr)
+        record(124)
         sys.exit(124)
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -87,4 +103,6 @@ with open(stamp + ".lock", "a") as lock:
         if job is not None and job.poll() is None:
             os.killpg(job.pid, signal.SIGKILL)
             job.wait()
+        if stopping and job is not None:
+            record(stopping)
 PYTHON
