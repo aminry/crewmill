@@ -291,17 +291,23 @@ with open(sys.argv[1] + '.lock', 'a') as lock:
   // Scheduler health follows real passes only. A later successful wake clears the refusal.
   const failed = Math.floor(Date.now() / 1000) + ' 1\n';
   writeFileSync(stamp, failed);
-  const skipped = spawnSync(
-    '/usr/bin/env',
-    [
-      '-i',
-      ...fields,
-      '/bin/bash',
-      join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh'),
-    ],
-    { encoding: 'utf8' },
-  );
+  const skippedWake = () =>
+    spawnSync(
+      '/usr/bin/env',
+      [
+        '-i',
+        ...fields,
+        '/bin/bash',
+        join(env.FACTORY_HOME, 'app/scripts/factory/sweep/tick.sh'),
+      ],
+      { encoding: 'utf8' },
+    );
+  const skipped = skippedWake();
   expect([skipped.status, skipped.stdout, skipped.stderr]).toEqual([1, '', '']);
+  const pending = Math.floor(Date.now() / 1000) + ' pending\n';
+  writeFileSync(stamp, pending);
+  expect(skippedWake().status).toBe(1);
+  expect(readFileSync(stamp, 'utf8')).toBe(pending);
   writeFileSync(stamp, '1 1\n');
   expect(wake()).toBe('isolated-gh');
   expect(wake()).toBe('');
@@ -380,6 +386,13 @@ finally:
       { encoding: 'utf8', timeout: 30000 },
     );
     expect(result.status, result.stderr).toBe(0);
+    const exit = mode === 'stop' ? 143 : 124;
+    expect(
+      readFileSync(stamp, 'utf8')
+        .trimEnd()
+        .endsWith(' ' + exit),
+    ).toBe(true);
+    expect(skippedWake().status).toBe(exit);
     if (mode === 'timeout')
       expect(result.stderr).toContain('29 minute pass limit reached');
   }
