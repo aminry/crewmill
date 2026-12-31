@@ -336,6 +336,10 @@ function openPaths(run: Runner, cwd = process.cwd()) {
   };
 }
 
+// Several full checkouts in one folder can need more than 30 seconds at the
+// sweep's low disk priority. A shorter limit keeps such a folder on every pass.
+const FULL_REVIEW_MS = 120_000;
+
 export function inspectFolders(
   home: string,
   active: string[],
@@ -359,7 +363,7 @@ export function inspectFolders(
   const until =
     fullReviewDeadline === undefined
       ? Date.now() + 8000
-      : Math.min(fullReviewDeadline, Date.now() + 30_000);
+      : Math.min(fullReviewDeadline, Date.now() + FULL_REVIEW_MS);
   function inspect(path: string): FolderReading {
     const hold = (keep: string) => ({ path, newest: 0, keep });
     if (inUse(home, active, path)) return hold('a turn is running');
@@ -392,7 +396,7 @@ export function inspectFolders(
                 reading,
                 until,
                 listing === 'shortlist',
-                fullReviewDeadline === undefined ? 5000 : 30_000,
+                fullReviewDeadline === undefined ? 5000 : FULL_REVIEW_MS,
                 path,
               )
           : undefined,
