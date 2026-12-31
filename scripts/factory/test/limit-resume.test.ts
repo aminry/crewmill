@@ -15,8 +15,10 @@ import {
   limitOf,
   limitReset,
   recordedLimits,
+  sessionQuota,
   resumeLimited,
 } from '../limit-resume.ts';
+import { runtimeFor } from '../runtime/index.ts';
 import type { Runner } from '../runner.ts';
 import { PROJECT } from '../project.ts';
 
@@ -165,6 +167,29 @@ describe('the Antigravity quota stop recorded on 2026-12-10', () => {
   const gemini = { ...claude, model: 'gemini-4-neon' };
   const routes: Routes = { reviewer: [claude, gemini] };
 
+  test('the third-party quota warning uses the event time and only matches the header', () => {
+    const warning =
+      '⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 55m42s.';
+    expect(resets(warning, happened)).toBe('2026-12-10T12:57:15.949Z');
+    expect(resets('> ' + warning, happened)).toBeNull();
+  });
+
+  test.each([
+    ['5h1m', 5 * 3600 + 60],
+    ['20h3m', 20 * 3600 + 180],
+    ['2d3h', 51 * 3600],
+    ['100h20m10s', 100 * 3600 + 1210],
+    ['7d', 7 * 86400],
+  ] as const)(
+    'a notice without a named window retains a %s reset',
+    (countdown, seconds) => {
+      const warning = 'Third-party quota reached. Resets in ' + countdown + '.';
+      expect(resets(warning, happened)).toBe(
+        new Date(Date.parse(happened) + seconds * 1000).toISOString(),
+      );
+    },
+  );
+
   test('the captured minutes-and-seconds form also uses the event time', () => {
     expect(
       resets(
@@ -227,6 +252,18 @@ describe('the Antigravity quota stop recorded on 2026-12-10', () => {
       const seen = recordedLimits(env, now, MAC, [base]);
       expect(limitOf(agent, env, [base])?.toISOString()).toBe(reset);
       expect(resets(`⚠ ${message}`, happened)).toBe(reset);
+      const runtime = runtimeFor(() => {
+        throw new Error('the native error already answered');
+      });
+      const stop = sessionQuota(
+        runtime,
+        { id: agent, provider: 'antigravity', model: claude.model },
+        now,
+        env,
+        [base],
+      );
+      expect(stop?.until.toISOString()).toBe(reset);
+      expect(stop?.seen.toISOString()).toBe(happened);
       expect(seen).toEqual([
         {
           account: 'antigravity-claude',
@@ -389,6 +426,11 @@ describe("the limits in Paseo's records, by provider account", () => {
   });
 
   test.each([
+    [
+      'antigravity',
+      'Third-party quota reached. Resets in unknown.',
+      'antigravity-claude',
+    ],
     ['claude', "You've hit your weekly limit · resets later", 'claude'],
     ['codex', 'You’ve hit your usage limit. Try again later.', 'codex'],
     [
@@ -584,6 +626,55 @@ describe('the watch resumes a session that hit its usage limit', () => {
     expect(said).toEqual([
       'limit reset: resumed platform 11111111 (its limit reset at 2026-12-08T13:30:00.000Z)',
     ]);
+  });
+
+  test('the watch resumes a standing seat whose final assistant answer was the quota stop', () => {
+    const seat = sessions[0]!;
+    Object.assign(seat, {
+      status: 'idle',
+      provider: 'antigravity/claude-opus',
+    });
+    const folder = join(home, 'agents', 'some-worktree');
+    writeFileSync(
+      join(folder, seat.id + '.json'),
+      JSON.stringify({
+        id: seat.id,
+        provider: 'antigravity',
+        config: { model: 'claude-opus' },
+        lastUserMessageAt: '2026-12-08T12:29:00Z',
+        lastActivityAt: '2026-12-08T12:30:00Z',
+      }),
+    );
+    const logs: Runner = (cmd, args, options) =>
+      args[0] === 'logs'
+        ? {
+            code: 0,
+            stdout: JSON.stringify({
+              agentId: seat.id,
+              items: [
+                {
+                  messageId: 'stop',
+                  type: 'assistant_message',
+                  text: '⚠ Third-party quota reached. Resets in 55m42s.',
+                },
+              ],
+            }),
+            stderr: '',
+          }
+        : run(cmd, args, options);
+    const pass = (now: string) =>
+      resumeLimited({
+        run: logs,
+        now: new Date(now),
+        root,
+        env: { PASEO_HOME: home },
+        out: () => {},
+      });
+    pass('2026-12-08T13:24:00Z');
+    expect(sends).toHaveLength(0);
+    pass('2026-12-08T13:40:00Z');
+    expect(sends).toHaveLength(1);
+    expect(sends[0]?.[2]).toBe(seat.id);
   });
 
   test('again for a second error after the resume', () => {

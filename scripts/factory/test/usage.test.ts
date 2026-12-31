@@ -239,7 +239,7 @@ test('a reserved reviewer account is skipped by builders and retained for both g
     )?.entry?.model,
   ).toBe('gemini-4-neon');
   expect(capacityLines(ROUTES, accounts, now)).toContain(
-    `  backend-a would wait: no account has room: claude has no weekly reading (limited until ${CLAUDE_RESET}), codex has no weekly reading (limited until ${CLAUDE_RESET}), antigravity-gemini has no weekly reading (reserved for reviewer, security)`,
+    `  backend-a would wait: no account has room: claude has no weekly reading (limited until ${CLAUDE_RESET}), codex has no weekly reading (limited until ${CLAUDE_RESET}), antigravity-gemini has no weekly reading (reserved for reviewer, security), next reset ${CLAUDE_RESET}`,
   );
 });
 

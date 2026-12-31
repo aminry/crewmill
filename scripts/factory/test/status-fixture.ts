@@ -175,7 +175,7 @@ export const input = (extra: Partial<StatusInput> = {}): StatusInput => ({
     '  reviewer would start on antigravity/gemini-4-neon: antigravity-gemini projects 30% at reset vs claude 139% (over target) (most headroom)',
     "  backend-a would start on codex/gpt-6.2-sol: codex has no weekly reading vs claude unknown (limited until 2026-12-10T10:00:00Z) (no reading: the role's own order)",
     "  backend-b would start on codex/gpt-6.2-sol: codex has no weekly reading vs claude unknown (limited until 2026-12-10T10:00:00Z) (no reading: the role's own order)",
-    '  backend-c would wait: no account has room: codex has no weekly reading (limited until 2026-12-10T10:00:00Z)',
+    '  backend-c would wait: no account has room: codex has no weekly reading (limited until 2026-12-10T10:00:00Z), next reset 2026-12-10T10:00:00Z',
   ],
   cost: {
     day: '2026-12-10',

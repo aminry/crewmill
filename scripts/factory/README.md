@@ -2352,7 +2352,12 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   The preferred accounts (Claude and Antigravity Claude) come first while they stay within target, then the others by headroom, with the role's own order as the tie-break inside a 10-point band.
   Starts already placed in the same tick divide an account's headroom, so the starts of one tick spread across accounts in proportion to headroom.
   A role keeps its account for at least 60 minutes unless a hard rule fires on it, and after that switches only to a better tier or an account better by more than the band.
-  When only limit errors are known and every account has one, a new session starts on the first entry, as before the router; when a reading or a reservation rules out every account, the start waits for the next pass.
+  Reviews and builder starts wait when all eligible accounts are limited.
+  Status gives the reason and the earliest reset across those accounts.
+  A standing seat still starts on its first entry when only reported errors rule out every account, so the watch job can resume it after reset.
+  An idle review whose last answer is the provider's third-party quota warning releases its slot and retries the same request on another account, keeping its round and launch budget.
+  A second refusal on the same request ends the review and asks the builder to request it again.
+  The countdown starts at the warning and an unreadable countdown holds the account for one hour.
   Every start the router routes writes a `route:<role>` note to the event log, with the reason in plain words and the account it holds since when: the router's memory of each role's choice, so it survives a restart.
   The security seat (G6) never gets a Codex entry, whatever the table says: the OpenAI cyber filter blocks security reviews.
   An account is limited until the reset its sessions' usage-limit errors name, kept in `capacity.json` in the factory home until that reset passes.
@@ -2363,7 +2368,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   Automatic session replacement and resumption still require Paseo to report the session in error.
   The Gemini CLI reports API quota errors on a failed turn, and Devin's quota wording is still unknown.
   A session in `error` at its usage limit with its reset more than an hour away, in a role with another entry that has room, is replaced from its handover on that entry, with no `RECYCLE-OK` line to wait for, under the same guards as any replacement; a nearer reset is left to the watch's resume.
-  A builder that is idle on Antigravity (whose own limit text the factory cannot read) or closed while holding a claim or PR is replaced the same way when its account is at a known limit: one seen in an error or `capacity.json`, or a reading at 100% current use (the rule the router refuses an account by).
+  A builder that is idle on Antigravity or closed while holding a claim or PR is replaced the same way when its account is at a known limit: one seen in an error or `capacity.json`, or a reading at 100% current use (the rule the router refuses an account by).
   A closed one is replaced rather than woken there, but only past the same gates as any closed session (a wake still in its grace, a finished task, no work held); a closed one that cannot move (a near or past reset, no other entry with room) gets the ordinary closed handling, and one whose state changes before the start is left alone.
   When an open product pull request that names the replaced builder's task issue is owned by a session of another builder role, the successor's prompt names it and tells it to adopt that pull request (or ask the lead to hand it over with `--to`) instead of opening a second one (issue 505).
   A closed unarchived roster session (enabled in factory seat state) that still holds a live claim on an open issue, an open pull request, or a pending active Paseo heartbeat is revived in one tick under the same guards, transferring any open-issue claim to the new session: a valid `RECYCLE-OK` handover gets the usual replacement, and any other handover gets a fresh session that reads it with mid-task guidance.
