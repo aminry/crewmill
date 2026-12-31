@@ -14,6 +14,9 @@ export function outcomeRoute(
   held: Choice | null = null,
   liveProviders: Iterable<string> = [],
 ) {
+  // A second ranking pass could undo the builder's credit choice or veto
+  // the only fallback still open.
+  if (route.builderPolicyApplied) return route;
   const providers = new Map<string, number>();
   let starts = 0;
   const countStart = (provider: string) => {

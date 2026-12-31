@@ -89,6 +89,24 @@ Every section a project does not need has a [documented default](docs/reference/
 The factory reads it from the reviewed default branch, validates it on every start, and stops rather than guess when a required field is missing or any field is invalid.
 [Configure a project](docs/guides/project-file.md) walks through every part.
 
+### Choosing accounts for new builders
+
+Save `{"routingPolicy":{"builderRanking":"weeklyRemaining","bandPct":3,"builderFallbackOrder":["antigravity","claude"]}}` as `routing.json`.
+Run `crewmill config apply --file routing.json --reason 'Rank new builders by weekly credit'` for one project and check `crewmill config show` and `crewmill capacity`.
+The same fields go under `usage.routingPolicy` in the project file.
+By default builders use projected headroom (`projected`) and the ordered list is empty.
+
+`weeklyRemaining` chooses the largest unused percentage of the active weekly window, even above the projected target.
+A role keeps its eligible account within `bandPct` percentage points of the best (default 10), with route order breaking other ties.
+The route note shows remaining shares and names missing readings.
+Unreadable accounts and per-use Gemini CLI take route order after readable subscriptions and can still take a start.
+
+`builderFallbackOrder` tries each provider or account in order only after hard limits or exclusions rule out every unlisted choice.
+For example, `antigravity` covers both pools while `antigravity-claude` covers one.
+The existing `builderLastResort` group comes after ordinary accounts and before ordered fallbacks.
+Weekly ranking and an opened ordered fallback take precedence over outcome routing.
+These settings apply only to fresh builder starts.
+
 ## Documentation
 
 |                |                                                                                                                                                                                                                                                                                                       |

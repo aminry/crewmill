@@ -35,7 +35,7 @@
 // limit, takes a route.
 import type { FactoryState } from './fold.ts';
 import { isBuilderRole, seatOf, USAGE_POLICY } from './project.ts';
-import { KNOWN_ACCOUNTS } from './model-routes.ts';
+import { GEMINI_CLI, KNOWN_ACCOUNTS } from './model-routes.ts';
 import { routingSettings } from './project-operations.ts';
 import type { RoutingSettings } from './project-types.ts';
 import type { Draft } from './state.ts';
@@ -118,6 +118,8 @@ export interface Candidate {
   preferred: boolean;
   /** A builder's last resort: open only when every other account is ruled out by a hard rule. */
   lastResort: boolean;
+  fallbackIndex?: number;
+  remainingPct?: number;
   /** Starts this tick has already placed on the account. */
   planned: number;
   /** -1 end-of-window boost, 0 preferred, 1 other within target, 2 unknown, 3 over target. */
@@ -126,13 +128,61 @@ export interface Candidate {
   share: number;
 }
 
+function creditReason(
+  candidates: Candidate[],
+  weekly: boolean,
+  ordered: boolean,
+): string {
+  const mode = weekly ? 'weeklyRemaining' : 'projected';
+  const shares = candidates.map((one) => {
+    const remaining =
+      one.account === GEMINI_CLI
+        ? 'per use'
+        : one.remainingPct === undefined
+          ? 'unknown'
+          : pct(one.remainingPct);
+    const rule =
+      one.hard ??
+      (one.fallbackIndex !== undefined
+        ? 'fallback ' + (one.fallbackIndex + 1)
+        : '');
+    return one.account + ' ' + remaining + (rule ? ' (' + rule + ')' : '');
+  });
+  return (
+    mode +
+    (ordered ? ' ordered fallback' : '') +
+    ' weekly left: ' +
+    shares.join(', ')
+  );
+}
+
+function byRemaining(
+  open: Candidate[],
+  held: Choice | null,
+  bandPct: number,
+): Candidate {
+  const best = Math.max(...open.map((one) => one.remainingPct ?? -Infinity));
+  const current = open.find((one) => one.account === held?.account);
+  if (
+    current?.remainingPct !== undefined &&
+    best - current.remainingPct <= bandPct
+  )
+    return current;
+  return open.find((one) => one.remainingPct === best) ?? open[0]!;
+}
+
 export function openCandidates(candidates: Candidate[], builderStart: boolean) {
   const unruled = candidates.filter((one) => !one.hard);
+  const ordinary = unruled.filter((one) => one.fallbackIndex === undefined);
+  if (!ordinary.length && unruled.length) {
+    const first = Math.min(...unruled.map((one) => one.fallbackIndex!));
+    return unruled.filter((one) => one.fallbackIndex === first);
+  }
   // A builder's last resort opens only when a hard rule rules out every
   // other account (owner, 2026-12-22: Claude last for builders).
-  const allOpen = unruled.some((one) => !one.lastResort)
-    ? unruled.filter((one) => !one.lastResort)
-    : unruled;
+  const allOpen = ordinary.some((one) => !one.lastResort)
+    ? ordinary.filter((one) => !one.lastResort)
+    : ordinary;
   // For builders, prefer accounts within target so an over-target held choice
   // switches immediately when another account has room, but never hold a
   // builder back when every open account projects over target.
@@ -147,6 +197,7 @@ export type Route =
       account: string;
       /** False only when every entry is limited by errors alone: the first entry, as before the router. */
       room: boolean;
+      builderPolicyApplied?: boolean;
       /** The account the role held before, when this route switches away from it. */
       switchedFrom: string | null;
       /** Since when the role has held this account. */
@@ -353,6 +404,11 @@ export class Router {
       }
       const planned = this.planned.get(account) ?? { starts: 0, pct: 0 };
       const projection = this.projections.get(account);
+      const order = builderStart ? this.policy.builderFallbackOrder : undefined;
+      const fallbackIndex =
+        order?.findIndex(
+          (name) => name === account || name === entry.provider,
+        ) ?? -1;
       const reading = this.weekly(account);
       let basis: Basis = 'unknown';
       let used: number | null = null;
@@ -420,6 +476,10 @@ export class Router {
         over,
         preferred,
         lastResort,
+        ...(fallbackIndex >= 0 ? { fallbackIndex } : {}),
+        ...(builderStart && reading && account !== GEMINI_CLI
+          ? { remainingPct: 100 - reading.usedPct }
+          : {}),
         planned: planned.starts,
         tier:
           headroom === null ? 2 : over ? 3 : boosted ? -1 : preferred ? 0 : 1,
@@ -493,11 +553,17 @@ export class Router {
       placement,
     );
     if (!candidates.length) return null;
-    const open = openCandidates(candidates, builderStart);
+    const weekly =
+      builderStart && this.policy.builderRanking === 'weeklyRemaining';
+    const open = openCandidates(candidates, builderStart && !weekly);
     const { now } = this.input;
     const held = this.choice(role);
     if (!open.length) {
-      const reason = `no account has room: ${comparison(candidates, null)}`;
+      const detail =
+        weekly || candidates.some((one) => one.fallbackIndex !== undefined)
+          ? creditReason(candidates, weekly, false)
+          : comparison(candidates, null);
+      const reason = `no account has room: ${detail}`;
       if (
         builderStart ||
         margin > 0 ||
@@ -518,35 +584,45 @@ export class Router {
         candidates,
       };
     }
-    const top = this.best(open)!;
-    // The most headroom in the best tier: the band is measured from it, not
-    // from the account the role's order picked inside the band.
-    const most = Math.max(
-      ...open.filter((one) => one.tier === top.tier).map((one) => one.share),
-    );
-    const current = held && open.find((one) => one.account === held.account);
+    const ordered = open[0]?.fallbackIndex !== undefined;
+    const explicitChoice = weekly || ordered;
+    const top = weekly
+      ? byRemaining(open, held, this.policy.bandPct)
+      : this.best(open)!;
     let pick = top;
     let why: string;
-    if (current) {
-      const holds = Date.parse(held.since) + this.policy.dwellMinutes * 60_000;
-      if (current === top) why = whyBest(top, open, this.policy);
-      else if (holds > now.getTime()) {
-        pick = current;
-        why = `held since ${clock(held.since)} until at least ${clock(holds)}`;
-      } else if (
-        top.tier < current.tier ||
-        most - current.share > this.band(current)
-      )
-        why = `${whyBest(top, open, this.policy)}; switched from ${current.account}, ${current.tier === 3 ? 'over target' : `held since ${clock(held.since)}`}`;
-      else {
-        pick = current;
-        why = `held since ${clock(held.since)}: no account is better by more than ${this.policy.bandPct} points`;
-      }
+    if (explicitChoice) {
+      why = creditReason(candidates, weekly, ordered);
     } else {
-      why = whyBest(top, open, this.policy);
-      if (held) {
-        const was = candidates.find((one) => one.account === held.account);
-        why += `; switched from ${held.account}${was?.hard ? `, ${was.hard}` : ''}`;
+      // The most headroom in the best tier: the band is measured from it, not
+      // from the account the role's order picked inside the band.
+      const most = Math.max(
+        ...open.filter((one) => one.tier === top.tier).map((one) => one.share),
+      );
+      const current = held && open.find((one) => one.account === held.account);
+
+      if (current) {
+        const holds =
+          Date.parse(held.since) + this.policy.dwellMinutes * 60_000;
+        if (current === top) why = whyBest(top, open, this.policy);
+        else if (holds > now.getTime()) {
+          pick = current;
+          why = `held since ${clock(held.since)} until at least ${clock(holds)}`;
+        } else if (
+          top.tier < current.tier ||
+          most - current.share > this.band(current)
+        )
+          why = `${whyBest(top, open, this.policy)}; switched from ${current.account}, ${current.tier === 3 ? 'over target' : `held since ${clock(held.since)}`}`;
+        else {
+          pick = current;
+          why = `held since ${clock(held.since)}: no account is better by more than ${this.policy.bandPct} points`;
+        }
+      } else {
+        why = whyBest(top, open, this.policy);
+        if (held) {
+          const was = candidates.find((one) => one.account === held.account);
+          why += `; switched from ${held.account}${was?.hard ? `, ${was.hard}` : ''}`;
+        }
       }
     }
     return {
@@ -555,7 +631,8 @@ export class Router {
       room: true,
       switchedFrom: held && held.account !== pick.account ? held.account : null,
       since: held?.account === pick.account ? held.since : now.toISOString(),
-      reason: `${comparison(candidates, pick)} (${why})`,
+      ...(explicitChoice ? { builderPolicyApplied: true } : {}),
+      reason: explicitChoice ? why : `${comparison(candidates, pick)} (${why})`,
       candidates,
     };
   }
