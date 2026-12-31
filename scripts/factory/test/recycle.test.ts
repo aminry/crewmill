@@ -14,9 +14,11 @@ import {
   PRODUCT_REPO,
   ROLE_LABEL,
   PROJECT as PROJECT_CONFIG,
+  PROJECT_CONFIG as FULL_PROJECT_CONFIG,
   projectMarkerValue,
   TASK_PROJECT,
 } from '../project.ts';
+import { modelRoutes } from '../model-routes.ts';
 import { notifyRoutes, readJob } from '../watch-notify.ts';
 import { ok } from 'node:assert/strict';
 import {
@@ -41,7 +43,7 @@ import {
   type Entry,
   type Routes,
 } from '../capacity.ts';
-import { capacityLines, Router } from '../router.ts';
+import { capacityLines, routePolicy, Router } from '../router.ts';
 import { readProviders } from '../runtime-providers.ts';
 import {
   ALLOWED_MODES,
@@ -5755,7 +5757,7 @@ describe('the capacity router (issue 3403)', () => {
 
     test("each role's entries, in the owner's order", () => {
       expect(ROUTES).toEqual({
-        lead: [ANTIGRAVITY_OPUS, OPUS, ASTRA],
+        lead: [ANTIGRAVITY_OPUS, OPUS, ASTRA, NEON],
         reviewer: [OPUS, ANTIGRAVITY_OPUS, NEON, ASTRA],
         security: [OPUS, ANTIGRAVITY_OPUS, NEON],
         ...Object.fromEntries(SEATS.map(({ role }) => [role, BUILDER_ORDER])),
@@ -10381,25 +10383,27 @@ describe('daily desk replacement', () => {
     expect(mutating(t.calls)[0]).toContain('high');
   });
 
-  test.each([false, true])(
-    'honors the subscription reading for Claude and Codex (both exhausted: %s)',
-    (both) => {
+  test.each([
+    [['claude'], 'codex/gpt-6.2-astra'],
+    [['claude', 'codex'], 'antigravity/gemini-4-neon'],
+    [['claude', 'codex', 'antigravity-gemini'], null],
+  ] as const)(
+    'honors the subscription reading for fallback accounts %j',
+    (exhausted, expected) => {
       const t = stoppedDesk(300);
-      const readings = (both ? ['claude', 'codex'] : ['claude']).map(
-        (account) => ({
-          account,
-          window: '5-hour',
-          usedPct: 100,
-          observedAt: new Date(NOW).toISOString(),
-          resetsAt: t.reset.toISOString(),
-        }),
-      );
+      const readings = exhausted.map((account) => ({
+        account,
+        window: '5-hour',
+        usedPct: 100,
+        observedAt: new Date(NOW).toISOString(),
+        resetsAt: t.reset.toISOString(),
+      }));
       writeFileSync(
         join(t.paths.root, 'subscription-usage.json'),
         JSON.stringify({ readings }),
       );
-      expect(recycle(t.deps, t.state)).toBe(both ? 'idle' : 'done');
-      if (both) {
+      expect(recycle(t.deps, t.state)).toBe(expected ? 'done' : 'idle');
+      if (!expected) {
         expect(mutating(t.calls)).toEqual([]);
         expect(t.out.join(' ')).toContain(
           'no other entry of its role has room',
@@ -10411,10 +10415,252 @@ describe('daily desk replacement', () => {
           until: t.reset.toISOString(),
         });
       } else {
-        expect(mutating(t.calls)[0]).toContain('codex/gpt-6.2-astra');
+        expect(mutating(t.calls)[0]).toContain(expected);
       }
     },
   );
+
+  test('keeps Claude Opus in auto mode and usageLimit gating on default daily desk restarts', () => {
+    const t = desk({
+      provider: 'claude/claude-opus-5-6',
+      mode: 'auto',
+    });
+    delete t.deps.routes;
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const [run, archive] = mutating(t.calls);
+    expect(run).toContain('claude/claude-opus-5-6');
+    expect(run).toContain('auto');
+    expect(run).not.toContain('full-access');
+    expect(archive).toEqual(['paseo', 'archive', OLD]);
+    expect(readFileSync(join(t.paths.root, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${NEW} | Claude Opus 5.6 |`,
+    );
+
+    const gated = desk({
+      provider: 'claude/claude-opus-5-6',
+      mode: 'auto',
+    });
+    delete gated.deps.routes;
+    writeFileSync(
+      join(gated.paths.root, 'subscription-usage.json'),
+      JSON.stringify({
+        readings: [
+          {
+            account: 'claude',
+            window: '5-hour',
+            usedPct: 85,
+            observedAt: new Date(NOW).toISOString(),
+            resetsAt: new Date(Date.parse(NOW) + 300 * 60_000).toISOString(),
+          },
+        ],
+      }),
+    );
+    expect(recycle(gated.deps, gated.state)).toBe('idle');
+    expect(mutating(gated.calls)).toEqual([]);
+    expect(gated.out.join(' ')).toContain('the restart account has no room');
+  });
+
+  test('chooses neon on automatic lead recycling when modelRoutes puts neon first for the desk', () => {
+    expect(
+      ROUTES.lead!.map((entry) => `${entry.provider}/${entry.model}`),
+    ).toEqual([
+      'antigravity/claude-opus-5-5',
+      'claude/claude-opus-5-6',
+      'codex/gpt-6.2-astra',
+      'antigravity/gemini-4-neon',
+    ]);
+    const neonFirst = modelRoutes({
+      ...FULL_PROJECT_CONFIG,
+      task: {
+        ...FULL_PROJECT_CONFIG.task,
+        modelRoutes: { lead: ['neon', 'antigravity-opus', 'opus', 'astra'] },
+      },
+    });
+
+    const daily = desk({
+      provider: 'antigravity/gemini-4-neon',
+      mode: 'full-access',
+    });
+    daily.deps.routes = neonFirst;
+    daily.deps.deskRouteOverride = true;
+    expect(recycle(daily.deps, daily.state)).toBe('done');
+    const [dailyRun, dailyArchive] = mutating(daily.calls);
+    expect(dailyRun).toContain('antigravity/gemini-4-neon');
+    expect(dailyRun).toContain('full-access');
+    expect(dailyArchive).toEqual(['paseo', 'archive', OLD]);
+    expect(readFileSync(join(daily.paths.root, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${NEW} | Antigravity gemini-4-neon |`,
+    );
+    expect(current(daily.paths).subjects['route:lead']?.fields).toMatchObject({
+      account: 'antigravity-gemini',
+      entry: 'antigravity/gemini-4-neon',
+      started_role: 'lead',
+    });
+
+    // Production detection path: PROJECT_CONFIG.task.modelRoutes enables desk
+    // routing without injecting deskRouteOverride or deps.routes.
+    const savedModelRoutes = FULL_PROJECT_CONFIG.task.modelRoutes;
+    const mutableRoutes = ROUTES as Record<string, readonly Entry[]>;
+    const savedLeadRoutes = ROUTES.lead!;
+    try {
+      FULL_PROJECT_CONFIG.task.modelRoutes = {
+        lead: ['neon', 'antigravity-opus', 'opus', 'astra'],
+      };
+      mutableRoutes.lead = modelRoutes(FULL_PROJECT_CONFIG).lead!;
+      const fromConfig = desk({
+        provider: 'antigravity/gemini-4-neon',
+        mode: 'full-access',
+      });
+      delete fromConfig.deps.routes;
+      expect(recycle(fromConfig.deps, fromConfig.state)).toBe('done');
+      const [configRun, configArchive] = mutating(fromConfig.calls);
+      expect(configRun).toContain('antigravity/gemini-4-neon');
+      expect(configRun).toContain('full-access');
+      expect(configArchive).toEqual(['paseo', 'archive', OLD]);
+    } finally {
+      FULL_PROJECT_CONFIG.task.modelRoutes = savedModelRoutes;
+      mutableRoutes.lead = savedLeadRoutes;
+    }
+
+    const failover = stoppedDesk(300, {
+      provider: 'claude/claude-opus-5-6',
+      mode: 'auto',
+    });
+    failover.deps.routes = neonFirst;
+    expect(recycle(failover.deps, failover.state)).toBe('done');
+    const [failoverRun, failoverArchive] = mutating(failover.calls);
+    expect(failoverRun).toContain('antigravity/gemini-4-neon');
+    expect(failoverRun).toContain('full-access');
+    expect(failoverArchive).toEqual(['paseo', 'archive', OLD]);
+    expect(
+      current(failover.paths).subjects['agent:lead']?.fields.desk_limit,
+    ).toMatchObject({
+      movedTo: 'antigravity-gemini',
+    });
+
+    // With equal weekly usage readings, setting routingPolicy.preferred to
+    // include antigravity-gemini lets both daily restart and quota failover pick neon.
+    const weeklyReadings = [
+      'claude',
+      'antigravity-claude',
+      'codex',
+      'antigravity-gemini',
+    ].map((account) => ({
+      account,
+      window: 'weekly',
+      usedPct: 20,
+      observedAt: new Date(NOW).toISOString(),
+      resetsAt: new Date(Date.parse(NOW) + 4 * 24 * 60 * 60_000).toISOString(),
+    }));
+    const preferGemini = {
+      ...routePolicy(),
+      preferred: ['antigravity-gemini'],
+    };
+
+    const dailyWithReadings = desk({
+      provider: 'antigravity/gemini-4-neon',
+      mode: 'full-access',
+    });
+    dailyWithReadings.deps.routes = neonFirst;
+    dailyWithReadings.deps.deskRouteOverride = true;
+    dailyWithReadings.deps.routePolicy = preferGemini;
+    writeFileSync(
+      join(dailyWithReadings.paths.root, 'subscription-usage.json'),
+      JSON.stringify({ readings: weeklyReadings }),
+    );
+    expect(recycle(dailyWithReadings.deps, dailyWithReadings.state)).toBe(
+      'done',
+    );
+    expect(mutating(dailyWithReadings.calls)[0]).toContain(
+      'antigravity/gemini-4-neon',
+    );
+
+    const failoverWithReadings = stoppedDesk(300, {
+      provider: 'claude/claude-opus-5-6',
+      mode: 'auto',
+    });
+    failoverWithReadings.deps.routes = neonFirst;
+    failoverWithReadings.deps.routePolicy = preferGemini;
+    writeFileSync(
+      join(failoverWithReadings.paths.root, 'subscription-usage.json'),
+      JSON.stringify({ readings: weeklyReadings }),
+    );
+    expect(recycle(failoverWithReadings.deps, failoverWithReadings.state)).toBe(
+      'done',
+    );
+    expect(mutating(failoverWithReadings.calls)[0]).toContain(
+      'antigravity/gemini-4-neon',
+    );
+  });
+
+  test('waits without restarting an overridden desk when every route is unavailable, limited, or missing', () => {
+    const neonFirst = modelRoutes({
+      ...FULL_PROJECT_CONFIG,
+      task: {
+        ...FULL_PROJECT_CONFIG.task,
+        modelRoutes: { lead: ['neon', 'antigravity-opus', 'opus', 'astra'] },
+      },
+    });
+    const reset = new Date(Date.parse(NOW) + 300 * 60_000);
+    const allAccounts = [
+      'antigravity-gemini',
+      'antigravity-claude',
+      'claude',
+      'codex',
+    ];
+
+    // (a) Every account exhausted at 100% by usage readings -> picked.entry is null.
+    const exhausted = desk({
+      provider: 'antigravity/gemini-4-neon',
+      mode: 'full-access',
+    });
+    exhausted.deps.routes = neonFirst;
+    exhausted.deps.deskRouteOverride = true;
+    writeFileSync(
+      join(exhausted.paths.root, 'subscription-usage.json'),
+      JSON.stringify({
+        readings: allAccounts.map((account) => ({
+          account,
+          window: '5-hour',
+          usedPct: 100,
+          observedAt: new Date(NOW).toISOString(),
+          resetsAt: reset.toISOString(),
+        })),
+      }),
+    );
+    expect(recycle(exhausted.deps, exhausted.state)).toBe('idle');
+    expect(mutating(exhausted.calls)).toEqual([]);
+    expect(exhausted.out.join(' ')).toContain(
+      'the restart account is unavailable',
+    );
+
+    // (b) Every account limited by seen errors only -> picked.room is false.
+    const limited = desk({
+      provider: 'antigravity/gemini-4-neon',
+      mode: 'full-access',
+    });
+    limited.deps.routes = neonFirst;
+    limited.deps.deskRouteOverride = true;
+    limited.deps.seenLimits = () =>
+      allAccounts.map((account) => ({
+        account,
+        until: reset,
+        seen: new Date(NOW),
+        session: OLD,
+      }));
+    expect(recycle(limited.deps, limited.state)).toBe('idle');
+    expect(mutating(limited.calls)).toEqual([]);
+    expect(limited.out.join(' ')).toContain('the restart account has no room');
+
+    // (c) Missing desk route fails closed rather than falling back.
+    const missing = desk();
+    missing.deps.deskRouteOverride = true;
+    expect(recycle(missing.deps, missing.state)).toBe('idle');
+    expect(mutating(missing.calls)).toEqual([]);
+    expect(missing.out.join(' ')).toContain(
+      'the desk has no configured restart route',
+    );
+  });
 
   test.each([10, 30])(
     'leaves a %s-minute reset to watch and records it once',

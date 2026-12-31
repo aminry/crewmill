@@ -1323,6 +1323,7 @@ The request ignores failure summaries and asks again on missing or conflicting e
 The merge job judges approvals independently.
 
 The desk is eligible for one restart per UTC day after at least 30 minutes idle.
+By default the daily restart starts Claude Opus in `auto` mode; when a project overrides the desk role's `modelRoutes`, the daily restart picks from those routes through the headroom router and waits if none is available or has room.
 The recycle job leaves it in place during an active turn, an open ask the desk is handling, or a landing or deploy.
 Its successor reads the current part of the private `handover/lead.md` and starts with the status report and open owner decisions.
 Messages routed to the desk by the factory include owner decisions opened since its last turn.
@@ -2342,6 +2343,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   The lead and the retired release manager are never replaced.
   Each role starts on an entry of `ROUTES` in `recycle.ts` (the capacity router): an ordered list of provider, model, thinking and mode.
   The order is the owner's (2026-12-16): Claude models wherever possible, with other providers only as failover.
+  The desk: Antigravity `claude-opus-5-5`, then Claude `claude-opus-5-6`, then Codex `gpt-6.2-astra`, then Antigravity `gemini-4-neon`.
   Every builder: Claude `claude-opus-5-6` in `auto`, then Claude `claude-sonnet-5-6` in `auto`, then Codex `gpt-6.2-sol` in `auto-review`, then Antigravity `gemini-4-neon` in `full-access`.
   G5: Claude `claude-opus-5-6`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`, then Codex `gpt-6.2-astra`.
   G6: Claude `claude-opus-5-6`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`.

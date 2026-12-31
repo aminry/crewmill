@@ -22,7 +22,12 @@ vi.mock('../project.ts', async (load) => ({
 }));
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { factoryPaths } from '../log.ts';
-import { firstLeadPrompt, launchLead, readLeadLaunch } from '../lead-launch.ts';
+import {
+  firstLeadPrompt,
+  launchLead,
+  leadRoutes,
+  readLeadLaunch,
+} from '../lead-launch.ts';
 import { readRoster } from '../product.ts';
 import { PRODUCT, PROJECT, TASK_PROJECT } from '../project.ts';
 import { workspaceSpec } from '../recycle.ts';
@@ -499,7 +504,7 @@ describe('the lead step', () => {
     expect(await runSetup(t.deps, t.options({ planJson: true }))).toBe(0);
     const [step] = JSON.parse(t.out.join('\n')).steps;
     expect(step.detected.lines).toContain(
-      'lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-6, subscription ended at 2026-12-01T00:00:00Z), astra (codex/gpt-6.2-astra)',
+      'lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-6, subscription ended at 2026-12-01T00:00:00Z), astra (codex/gpt-6.2-astra), neon (antigravity/gemini-4-neon, no account)',
     );
     expect(step.questions).toEqual([
       expect.objectContaining({
@@ -866,7 +871,7 @@ describe('crewmill seat launch', () => {
     expect(
       launch(unused.runtime, ['launch', 'lead', '--model', 'sonnet']).out,
     ).toEqual([
-      'crewmill seat launch: the lead starts on one of its reviewed routes: antigravity-opus, opus, astra',
+      'crewmill seat launch: the lead starts on one of its reviewed routes: antigravity-opus, opus, astra, neon',
     ]);
     expect(
       launch(unused.runtime, ['launch', 'g5', '--model', 'opus']).out,
@@ -877,6 +882,98 @@ describe('crewmill seat launch', () => {
     });
     expect(fromLead.code).toBe(2);
     expect(unused.calls.starts).toEqual([]);
+  });
+
+  test('accepts neon for crewmill seat launch lead and crewmill setup --only lead while preserving the default order', async () => {
+    expect(leadRoutes()).toEqual(['antigravity-opus', 'opus', 'astra', 'neon']);
+
+    const providers = [
+      { provider: 'antigravity', available: true, error: null },
+    ];
+    const reads = paseoReads([], providers);
+    const run: Runner = (cmd, args, options) =>
+      args.join(' ') === 'provider models antigravity --json'
+        ? ok([{ id: 'claude-opus-5-5' }, { id: 'gemini-4-neon' }])
+        : reads(cmd, args, options);
+    const step = harness(
+      [createLeadStep({ factoryCli: CLI, exclusion: () => null })],
+      run,
+    );
+    expect(
+      await runSetup(
+        step.deps,
+        step.options({ planJson: true, answers: { 'lead.model': 'neon' } }),
+      ),
+    ).toBe(0);
+    const [leadStep] = JSON.parse(step.out.join('\n')).steps;
+    expect(leadStep.detected.lines).toContain(
+      'lead routes: antigravity-opus (antigravity/claude-opus-5-5), opus (claude/claude-opus-5-6, no account), astra (codex/gpt-6.2-astra, no account), neon (antigravity/gemini-4-neon)',
+    );
+    expect(leadStep.questions).toEqual([
+      expect.objectContaining({
+        id: 'lead.model',
+        options: [
+          {
+            value: 'antigravity-opus',
+            label:
+              'antigravity/claude-opus-5-5 (account antigravity-claude) - preset: antigravity-opus',
+          },
+          {
+            value: 'neon',
+            label:
+              'antigravity/gemini-4-neon (account antigravity-gemini) - preset: neon',
+          },
+        ],
+        suggestion: 'antigravity-opus',
+        open: false,
+      }),
+    ]);
+    expect(leadStep.changes).toContainEqual(
+      expect.objectContaining({
+        summary:
+          'start the lead session on antigravity/gemini-4-neon and seat it',
+        args: seatArgs('launch', 'lead', '--model', 'neon'),
+      }),
+    );
+
+    const { runtime, calls } = fakeRuntime([
+      [],
+      [],
+      [
+        {
+          ...session(STARTED, { team: PROJECT.team, role: 'lead', phase: '2' }),
+          provider: 'antigravity/gemini-4-neon',
+        },
+      ],
+    ]);
+    const home = testTempDir('seat-launch-neon-');
+    saveSeatState(home, []);
+    const out: string[] = [];
+    const code = launchLead(
+      {
+        paths: factoryPaths({ FACTORY_HOME: home }),
+        env: { FACTORY_SCRATCH: join(home, 'scratch') },
+        run: () => ok(),
+        out: (line) => out.push(line),
+        runtime,
+        checkout: home,
+        pause: () => {},
+        exclusion: () => null,
+      },
+      'neon',
+    );
+    expect(code, out.join('\n')).toBe(0);
+    expect(out).toEqual([
+      `started lead ${STARTED} on antigravity/gemini-4-neon in wks_0a1b`,
+      'assigned lead in the private factory roster',
+    ]);
+    expect(calls.starts[0]?.entry).toEqual({
+      provider: 'antigravity',
+      model: 'gemini-4-neon',
+      thinking: 'high',
+      mode: 'full-access',
+    });
+    expect(readRoster(rosterPath(home))?.lead).toBe(STARTED);
   });
 
   test('standalone catalogs omit hidden and malformed rows and report a missing CLI catalog', () => {

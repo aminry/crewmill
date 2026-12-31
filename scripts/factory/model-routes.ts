@@ -57,7 +57,7 @@ export type ModelRoute = keyof typeof MODEL_ENTRIES;
 function defaultRoutes(config: ProjectFile): Record<string, ModelRoute[]> {
   const { g5, g6 } = config.review.roles;
   return {
-    [config.task.desk]: ['antigravity-opus', 'opus', 'astra'],
+    [config.task.desk]: ['antigravity-opus', 'opus', 'astra', 'neon'],
     [g5.label]: ['opus', 'antigravity-opus', 'neon', 'astra'],
     [g6.label]: ['opus', 'antigravity-opus', 'neon'],
     ...Object.fromEntries(
