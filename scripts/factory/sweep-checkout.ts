@@ -5,6 +5,7 @@ import {
 } from './checkout-state.ts';
 import { createHash } from 'node:crypto';
 import { writePrivate } from './seat-state.ts';
+import { withLock } from './lock.ts';
 import {
   readFileSync,
   existsSync,
@@ -19,6 +20,7 @@ import { RATE_FLOOR } from './github-reads.ts';
 import { validRepository } from './scratch-git.ts';
 import { gitEnvironment } from './project-bootstrap.ts';
 import type { Runner } from './runner.ts';
+import type { ReviewClone } from './runner-review.ts';
 
 const sha = /^[a-f0-9]{40}$/;
 export const CHECKOUTS_PER_TICK = 96;
@@ -48,6 +50,9 @@ export class CommitProof {
   private readonly file?: string;
   private readonly receipts = new Map<string, Confirmation>();
   private readonly ids = new Map<string, string>();
+  private readonly received: Confirmation[] = [];
+  private resumeAfter = 0;
+  private nextPosition?: number;
   constructor(run: Runner, file?: string, time = Date.now()) {
     this.run = run;
     this.runAt = time;
@@ -62,7 +67,9 @@ export class CommitProof {
         stat.size > 8 * 1024 * 1024
       )
         return;
-      const { entries, digest } = JSON.parse(readFileSync(file, 'utf8'));
+      const { entries, digest, resumeAfter } = JSON.parse(
+        readFileSync(file, 'utf8'),
+      );
       if (
         !Array.isArray(entries) ||
         entries.length > 20_000 ||
@@ -89,6 +96,9 @@ export class CommitProof {
         this.ids.set(item.repository, item.id);
         this.receipts.set(item.id + ':' + item.oid, item);
       }
+      // This only changes request order. Never use a cursor as a receipt.
+      if (Number.isSafeInteger(resumeAfter) && resumeAfter > 0)
+        this.resumeAfter = resumeAfter;
     } catch {
       this.ids.clear();
       this.receipts.clear();
@@ -98,14 +108,34 @@ export class CommitProof {
   // Storing an answer is optional. Only a positive response with the
   // repository's immutable node ID and the complete commit hash goes here.
   persist() {
-    if (!this.file || !this.saved.size) return;
+    const file = this.file;
+    if (!file || (!this.received.length && this.nextPosition === undefined))
+      return;
     try {
-      const entries = [...this.receipts.values()]
-        .filter((row) => this.ids.get(row.repository) === row.id)
-        .slice(-20_000);
-      writePrivate(
-        this.file,
-        JSON.stringify({ entries, digest: checksum(entries) }),
+      // Immediate cleanup can overlap a sweep. Merge only this request's
+      // replies into the latest ledger without holding a lock across GitHub.
+      withLock(
+        file + '.lock',
+        () => {
+          const latest = new CommitProof(
+            this.run,
+            file,
+            Math.max(this.runAt, Date.now()),
+          );
+          for (const row of this.received) {
+            latest.ids.set(row.repository, row.id);
+            latest.receipts.set(row.id + ':' + row.oid, row);
+          }
+          const entries = [...latest.receipts.values()]
+            .filter((row) => latest.ids.get(row.repository) === row.id)
+            .slice(-20_000);
+          const resumeAfter = this.nextPosition ?? latest.resumeAfter;
+          writePrivate(
+            file,
+            JSON.stringify({ entries, digest: checksum(entries), resumeAfter }),
+          );
+        },
+        { timeoutMs: 250 },
       );
     } catch {
       // A read-only cache cannot turn an unknown commit into a saved one.
@@ -121,10 +151,39 @@ export class CommitProof {
       this.saved.add(key);
       return true;
     }
-    // A later pass starts with the first tip still missing a receipt.
     // Only retain the distinct misses this pass can actually ask about.
     if (this.pending.size < BATCH) this.pending.add(key);
     return false;
+  }
+
+  // Count positions, including hits and duplicates, so even identical private
+  // clones cannot keep a later folder out of every request. A changed listing
+  // can shift the start, but removal always checks every tip from the start.
+  resolveReviews(folders: readonly { clones?: ReviewClone[] }[]) {
+    const clones = folders.flatMap((folder) => folder.clones ?? []);
+    const start = this.resumeAfter;
+    const queue = (skip: number, end: number) => {
+      let position = 0;
+      for (const { repository, commits } of clones) {
+        if (position >= end) return;
+        for (
+          let i = Math.max(0, skip - position);
+          i < commits.length && position + i < end;
+          i++
+        ) {
+          this.check(repository, commits[i]!);
+          if (this.pending.size === BATCH) {
+            this.nextPosition = position + i + 1;
+            return;
+          }
+        }
+        position += commits.length;
+      }
+    };
+    queue(start, Infinity);
+    if (start && this.pending.size < BATCH) queue(0, start);
+    this.resolve();
+    this.persist();
   }
 
   // Resolve a missing verdict only for a recorded, archived session.
@@ -241,7 +300,7 @@ export class CommitProof {
           answer.nameWithOwner
         ) {
           this.ids.set(repository, answer.id);
-          this.receipts.set(answer.id + ':' + oid, {
+          this.received.push({
             repository,
             id: answer.id,
             oid,

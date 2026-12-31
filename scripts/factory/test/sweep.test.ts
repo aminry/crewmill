@@ -3917,6 +3917,101 @@ test('the shortlist keeps an oversized checkout without proposing a prefix', () 
   expect(reading.clones).toEqual([]);
 });
 
+test('overlapping cleanup passes retain both sets of positive receipts', () => {
+  const t = setup();
+  const file = join(t.home, 'scratch-sweep-commits.json');
+  const pass = (oid: string) => {
+    const proof = new CommitProof((_cmd, args) => {
+      const meter = { remaining: 4500, limit: 5000 };
+      const reply =
+        args[1] === 'rate_limit'
+          ? { resources: { core: meter, graphql: meter } }
+          : {
+              data: {
+                r0: {
+                  id: 'repo1',
+                  nameWithOwner: PRODUCT_REPO,
+                  object: { oid },
+                },
+              },
+            };
+      return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+    }, file);
+    proof.check(PRODUCT_REPO, oid);
+    proof.resolve();
+    return proof;
+  };
+  const first = pass('a'.repeat(40));
+  const second = pass('b'.repeat(40));
+  first.persist();
+  second.persist();
+  const next = new CommitProof(t.run, file);
+  expect(next.check(PRODUCT_REPO, 'a'.repeat(40))).toBe(true);
+  expect(next.check(PRODUCT_REPO, 'b'.repeat(40))).toBe(true);
+});
+
+test('a full batch of private tips cannot starve a later published review', () => {
+  const { t, rows, add } = reviewBacklog();
+  const first = add();
+  const meta = join(first, 'code', '.git');
+  mkdirSync(join(meta, 'objects'), { recursive: true });
+  const tips = Array.from({ length: 98 }, (_, i) =>
+    (i + 1).toString(16).padStart(40, '0'),
+  );
+  writeFileSync(join(meta, 'HEAD'), tips[0] + '\n');
+  writeFileSync(join(meta, 'index'), 'shortlist only');
+  writeFileSync(
+    join(meta, 'packed-refs'),
+    tips.map((oid, i) => oid + ' refs/heads/b' + i).join('\n'),
+  );
+  const url = 'https://github.com/' + PRODUCT_REPO + '.git';
+  writeFileSync(
+    join(meta, 'config'),
+    '[remote "origin"]\n url = ' + url + '\n',
+  );
+  const second = add();
+  const dir = join(second, 'code');
+  mkdirSync(dir);
+  const git = reviewGit(dir);
+  git('init', '-q', '-b', 'main');
+  git('remote', 'add', 'origin', url);
+  git('commit', '--allow-empty', '-qm', 'published');
+  const published = git('rev-parse', 'HEAD');
+  writeFileSync(join(t.home, 'review-sessions.json'), JSON.stringify(rows));
+  const batches: string[][] = [];
+  const run: Runner = (cmd, args, opts) => {
+    if (cmd !== 'gh') return t.run(cmd, args, opts);
+    const meter = { remaining: 4500, limit: 5000 };
+    if (args[1] === 'rate_limit')
+      return {
+        code: 0,
+        stdout: JSON.stringify({ resources: { core: meter, graphql: meter } }),
+        stderr: '',
+      };
+    const batch = [
+      ...args.at(-1)!.matchAll(/object\(oid:"([a-f0-9]{40})"\)/g),
+    ].map((m) => m[1]!);
+    batches.push(batch);
+    const data = Object.fromEntries(
+      batch.map((oid, i) => [
+        'r' + i,
+        { object: oid === published ? { oid } : null },
+      ]),
+    );
+    return { code: 0, stdout: JSON.stringify({ data }), stderr: '' };
+  };
+  for (let i = 0; i < 2; i++) {
+    t.world.now += HOUR;
+    afterReviewSetup(t.world.now, () => t.pass('on', { run }));
+    expect(existsSync(first)).toBe(true);
+  }
+  expect(batches).toHaveLength(2);
+  expect(batches[0]).toEqual(tips.slice(0, 96));
+  expect(batches[1]).toHaveLength(96);
+  expect(batches[1]?.slice(0, 3)).toEqual([...tips.slice(96), published]);
+  expect(existsSync(second)).toBe(false);
+});
+
 test('a large review needs every batch and a fresh matching Git inspection', () => {
   const { t, rows, add } = reviewBacklog();
   const folder = add();
