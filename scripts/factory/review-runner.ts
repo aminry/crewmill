@@ -72,6 +72,8 @@ import {
   type DispatchSource,
   type InstallationCapWait,
 } from './review-dispatch.ts';
+import { defaultContextDirs, type ContextDirs } from './context.ts';
+import { sessionCostReader, type SessionCostResult } from './tokens.ts';
 import {
   compactLoadedReviews,
   forkHead,
@@ -82,6 +84,7 @@ import {
   otherProjectPull,
   readReviews,
   requestTier,
+  REVIEW_COST_RETRY_MS,
   REVIEW_START_ATTEMPTS,
   REVIEW_START_GIVE_UP_MS,
   REVIEW_LABEL,
@@ -179,6 +182,8 @@ interface Deps {
   launchLockOptions?: LockOptions;
   /** How a delta review reads the change since the approved head; with git in the scratch root when absent. */
   ownDelta?: OwnDeltaReader;
+  /** Where Paseo's agent records and provider transcripts are; defaults to the installation's. */
+  dirs?: ContextDirs;
 }
 
 const TURN_GRACE = 15 * 60_000;
@@ -815,12 +820,56 @@ export function measuredReviewCost(
   return undefined;
 }
 
+const reviewUsageDirs = (deps: Pick<Deps, 'paths' | 'dirs'>): ContextDirs =>
+  deps.dirs ?? {
+    ...defaultContextDirs(),
+    standaloneHome: sharedRoot(deps.paths),
+  };
+
+/**
+ * Resolve a review session's cost: runtime-reported dollars first, then the
+ * session's local transcript, rollout, conversation database, or standalone
+ * record (needed for non-Claude Paseo providers and flushing/force-stopped
+ * turns where `inspect` reports 0 or omits usage).
+ */
+export function resolveReviewCost(
+  review: ReviewRequest,
+  detail: SessionDetail | undefined,
+  now: string,
+  readSessionCost: (id: string, createdMs?: number) => SessionCostResult,
+):
+  | { cost: NonNullable<ReviewRequest['cost']>; missing?: undefined }
+  | { cost?: undefined; missing: { reason: string; retryable: boolean } } {
+  const measured = detail ? measuredReviewCost(review, detail, now) : undefined;
+  if (measured) return { cost: measured };
+  if (!review.agent)
+    return { missing: { reason: 'no-agent', retryable: false } };
+  const createdMs = Date.parse(detail?.createdAt ?? review.startedAt ?? '');
+  const reading = readSessionCost(
+    review.agent,
+    Number.isFinite(createdMs) ? createdMs : undefined,
+  );
+  if (reading.status === 'ok')
+    return {
+      cost: {
+        amount: reading.amount,
+        at: now,
+        model: detail?.model ?? reading.model ?? 'unknown',
+        created:
+          detail?.createdAt ?? reading.created ?? review.startedAt ?? now,
+        ...(reading.estimated ? { estimated: true as const } : {}),
+      },
+    };
+  return { missing: { reason: reading.reason, retryable: reading.retryable } };
+}
+
 function retireReview(
   deps: Deps,
   review: ReviewRequest,
   agent: Agent | undefined,
   listed: Agent[],
   edit: EditReview,
+  readSessionCost: (id: string, createdMs?: number) => SessionCostResult,
 ) {
   if (review.archivedAt) return;
   const time = deps.now();
@@ -851,8 +900,10 @@ function retireReview(
     known = workspaces(runtime).find((one) => one.workspaceId === workspace);
     if (known && !reviewFolder(known, review, deps.scratch)) return;
   }
-  // A session the runtime no longer has needs no archive, and has no cost
-  // left to read.
+  const quotaRetry =
+    review.quotaStop && review.status === 'active' && !review.verdict;
+  // A session the runtime no longer has needs no archive, though its retained
+  // transcript on disk may still hold its cost.
   let inspected: SessionDetail | undefined;
   if (review.agent) {
     try {
@@ -861,6 +912,17 @@ function retireReview(
       if (!sessionNotFound(error) || agent) throw error;
     }
   }
+  const deferForCost = () => {
+    if (!review.costRetrySince) {
+      edit(review, (current, save) => {
+        if (current.cost || current.costRetrySince || current.archivedAt)
+          return;
+        current.costRetrySince = now;
+        save();
+      });
+    }
+  };
+  let costMissing: string | undefined;
   if (review.agent && inspected) {
     if (
       inspected.id !== review.agent ||
@@ -868,22 +930,76 @@ function retireReview(
     )
       return;
     if (!inspected.archived && !agent) return;
-    const cost = measuredReviewCost(review, inspected, now);
-    if (!review.cost && cost) {
+    const withinRetry =
+      review.status === 'finished' &&
+      (!review.costRetrySince ||
+        time.getTime() - Date.parse(review.costRetrySince) <
+          REVIEW_COST_RETRY_MS);
+    const measured =
+      !review.cost && !quotaRetry
+        ? measuredReviewCost(review, inspected, now)
+        : undefined;
+    let archived = inspected.archived;
+    // When force-stopping a still-running finished review without a runtime
+    // cost yet, archive first and read the transcript/final cost on the next
+    // pass so in-flight work is not cut short by a partial reading.
+    if (force && !archived && !review.cost && !measured && !quotaRetry) {
+      if (!written(() => runtime.archive(review.agent!, { force: true })))
+        return;
+      archived = true;
+      if (review.status === 'finished' && withinRetry) {
+        deferForCost();
+        return;
+      }
+    }
+    const resolved =
+      !review.cost && !quotaRetry
+        ? measured
+          ? { cost: measured, missing: undefined }
+          : resolveReviewCost(review, inspected, now, readSessionCost)
+        : undefined;
+    if (resolved?.cost) {
       edit(review, (current, save) => {
         if (current.cost) return;
-        current.cost = cost;
+        current.cost = resolved.cost;
+        delete current.costRetrySince;
+        delete current.costMissing;
         save();
       });
+    } else if (resolved?.missing && review.status === 'finished') {
+      costMissing = resolved.missing.reason;
     }
-    if (
-      !inspected.archived &&
-      !written(() => runtime.archive(review.agent!, { force }))
-    )
+    if (!archived && !written(() => runtime.archive(review.agent!, { force })))
       return;
+    // The session is now archived and out of installation session caps; defer
+    // only workspace archive and archivedAt within the bounded retry window
+    // while a flushing transcript or finishing turn settles.
+    if (
+      !review.cost &&
+      review.status === 'finished' &&
+      resolved?.missing?.retryable &&
+      withinRetry
+    ) {
+      deferForCost();
+      return;
+    }
+  } else if (review.agent && !inspected && !review.cost && !quotaRetry) {
+    const resolved = resolveReviewCost(review, undefined, now, readSessionCost);
+    if (resolved.cost) {
+      edit(review, (current, save) => {
+        if (current.cost) return;
+        current.cost = resolved.cost;
+        delete current.costRetrySince;
+        delete current.costMissing;
+        save();
+      });
+    } else if (review.status === 'finished') {
+      costMissing = resolved.missing.reason;
+    }
   }
   if (known && !written(() => runtime.workspace.archive(known.workspaceId)))
     return;
+  let loggedMissing: string | undefined;
   edit(review, (current, save) => {
     if (current.archivedAt) return;
     // A quota refusal did no review work. Archive first, then release the
@@ -899,12 +1015,25 @@ function retireReview(
       delete current.host;
       delete current.settledAt;
       delete current.cost;
+      delete current.costRetrySince;
+      delete current.costMissing;
       delete current.round;
       delete current.publicTextRefusedAt;
       delete current.rewordAskedAt;
-    } else current.archivedAt = now;
+    } else {
+      delete current.costRetrySince;
+      if (!current.cost && costMissing) {
+        current.costMissing = costMissing;
+        loggedMissing = costMissing;
+      }
+      current.archivedAt = now;
+    }
     save();
   });
+  if (loggedMissing)
+    deps.out(
+      `REVIEW: archived ${review.reviewer} ${reviewTarget(review)} without cost (${loggedMissing})`,
+    );
 }
 
 function recordReviewStop(deps: Deps, stop: SeenLimit) {
@@ -1110,6 +1239,12 @@ export function tickReviews(deps: Deps) {
       ),
     );
   const retired: ReviewRequest[] = [];
+  let costReader: ReturnType<typeof sessionCostReader> | undefined;
+  const readSessionCost = (id: string, createdMs?: number) =>
+    (costReader ??= sessionCostReader(
+      reviewUsageDirs(deps),
+      TASK_PROJECT.team,
+    ))(id, createdMs);
 
   let entered = false;
   const dispatchPass = () => {
@@ -1327,7 +1462,14 @@ export function tickReviews(deps: Deps) {
                     deps.out(
                       `REVIEW ACTION: ${review.reviewer} ${reviewTarget(review)} hit quota again after its free retry; request it again`,
                     );
-                  retireReview(deps, review, agent, listed, editReview);
+                  retireReview(
+                    deps,
+                    review,
+                    agent,
+                    listed,
+                    editReview,
+                    readSessionCost,
+                  );
                   if (id && (!review.agent || review.archivedAt))
                     retiredAgents.add(id);
                   if (review.archivedAt) retired.push(review);
@@ -1473,7 +1615,14 @@ export function tickReviews(deps: Deps) {
                 }
               }
               if (retire) {
-                retireReview(deps, review, agent, listed, editReview);
+                retireReview(
+                  deps,
+                  review,
+                  agent,
+                  listed,
+                  editReview,
+                  readSessionCost,
+                );
                 if (review.archivedAt) retired.push(review);
                 if (review.archivedAt && review.agent)
                   retiredAgents.add(review.agent);

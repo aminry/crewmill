@@ -1,7 +1,8 @@
 import { join } from 'node:path';
 import { withLock } from './lock.ts';
-import { refuseRealFactoryHome, type Paths } from './log.ts';
-import { FACTORY, PRODUCT_REPO } from './project.ts';
+import { defaultContextDirs, type ContextDirs } from './context.ts';
+import { refuseRealFactoryHome, sharedRoot, type Paths } from './log.ts';
+import { FACTORY, PRODUCT_REPO, TASK_PROJECT } from './project.ts';
 import { repositoryState, repositoryName } from './repository-name.ts';
 import {
   REVIEW_LOCK_WAIT,
@@ -10,7 +11,8 @@ import {
   reviewTarget,
   type ReviewRequest,
 } from './review-request.ts';
-import { reviewOccupant, measuredReviewCost } from './review-runner.ts';
+import { reviewOccupant, resolveReviewCost } from './review-runner.ts';
+import { sessionCostReader } from './tokens.ts';
 import {
   hostOf,
   type AgentRuntime,
@@ -98,6 +100,10 @@ export function retireReviewSession(
   paths: Paths,
   id: string,
   runtime: Pick<AgentRuntime, 'list' | 'inspect' | 'archive'>,
+  dirs: ContextDirs = {
+    ...defaultContextDirs(),
+    standaloneHome: sharedRoot(paths),
+  },
 ) {
   refuseRealFactoryHome(paths.root);
   // Serialize with dispatch and other retirements, but keep runtime calls
@@ -134,10 +140,18 @@ export function retireReviewSession(
         runtime.archive(id, { keepWorkspace: true });
       }
       const now = stamp();
+      const resolved = row.cost
+        ? undefined
+        : resolveReviewCost(
+            row,
+            detail,
+            now,
+            sessionCostReader(dirs, TASK_PROJECT.team),
+          );
       withStoredReviews(paths, (rows, write) => {
         const current = selected(paths, rows, id);
         if (current.id !== row.id) throw new Error('Review session changed');
-        current.cost ??= measuredReviewCost(current, detail, now);
+        if (!current.cost && resolved?.cost) current.cost = resolved.cost;
         current.archivedAt = now;
         write(rows);
       });

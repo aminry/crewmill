@@ -11,6 +11,7 @@ import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { ensureRoot, refuseRealFactoryHome, type Paths } from './log.ts';
 import {
   appendReviewArchive,
+  backfillReviewArchive,
   readArchiveSlice,
   reviewArchiveFiles,
   type ReviewHistoryScope,
@@ -99,6 +100,9 @@ export type { ReviewHistoryScope } from './review-archive.ts';
 export const REVIEW_COMPACT_AFTER_MS = 24 * 60 * 60_000;
 export const MAX_REVIEWS_PER_ROLE = DEFAULT_MAX_REVIEWS_PER_ROLE;
 export const REVIEW_VERDICT_GRACE = 2 * 60_000;
+/** Bounded window to retry reading a finished review's cost before archiving without it. */
+export const REVIEW_COST_RETRY_MS = 2 * 60_000;
+const COST_MISSING_REASON = /^[a-z0-9-]{1,64}$/;
 const MAX_REREVIEW_REASON_BYTES = 500;
 
 function validRereviewReason(reason: unknown): reason is string {
@@ -198,12 +202,23 @@ export interface ReviewRequest extends ReviewTarget {
   publicTextRefusedAt?: string;
   /** When the factory asked the session, once, to reword a refused verdict. */
   rewordAskedAt?: string;
+  /** Since when retirement deferred archiving a finished review while waiting for cost/transcript flush. */
+  costRetrySince?: string;
+  /** Diagnostic reason recorded when a finished review retired without a readable cost. */
+  costMissing?: string;
   verdict?: {
     word: 'APPROVE' | 'CHANGES' | 'WITHDRAWN';
     id?: number;
     findings?: Findings;
   };
-  cost?: { amount: number; model: string; at: string; created: string };
+  cost?: {
+    amount: number;
+    model: string;
+    at: string;
+    created: string;
+    /** True when priced from local transcripts at list price rather than runtime-reported dollars. */
+    estimated?: true;
+  };
 }
 
 /**
@@ -392,11 +407,23 @@ export function parseReviewRow(raw: unknown): ReviewRequest | undefined {
     !SHA.test(row.head) ||
     typeof row.requestedAt !== 'string' ||
     !Number.isFinite(Date.parse(row.requestedAt)) ||
-    [row.retryAt, row.settledAt, row.troubleLoggedAt, row.failingSince].some(
+    [
+      row.retryAt,
+      row.settledAt,
+      row.troubleLoggedAt,
+      row.failingSince,
+      row.costRetrySince,
+    ].some(
       (time) =>
         time !== undefined &&
         (typeof time !== 'string' || !Number.isFinite(Date.parse(time))),
     ) ||
+    (row.costMissing !== undefined &&
+      (typeof row.costMissing !== 'string' ||
+        !COST_MISSING_REASON.test(row.costMissing))) ||
+    (row.cost !== undefined &&
+      row.cost.estimated !== undefined &&
+      row.cost.estimated !== true) ||
     !Number.isSafeInteger(row.attempts) ||
     row.attempts < 0 ||
     (row.startFailures !== undefined &&
@@ -643,6 +670,47 @@ export function compactReviews(
     paths,
     (rows, save) => compactLoadedReviews(paths, rows, save, now, olderThanMs),
     options.lockOptions,
+  );
+}
+
+/**
+ * Backfill missing `cost` fields onto live and archived review rows under
+ * `review-sessions.lock`, clearing any `costMissing` or `costRetrySince`
+ * markers. Returns the number of distinct review rows updated.
+ */
+export function backfillReviewCosts(
+  paths: Paths,
+  updates: ReadonlyMap<string, NonNullable<ReviewRequest['cost']>>,
+  scope: ReviewHistoryScope = {},
+  options: LockOptions = {},
+): number {
+  if (!updates.size) return 0;
+  return withStoredReviews(
+    paths,
+    (saved, write) => {
+      const updated = new Set<string>();
+      let liveChanged = false;
+      for (const row of saved) {
+        if (row.cost) continue;
+        const cost = updates.get(row.id);
+        if (!cost) continue;
+        row.cost = cost;
+        delete row.costMissing;
+        delete row.costRetrySince;
+        liveChanged = true;
+        updated.add(row.id);
+      }
+      if (liveChanged) write(saved);
+      const archived = backfillReviewArchive(
+        paths.root,
+        updates,
+        scope,
+        (path) => refuseRealFactoryHome(path),
+      );
+      for (const id of archived) updated.add(id);
+      return updated.size;
+    },
+    options,
   );
 }
 
