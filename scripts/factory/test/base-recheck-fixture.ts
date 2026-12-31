@@ -42,10 +42,16 @@ export function baseHistory(firstAt: string) {
     unreadableFiles: new Set<string>(),
     failedPage: 0,
     common: '',
+    headCommon: '',
+    unreadableHeadCompare: false,
     checkoutHead: '',
     checkoutBase: '',
     unreadableLog: false,
     merge: 'a'.repeat(40),
+    jobMerges: new Map<
+      number,
+      { merge: string; base: string; head?: string; pull?: number }
+    >(),
 
     reads: 0,
   };
@@ -86,14 +92,29 @@ export function baseHistory(firstAt: string) {
     if (
       endpoint?.startsWith(`${repo}/actions/jobs/`) &&
       endpoint.endsWith('/logs')
-    )
+    ) {
+      const jobId = Number(endpoint.split('/').at(-2));
+      const custom = world.jobMerges.get(jobId);
+      const merge = custom?.merge ?? world.merge;
+      const pullNumber = custom?.pull ?? jobId;
       return world.unreadableLog
         ? failed
         : {
             code: 0,
             stderr: '',
-            stdout: `2026-12-12T08:00:00Z * [new ref]   ${world.merge} -> pull/${Number(endpoint.split('/').at(-2))}/merge`,
+            stdout: `2026-12-12T08:00:00Z * [new ref]   ${merge} -> pull/${pullNumber}/merge`,
           };
+    }
+    for (const custom of world.jobMerges.values()) {
+      if (endpoint === `${repo}/git/commits/${custom.merge}`)
+        return ok({
+          sha: custom.merge,
+          parents: [
+            { sha: custom.base },
+            { sha: custom.head ?? world.checkoutHead },
+          ],
+        });
+    }
     if (endpoint === `${repo}/git/commits/${world.merge}`)
       return ok({
         sha: world.merge,
@@ -102,10 +123,22 @@ export function baseHistory(firstAt: string) {
           { sha: world.checkoutHead },
         ],
       });
-    if (endpoint?.startsWith(`${repo}/compare/`))
+    if (endpoint?.startsWith(`${repo}/compare/`)) {
+      const target = endpoint
+        .slice(`${repo}/compare/`.length)
+        .split('?')[0]
+        ?.split('...')[1];
+      const baseMatch =
+        target === (world.checkoutBase || commits[0]!.sha) ||
+        commits.some(({ sha }) => sha === target) ||
+        [...world.jobMerges.values()].some(({ base }) => base === target);
+      if (!baseMatch && world.unreadableHeadCompare) return failed;
       return ok({
-        merge_base_commit: { sha: world.common || commits[0]!.sha },
+        merge_base_commit: {
+          sha: (baseMatch ? world.common : world.headCommon) || commits[0]!.sha,
+        },
       });
+    }
     const one = commits.find(
       ({ sha }) => endpoint?.split('?')[0] === `${repo}/commits/${sha}`,
     );

@@ -378,6 +378,28 @@ interface MergeCommit {
   parents: { sha: string }[];
 }
 
+/** Whether `commit` descends from `ancestor` on GitHub (`compare/ancestor...commit`). */
+function containsCommit(run: Runner, commit: string, ancestor: string) {
+  if (!SHA.test(commit) || !SHA.test(ancestor)) return null;
+  if (commit === ancestor) return true;
+  try {
+    const comparison = json<{
+      merge_base_commit?: { sha: string };
+    }>(run, 'gh', [
+      'api',
+      repoPath(`compare/${ancestor}...${commit}?per_page=1`),
+    ]);
+    if (
+      !comparison.merge_base_commit ||
+      !SHA.test(comparison.merge_base_commit.sha)
+    )
+      return null;
+    return comparison.merge_base_commit.sha === ancestor;
+  } catch {
+    return null;
+  }
+}
+
 /** An Actions head SHA identifies the branch, so verify both checkout parents. */
 export function includesLanding(
   run: Runner,
@@ -400,16 +422,7 @@ export function includesLanding(
       !SHA.test(base)
     )
       return null;
-    if (base === landing) return true;
-    const comparison = json<{
-      merge_base_commit?: { sha: string };
-    }>(run, 'gh', ['api', repoPath(`compare/${landing}...${base}?per_page=1`)]);
-    if (
-      !comparison.merge_base_commit ||
-      !SHA.test(comparison.merge_base_commit.sha)
-    )
-      return null;
-    return comparison.merge_base_commit.sha === landing;
+    return containsCommit(run, base, landing);
   } catch {
     return null;
   }
@@ -437,17 +450,28 @@ function evidence(
 // The first response after a write can still list the run from before it.
 // Keep the highest run and attempt seen across both the reopen and the label.
 function labelCutoff(previous: Asked | undefined, checks: PreQueueChecks) {
+  const latestRun = checks.latestRunId ?? checks.runId;
+  const latestAttempt =
+    checks.latestRunId !== undefined
+      ? (checks.latestAttempt ?? 1)
+      : checks.attempt;
   const run = Math.max(
     previous?.run ?? 0,
     previous?.staleRun ?? 0,
     checks.runId,
+    latestRun,
   );
   const attempt = Math.max(
     run === previous?.run ? (previous.attempt ?? 1) : 1,
     run === checks.runId ? checks.attempt : 1,
+    run === latestRun ? latestAttempt : 1,
   );
   return { run, attempt };
 }
+
+const isNewerRun = (asked: Asked, checks: PreQueueChecks) =>
+  checks.runId > (asked.run ?? 0) ||
+  (checks.runId === asked.run && checks.attempt > (asked.attempt ?? 1));
 
 export function recheckHold(
   deps: RecheckDeps,
@@ -483,12 +507,28 @@ export function recheckHold(
     verified.commit === moved.commit &&
     verified.run === checks?.runId &&
     verified.attempt === checks?.attempt;
+  const latestRun = checks?.latestRunId ?? checks?.runId ?? 0;
+  const newerThanAsk = Boolean(checks && asked && isNewerRun(asked, checks));
+  // An active ask already rejected runs up to asked.run. While a newer run on
+  // the head is incomplete, only a newer complete run (or a head that itself
+  // descends from the moving landing) can satisfy the hold.
+  const supersededByAsk =
+    Boolean(asked) &&
+    Boolean(checks) &&
+    checks!.runId !== latestRun &&
+    !newerThanAsk;
   const proof =
     !checks?.completeRun || checks.running
       ? { reason: 'waiting for required jobs' }
-      : cached
-        ? { reason: null }
-        : evidence(deps.run, pull, checks, moved.commit);
+      : !asked && checks.result === 'red'
+        ? { reason: 'waiting for required jobs' }
+        : cached && !supersededByAsk
+          ? { reason: null }
+          : containsCommit(deps.run, pull.head, moved.commit) === true
+            ? { reason: null }
+            : supersededByAsk
+              ? { reason: 'waiting for required jobs' }
+              : evidence(deps.run, pull, checks, moved.commit);
   if (checks && !proof.reason && checks.result === 'green' && !asked?.refresh) {
     if (!deps.write || (cached && !asked && !state.failures?.[pull.number]))
       return null;
@@ -535,11 +575,7 @@ export function recheckHold(
         : undefined;
     if (active) {
       const message = `${PRODUCT.repo}${subject} held after landing ${moved.commit}`;
-      const newer =
-        checks &&
-        (checks.runId > (active.run ?? 0) ||
-          (checks.runId === active.run &&
-            checks.attempt > (active.attempt ?? 1)));
+      const newer = Boolean(checks && isNewerRun(active, checks));
       const holdReason = active.conflict
         ? 'test merge conflicts with the base'
         : active.refresh
