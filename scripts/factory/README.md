@@ -206,8 +206,8 @@ A pull request whose base changed after its head was made or after its first G5 
 In a project with `checks.request.sourcePaths` ([Check again after a landing moves source files](../../docs/guides/project-file.md#check-again-after-a-landing-moves-source-files)), an approved head needs passing checks on a test merge that contains the newest landing that deleted or renamed away a matching file (`base-recheck.ts`).
 It needs `kind: label`: the loader refuses `sourcePaths` on a dispatch request, whose run tests the branch head and which the pre-queue read does not see.
 Each auto-queue pass reads the base's head ref on GitHub (one request) and, when it moved, its commit list and the files of each first-parent landing since the last pass (`base-recheck.json`, whose first pass records the base only); `crewmill queue` and `crewmill requeue` read the same way.
-Both queue paths read the deciding run's checkout log, verify that the merge's second parent is this head and require the landing to equal or precede its first parent in Git history.
-All required jobs must pass in the same attempt of the newest run.
+Both queue paths check whether the head already descends from the landing on GitHub or whether the deciding complete run's checkout log proves a test merge whose second parent is this head and whose first parent equals or descends from the landing.
+All required jobs must pass in the same attempt of a complete run; a newer partial run on the same head that skipped required jobs does not hide an already-proven complete pass and never counts as proof against a pre-landing pass.
 An early pass on the right merge counts.
 After two minutes to let the merge settle, a head missing proof gets the same label request as `crewmill-task request-checks`, under `base-recheck.lock`.
 If the new run checked out a stale merge, the workflow refresh worker uses its guarded close and reopen once for that attempt.

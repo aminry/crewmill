@@ -114,6 +114,22 @@ function fixture(draft = false) {
     committed: '2026-12-12T07:00:00Z',
     /** GitHub refuses label writes. */
     labelFails: false,
+    /** Explicit workflow runs and their jobs, when a test needs distinct per-run job IDs. */
+    customRuns: undefined as
+      | {
+          id: number;
+          attempt?: number;
+          created_at: string;
+          status?: string;
+          conclusion: string | null;
+          jobs: {
+            id?: number;
+            name: string;
+            status: string;
+            conclusion: string | null;
+          }[];
+        }[]
+      | undefined,
   };
   const run = vi.fn<Runner>((command, args, options) => {
     expect(command).toBe('gh');
@@ -217,6 +233,22 @@ function fixture(draft = false) {
       );
       if (world.missingDraftChecks)
         return ok({ total_count: 0, workflow_runs: [] });
+      if (world.customRuns) {
+        const runs = world.customRuns.map((entry) => ({
+          id: entry.id,
+          run_attempt: entry.attempt ?? 1,
+          path: '.github/workflows/draft-checks.yml',
+          created_at: entry.created_at,
+          event: 'pull_request',
+          head_sha: world.workflowHead ?? pull.head.sha,
+          head_branch: pull.head.ref,
+          head_repository: { full_name: PRODUCT.repo },
+          pull_requests: [{ number }],
+          status: entry.status ?? 'completed',
+          conclusion: entry.conclusion,
+        }));
+        return ok({ total_count: runs.length, workflow_runs: runs });
+      }
       const latest = {
         id: runId + world.runOffset,
         run_attempt: world.attempt,
@@ -255,6 +287,15 @@ function fixture(draft = false) {
           { ...latest, id: runId + 1, conclusion: 'skipped' },
         );
       return ok({ total_count: runs.length, workflow_runs: runs });
+    }
+    if (world.customRuns) {
+      const match = world.customRuns.find(
+        (entry) =>
+          endpoint ===
+          `${repo}/actions/runs/${entry.id}/attempts/${entry.attempt ?? 1}/jobs?per_page=100`,
+      );
+      if (match)
+        return ok({ total_count: match.jobs.length, jobs: match.jobs });
     }
     const earlierRun =
       endpoint ===
@@ -2443,6 +2484,568 @@ describe('a landing that deletes or renames source files', () => {
     history.world.checkoutBase = history.head();
     world.runStarted = '2026-12-12T08:05:00Z';
     expect(queue()).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
+  test.each([
+    'pre-queue skipped',
+    'requested skipped',
+    'requested omitted',
+    'workflow skipped',
+  ] as const)(
+    'a complete passing run on the new base followed by a newer partial run (%s) admits without re-labelling',
+    (partialKind) => {
+      const { world, history, queue } = recheck();
+      const landed = history.land(landedAt, moveCart);
+      const configured =
+        partialKind === 'requested skipped' ||
+        partialKind === 'requested omitted'
+          ? { ...settings, checks: ['Requested suite'] }
+          : settings;
+      const completeJobId = 9001;
+      const partialJobId = 9002;
+      history.world.jobMerges.set(completeJobId, {
+        merge: '1'.repeat(40),
+        base: landed,
+        pull: 3942,
+      });
+      // Give the newer partial run a stale merge to prove admission uses the
+      // earlier complete run's checkout receipt, not the partial run's.
+      history.world.jobMerges.set(partialJobId, {
+        merge: '2'.repeat(40),
+        base: '0'.repeat(40),
+        pull: 3942,
+      });
+      const partialJobs =
+        partialKind === 'pre-queue skipped'
+          ? [
+              {
+                id: partialJobId,
+                name: 'Draft checks',
+                status: 'completed',
+                conclusion: 'success',
+              },
+              {
+                name: 'Draft criterion coverage',
+                status: 'completed',
+                conclusion: 'success',
+              },
+              {
+                name: 'Pre-queue checks',
+                status: 'completed',
+                conclusion: 'skipped',
+              },
+            ]
+          : partialKind === 'requested skipped'
+            ? [
+                {
+                  id: partialJobId,
+                  name: 'Draft checks',
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+                {
+                  name: 'Draft criterion coverage',
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+                {
+                  name: 'Pre-queue checks',
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+                {
+                  name: 'Requested suite',
+                  status: 'completed',
+                  conclusion: 'skipped',
+                },
+              ]
+            : partialKind === 'requested omitted'
+              ? [
+                  {
+                    id: partialJobId,
+                    name: 'Draft checks',
+                    status: 'completed',
+                    conclusion: 'success',
+                  },
+                  {
+                    name: 'Draft criterion coverage',
+                    status: 'completed',
+                    conclusion: 'success',
+                  },
+                  {
+                    name: 'Pre-queue checks',
+                    status: 'completed',
+                    conclusion: 'success',
+                  },
+                ]
+              : [];
+      world.customRuns = [
+        {
+          id: 48948865710,
+          created_at: '2026-12-12T08:05:30Z',
+          conclusion:
+            partialKind === 'workflow skipped' ? 'skipped' : 'success',
+          jobs: partialJobs,
+        },
+        {
+          id: 48948865705,
+          created_at: '2026-12-12T08:05:00Z',
+          conclusion: 'success',
+          jobs: [
+            ...(configured.checks?.includes('Requested suite')
+              ? [
+                  {
+                    name: 'Requested suite',
+                    status: 'completed',
+                    conclusion: 'success',
+                  },
+                ]
+              : []),
+            {
+              id: completeJobId,
+              name: 'Draft checks',
+              status: 'completed',
+              conclusion: 'success',
+            },
+            {
+              name: 'Draft criterion coverage',
+              status: 'completed',
+              conclusion: 'success',
+            },
+            {
+              name: 'Pre-queue checks',
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ],
+        },
+      ];
+      expect(queue(at, configured)).toBe(true);
+      expect(world.writes).toEqual(['@mergifyio queue']);
+    },
+  );
+
+  test('a complete passing run after an ask still admits when a newer partial run follows it', () => {
+    const { world, history, queue, asked } = recheck();
+    const oldBase = history.head();
+    const landed = history.land(landedAt, moveCart);
+    history.world.jobMerges.set(9101, {
+      merge: '1'.repeat(40),
+      base: oldBase,
+      pull: 3942,
+    });
+    history.world.jobMerges.set(9102, {
+      merge: '2'.repeat(40),
+      base: landed,
+      pull: 3942,
+    });
+    world.customRuns = [
+      {
+        id: 48948865705,
+        created_at: '2026-12-12T08:00:00Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9101,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+        ],
+      },
+    ];
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual([labelled]);
+
+    // The recheck run passed on the landed base, then a body edit triggered a
+    // partial run on the same head before the next auto-queue pass.
+    world.customRuns = [
+      {
+        id: 48948865707,
+        created_at: '2026-12-12T08:11:00Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9103,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'skipped',
+          },
+        ],
+      },
+      {
+        id: 48948865706,
+        created_at: '2026-12-12T08:09:00Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9102,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+        ],
+      },
+      ...world.customRuns,
+    ];
+    expect(queue('2026-12-12T08:12:00Z')).toBe(true);
+    expect(asked()).toEqual({});
+    expect(world.writes).toEqual([labelled, '@mergifyio queue']);
+  });
+
+  test('a pull request whose head descends from the moving landing admits with a complete passing run even after a newer partial run', () => {
+    const { world, history, queue } = recheck();
+    const landed = history.land(landedAt, moveCart);
+    history.world.headCommon = landed;
+    // Even without a readable checkout log, head ancestry proves the landing.
+    history.world.unreadableLog = true;
+    world.customRuns = [
+      {
+        id: 48948865710,
+        created_at: '2026-12-12T08:05:30Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9202,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'skipped',
+          },
+        ],
+      },
+      {
+        id: 48948865705,
+        created_at: '2026-12-12T08:05:00Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9201,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+        ],
+      },
+    ];
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
+  test('a pull request whose head descends from the moving landing still requires a complete passing run', () => {
+    const { world, history, queue } = recheck();
+    const landed = history.land(landedAt, moveCart);
+    history.world.headCommon = landed;
+    // Only a partial run exists: must not admit without a complete run.
+    world.customRuns = [
+      {
+        id: 48948865710,
+        created_at: '2026-12-12T08:05:30Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9301,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'skipped',
+          },
+        ],
+      },
+    ];
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('a pull request whose head descends from the moving landing stays held when the newest complete run failed', () => {
+    const { world, history, queue } = recheck();
+    const landed = history.land(landedAt, moveCart);
+    history.world.headCommon = landed;
+    world.customRuns = [
+      {
+        id: 48948865710,
+        created_at: '2026-12-12T08:05:30Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9403,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'skipped',
+          },
+        ],
+      },
+      {
+        id: 48948865708,
+        created_at: '2026-12-12T08:05:10Z',
+        conclusion: 'failure',
+        jobs: [
+          {
+            id: 9402,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'failure',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'failure',
+          },
+        ],
+      },
+      {
+        id: 48948865705,
+        created_at: '2026-12-12T08:05:00Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9401,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+        ],
+      },
+    ];
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual([]);
+  });
+
+  test('a pre-landing complete pass stays held even when a newer partial run succeeded on a post-landing merge', () => {
+    const { world, history, queue, asked } = recheck();
+    const oldBase = history.head();
+    const landed = history.land(landedAt, moveCart);
+    const oldCompleteJobId = 9501;
+    const newPartialJobId = 9502;
+    history.world.jobMerges.set(oldCompleteJobId, {
+      merge: '3'.repeat(40),
+      base: oldBase,
+      pull: 3942,
+    });
+    // The newer lightweight run tested a post-landing merge, but skipped
+    // Pre-queue checks, so it must never count as proof against the pre-landing pass.
+    history.world.jobMerges.set(newPartialJobId, {
+      merge: '4'.repeat(40),
+      base: landed,
+      pull: 3942,
+    });
+    world.customRuns = [
+      {
+        id: 48948865710,
+        created_at: '2026-12-12T08:05:30Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: newPartialJobId,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'skipped',
+          },
+        ],
+      },
+      {
+        id: 48948865705,
+        created_at: '2026-12-12T08:00:00Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: oldCompleteJobId,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+        ],
+      },
+    ];
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual([labelled]);
+    // The ask cutoff records the newest run so the older pre-landing pass
+    // cannot be mistaken for a post-ask result.
+    expect(asked()['3942']).toMatchObject({ run: 48948865710 });
+  });
+
+  test('an unreadable head ancestry compare fails closed when the checkout receipt is stale', () => {
+    const { world, history, queue } = recheck();
+    history.land(landedAt, moveCart);
+    history.world.unreadableHeadCompare = true;
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('a descending head clears an existing ask once a complete passing run is present behind a partial run', () => {
+    const { world, history, queue, asked, paths } = recheck();
+    const landed = history.land(landedAt, moveCart);
+    history.world.headCommon = landed;
+    history.world.unreadableLog = true;
+    const stateFile = join(paths.root, RECHECK_FILE);
+    const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+    state.moved = {
+      commit: landed,
+      at: Date.parse(landedAt) + 2 * 60_000,
+      paths: ['src/cart.ts'],
+    };
+    state.pulls['3942'] = {
+      head: readyHead,
+      commit: landed,
+      at: Date.parse(at),
+      run: 48948865710,
+      attempt: 1,
+    };
+    writeFileSync(stateFile, JSON.stringify(state));
+    world.customRuns = [
+      {
+        id: 48948865710,
+        created_at: '2026-12-12T08:05:30Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9602,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'skipped',
+          },
+        ],
+      },
+      {
+        id: 48948865705,
+        created_at: '2026-12-12T08:05:00Z',
+        conclusion: 'success',
+        jobs: [
+          {
+            id: 9601,
+            name: 'Draft checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Draft criterion coverage',
+            status: 'completed',
+            conclusion: 'success',
+          },
+          {
+            name: 'Pre-queue checks',
+            status: 'completed',
+            conclusion: 'success',
+          },
+        ],
+      },
+    ];
+    expect(queue()).toBe(true);
+    expect(asked()).toEqual({});
     expect(world.writes).toEqual(['@mergifyio queue']);
   });
 
