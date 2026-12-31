@@ -1424,17 +1424,17 @@ test('a bare exit status supplies no diagnostic', () => {
 });
 test('normalize workspace prefixes and revisions but retain the relative file', () => {
   const left = signature('test', [
-    '12:34:12 /home/runner/work/app/app/src/cart.js:11:9 Error: invalid format 89abcdef',
+    '12:34:12 /opt/runner/_work/app/app/src/cart.js:11:9 Error: invalid format 89abcdef',
   ]);
   expect(left).toBeDefined();
   expect(left).toEqual(
     signature('test', [
-      '01:01:01 /Users/runner/work/app/app/src/cart.js:14:9 Error: invalid format 01234567',
+      '01:01:01 /mnt/runner/work/app/app/src/cart.js:14:9 Error: invalid format 01234567',
     ]),
   );
   expect(left).not.toEqual(
     signature('test', [
-      '01:01:01 /Users/runner/work/app/app/src/tax.js:14:9 Error: invalid format 01234567',
+      '01:01:01 /mnt/runner/work/app/app/src/tax.js:14:9 Error: invalid format 01234567',
     ]),
   );
   expect(
