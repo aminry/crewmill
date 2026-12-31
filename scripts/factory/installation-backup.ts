@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { withLock } from './lock.ts';
 import { backup } from './backup.ts';
 import { checkoutProgramDirectory } from './program-directory.ts';
 import { loadProjectSnapshot } from './project-file.ts';
@@ -19,6 +20,17 @@ function targets(root: string) {
       dir: home === root ? dir : join(dir, 'projects', entry.id),
     };
   });
+}
+
+function checkBackupFolders(root: string, dir: string) {
+  // Retention and partial cleanup must stay inside this project's tree.
+  const base = join(root, 'backup');
+  const parents = dir === base ? [base] : [base, join(base, 'projects'), dir];
+  for (const path of [...parents, join(dir, 'factory'), join(dir, 'program')]) {
+    const found = lstatSync(path, { throwIfNoEntry: false });
+    if (found && !found.isDirectory())
+      throw new Error('invalid backup directory');
+  }
 }
 
 function registeredProgram(home: string) {
@@ -54,15 +66,19 @@ export async function backupInstallation(
           ? (await import('./product.ts')).programDirectory()
           : registeredProgram(home);
       if (!source) throw Error('cannot find the product program directory');
+      checkBackupFolders(root, dir);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const result = backup({
-        source,
-        factoryHome: home,
-        backupDir: dir,
-        day,
-        keep,
-        out: report,
-      });
+      // An hourly tick and a manual retry share the same partial names.
+      const result = withLock(join(dir, 'backup.lock'), () =>
+        backup({
+          source,
+          factoryHome: home,
+          backupDir: dir,
+          day,
+          keep,
+          out: report,
+        }),
+      );
       if (result.kind === 'refused') status = 1;
     } catch (error) {
       report('backup: failed: ' + (error as Error).message);
@@ -78,6 +94,7 @@ export function backupWarnings(root: string, now = Date.now()) {
   const warnings: string[] = [];
   for (const { id, dir } of targets(root)) {
     try {
+      checkBackupFolders(root, dir);
       const complete = [today, yesterday].some((day) =>
         ['program', 'factory'].every((part) =>
           lstatSync(join(dir, part, day), {

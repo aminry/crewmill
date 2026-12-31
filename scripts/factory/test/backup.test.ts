@@ -593,4 +593,10 @@ test('a daily installation pass isolates failures, retention and restore by regi
   const output = cli();
   expect(output).toContain('primary: backup:');
   expect(output).toContain('other: backup:');
+  renameSync(second, join(root, 'saved'));
+  symlinkSync(first, second);
+  expect(await take('2027-01-01')).toBe(1);
+  expect(backupWarnings(root, Date.parse('2027-01-01'))).toEqual([
+    expect.stringContaining('other'),
+  ]);
 });
