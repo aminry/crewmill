@@ -266,6 +266,7 @@ const TASK_FORMS: readonly Form[] = [
 
 const TASK_REFUSED: Readonly<Record<string, string>> = {
   withdraw: "withdraw is the lead's",
+  'shared-check': 'shared-check is for the lead',
   'grant-round': "grant-round is the lead's",
 };
 
