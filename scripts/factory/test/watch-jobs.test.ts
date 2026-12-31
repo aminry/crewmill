@@ -1,15 +1,22 @@
+import { spawn } from 'node:child_process';
 import {
   chmodSync,
   mkdirSync,
   readdirSync,
+  renameSync,
   rmSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { get as httpGet } from 'node:http';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { writeFixture } from '../dashboard/fixture.ts';
+import { NOW } from '../dashboard/test/fixtures/tonight.ts';
 import { FACTORY_JOB_PREFIX } from '../project.ts';
+import { realRunner } from '../runner.ts';
 import {
   collectTickCeilingMs,
   jobLines,
@@ -600,4 +607,189 @@ test('watch uses the installation dashboard settings and allows a new PID to bin
     expect.stringContaining('dashboard unresponsive'),
   );
   expect(t.probePort()).toBe('45678');
+});
+
+test('lightweight /healthz and watch dashboard liveness probe pass when healthy and fail when unhealthy, down, or wedged', async () => {
+  const dir = testTempDir('watch-dashboard-live-');
+  const agents = join(dir, 'Library', 'LaunchAgents');
+  mkdirSync(agents, { recursive: true });
+  writeFileSync(join(agents, `${dashboard}.plist`), '');
+  const dataDir = join(dir, 'data');
+  mkdirSync(dataDir);
+  writeFixture(dataDir, false, 'tonight');
+
+  const runProbe: Runner = (command, args, options) => {
+    if (command === process.execPath) return realRunner(command, args, options);
+    if (command === 'launchctl') {
+      return {
+        code: 0,
+        stdout: `\tstate = running\n\tpid = 4242\n\truns = 1\n\tlast exit code = 0\n\tproperties = keepalive | runatload | inferred program\n`,
+        stderr: '',
+      };
+    }
+    if (command === '/bin/ps')
+      return { code: 0, stdout: '01:00\n', stderr: '' };
+    return { code: 1, stdout: '', stderr: '' };
+  };
+  const checkWatch = (port: number) => {
+    const configPath = join(dir, 'dashboard.json');
+    writeFileSync(configPath, JSON.stringify({ port }));
+    return jobLines({
+      run: runProbe,
+      now: new Date(start),
+      scheduler: launchdScheduler({ run: runProbe, userHome: dir, uid: 501 }),
+      root: dir,
+      userHome: dir,
+      env: { FACTORY_DASHBOARD_CONFIG: configPath },
+      scope: 'other',
+    });
+  };
+  const healthz = (port: number) =>
+    new Promise<{ status: number; body: string }>((done, fail) => {
+      const req = httpGet(
+        { host: '127.0.0.1', port, path: '/healthz' },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => (body += chunk));
+          res.on('end', () => done({ status: res.statusCode!, body }));
+        },
+      );
+      req.on('error', fail);
+    });
+
+  // Start the real dashboard server in a separate OS process so the synchronous
+  // watch probe exercises a genuine cross-process loopback check.
+  const httpUrl = pathToFileURL(
+    join(import.meta.dirname, '../dashboard/src/http.ts'),
+  ).href;
+  const storeUrl = pathToFileURL(
+    join(import.meta.dirname, '../dashboard/src/store.ts'),
+  ).href;
+  const publicDir = join(import.meta.dirname, '../dashboard/public');
+  const childScript = join(dir, 'serve-dashboard.mjs');
+  writeFileSync(
+    childScript,
+    `
+    import { createDashboard } from ${JSON.stringify(httpUrl)};
+    import { Store } from ${JSON.stringify(storeUrl)};
+    const store = new Store({
+      statePath: ${JSON.stringify(join(dataDir, 'state.json'))},
+      logPath: ${JSON.stringify(join(dataDir, 'events.jsonl'))},
+      timeZone: 'UTC',
+      now: () => ${NOW},
+    });
+    const server = createDashboard({
+      store,
+      background: true,
+      access: { localPort: 0 },
+      publicDir: ${JSON.stringify(publicDir)},
+      bundle: { js: Buffer.from(''), css: Buffer.from(''), version: 'probe' },
+      pollMs: 100,
+      tickMs: 60000,
+    });
+    const bound = await server.listen({ local: 0, tailnet: 0 });
+    while (store.snapshot.status === 'empty')
+      await new Promise((r) => setTimeout(r, 25));
+    if (store.snapshot.status !== 'ok')
+      throw new Error('store status: ' + store.snapshot.status);
+    process.stdout.write('READY ' + bound.local + '\\n');
+    process.on('SIGTERM', () => void server.close().then(() => process.exit(0)));
+  `,
+  );
+  const child = spawn(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      childScript,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const stopChild = async (proc: ReturnType<typeof spawn>) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    proc.kill('SIGTERM');
+    await new Promise<void>((resolve) => {
+      proc.once('exit', () => resolve());
+      setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null)
+          proc.kill('SIGKILL');
+      }, 2000).unref();
+    });
+  };
+  let localPort = 0;
+  try {
+    localPort = await new Promise<number>((resolve, reject) => {
+      let out = '';
+      let err = '';
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        out += chunk;
+        const match = /^READY (\d+)$/m.exec(out);
+        if (match) resolve(Number(match[1]));
+      });
+      child.stderr.on('data', (chunk: string) => {
+        err += chunk;
+      });
+      child.once('exit', (code) =>
+        reject(new Error(`dashboard exited (${code}): ${err}`)),
+      );
+    });
+
+    // Healthy: /healthz returns empty 204 and watch reports no incident.
+    expect(await healthz(localPort)).toEqual({ status: 204, body: '' });
+    expect(checkWatch(localPort)).toEqual([]);
+
+    // Unhealthy reader: /healthz returns 503 and watch reports unresponsive.
+    const log = join(dataDir, 'events.jsonl');
+    renameSync(log, `${log}.saved`);
+    mkdirSync(log);
+    await expect
+      .poll(async () => (await healthz(localPort)).status, { timeout: 10_000 })
+      .toBe(503);
+    expect(checkWatch(localPort)).toContain(
+      `INCIDENT job-failing job:${dashboard} dashboard unresponsive`,
+    );
+  } finally {
+    await stopChild(child);
+  }
+
+  // Down: closed port causes watch liveness check to fail immediately.
+  expect(checkWatch(localPort)).toContain(
+    `INCIDENT job-failing job:${dashboard} dashboard unresponsive`,
+  );
+
+  // Wedged: TCP listener accepts connections but never sends HTTP headers.
+  const wedged = spawn(
+    process.execPath,
+    [
+      '-e',
+      `const net = require('node:net');
+       const sockets = [];
+       const s = net.createServer((sock) => sockets.push(sock));
+       s.listen(0, '127.0.0.1', () => console.log('PORT ' + s.address().port));
+       process.on('SIGTERM', () => { for (const sock of sockets) sock.destroy(); s.close(() => process.exit(0)); });`,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  try {
+    const wedgedPort = await new Promise<number>((resolve, reject) => {
+      let out = '';
+      wedged.stdout.setEncoding('utf8');
+      wedged.stdout.on('data', (chunk: string) => {
+        out += chunk;
+        const match = /^PORT (\d+)$/m.exec(out);
+        if (match) resolve(Number(match[1]));
+      });
+      wedged.once('exit', (code) =>
+        reject(new Error(`wedged listener exited (${code})`)),
+      );
+    });
+    expect(checkWatch(wedgedPort)).toContain(
+      `INCIDENT job-failing job:${dashboard} dashboard unresponsive`,
+    );
+  } finally {
+    await stopChild(wedged);
+  }
 });

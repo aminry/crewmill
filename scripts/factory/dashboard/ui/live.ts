@@ -28,6 +28,36 @@ function usable(value: unknown): value is ViewData {
   );
 }
 
+/** O(1)-per-project equality check for analyticsProjects without JSON.stringify. */
+export function sameAnalyticsProjects(
+  before: ViewData['analyticsProjects'],
+  next: ViewData['analyticsProjects'],
+): boolean {
+  if (before === next) return true;
+  if (!before || !next || before.length !== next.length) return false;
+  for (let i = 0; i < next.length; i++) {
+    const a = before[i]!;
+    const b = next[i]!;
+    if (
+      a.project !== b.project ||
+      a.repo !== b.repo ||
+      a.version !== b.version ||
+      a.asOf !== b.asOf ||
+      a.stale !== b.stale ||
+      a.reviewsFrom !== b.reviewsFrom ||
+      a.costsFrom !== b.costsFrom ||
+      a.checksFrom !== b.checksFrom ||
+      a.landings.length !== b.landings.length ||
+      (a.checkBuckets?.length ?? 0) !== (b.checkBuckets?.length ?? 0) ||
+      (a.checks?.length ?? 0) !== (b.checks?.length ?? 0) ||
+      a.unavailable.length !== b.unavailable.length ||
+      a.unavailable.some((item, index) => item !== b.unavailable[index])
+    )
+      return false;
+  }
+  return true;
+}
+
 export function useLive(initial: ViewData): Live {
   const [views, setViews] = useState(initial);
   const [connected, setConnected] = useState(true);
@@ -45,8 +75,10 @@ export function useLive(initial: ViewData): Live {
       // The projects can change while this project's own version has not.
       setViews((before) =>
         before.version === next.version &&
-        JSON.stringify(before.analyticsProjects) ===
-          JSON.stringify(next.analyticsProjects) &&
+        sameAnalyticsProjects(
+          before.analyticsProjects,
+          next.analyticsProjects,
+        ) &&
         before.taskProjects?.length === next.taskProjects?.length &&
         !next.taskProjects?.some((snapshot, index) => {
           const last = before.taskProjects?.[index];

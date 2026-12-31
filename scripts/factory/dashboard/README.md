@@ -66,6 +66,9 @@ The response combines issue events and linked pull request timelines in time ord
 A gap indicates missing log evidence.
 Use the pull request link's project and subject with `/api/task` for the full pull request view.
 
+Live views publish pre-aggregated daily check counts in `checkBuckets` rather than raw per-check arrays, and omit top-level `analytics` when `analyticsProjects` is present.
+Read bounded check-run evidence on demand with `GET /api/analytics/checks?from=<iso>&until=<iso>&project=<id>&model=<name>&limit=<n>` (omitting `project` queries all configured projects; `limit` defaults to 200 and caps at 500).
+
 It listens on two ports, both on `127.0.0.1` only:
 
 - **8796**, for this Mac: open `http://127.0.0.1:8796/`. (the first choice, is another dashboard's on the owner's Mac.)

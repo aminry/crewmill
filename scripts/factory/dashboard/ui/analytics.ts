@@ -1,6 +1,10 @@
-import type { AnalyticsSnapshot, Landing } from '../src/analytics.ts';
+import type { AnalyticsSummary, Check, Landing } from '../src/analytics.ts';
 const day = 86400000;
 export const retryLabel = 'Same-head retry proxy';
+
+export type AnalyticsSource = AnalyticsSummary & {
+  checks?: Check[];
+};
 
 export function analyticsWindow(now: Date) {
   const until = Date.UTC(
@@ -37,7 +41,7 @@ function measures(rows: Landing[]) {
 }
 
 export function analytics(
-  snapshots: readonly AnalyticsSnapshot[],
+  snapshots: readonly AnalyticsSource[],
   filter: {
     from: string;
     until: string;
@@ -46,7 +50,7 @@ export function analytics(
   } = analyticsWindow(new Date()),
 ) {
   // A reconnect can briefly supply two snapshots of a repository.
-  const latest = new Map<string, AnalyticsSnapshot>();
+  const latest = new Map<string, AnalyticsSource>();
   for (const snapshot of snapshots) {
     if (snapshot.unavailable.includes('repository')) continue;
     if (filter.project && snapshot.project !== filter.project) continue;
@@ -69,14 +73,35 @@ export function analytics(
   const landings = all.filter(
     (l) => inWindow(l.at) && (!filter.model || l.model === filter.model),
   );
-  const checks = selected
-    .flatMap((s) => s.checks)
-    .filter(
-      (c) =>
-        inWindow(c.first.at) &&
-        (!filter.model || pulls.has(JSON.stringify([c.repo, c.number]))),
-    );
-  const retries = checks.filter((c) => c.retry).length;
+  const checks: Check[] = [];
+  let retries = 0;
+  let totalChecks = 0;
+  for (const snapshot of selected) {
+    if (snapshot.checks !== undefined) {
+      for (const c of snapshot.checks) {
+        if (
+          inWindow(c.first.at) &&
+          (!filter.model || pulls.has(JSON.stringify([c.repo, c.number])))
+        ) {
+          checks.push(c);
+          totalChecks += 1;
+          if (c.retry) retries += 1;
+        }
+      }
+    } else if (snapshot.checkBuckets) {
+      for (const bucket of snapshot.checkBuckets) {
+        const dayStart = Date.parse(bucket.day + 'T00:00:00.000Z');
+        if (
+          dayStart >= from &&
+          dayStart < until &&
+          (!filter.model || bucket.model === filter.model)
+        ) {
+          totalChecks += bucket.total;
+          retries += bucket.retries;
+        }
+      }
+    }
+  }
   const grouped = new Map<string, Landing[]>();
   for (const row of landings) {
     const group = grouped.get(row.model) ?? [];
@@ -112,9 +137,9 @@ export function analytics(
     ...measures(landings),
     retry: {
       label: retryLabel,
-      value: checks.length ? retries / checks.length : null,
+      value: totalChecks ? retries / totalChecks : null,
       count: retries,
-      total: checks.length,
+      total: totalChecks,
     },
   };
 }
