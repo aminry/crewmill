@@ -191,11 +191,13 @@ function fixture() {
       return answer(
         Array.from({ length: 100 }, () => ({ filename: 'docs/exempt.md' })),
       );
-    if (repoPath === 'commits/' + baseHead)
-      return answer({
-        sha: baseHead,
-        commit: { committer: { date: '2020-01-01T00:00:00Z' } },
-      });
+    if (repoPath.startsWith('commits?sha='))
+      return answer([
+        {
+          sha: baseHead,
+          commit: { committer: { date: '2020-01-01T00:00:00Z' } },
+        },
+      ]);
     if (repoPath === 'pulls/' + event.number + '/commits?per_page=100')
       return answer([{ sha: event.head }]);
     if (repoPath === 'pulls/' + event.number + '/files?per_page=100')

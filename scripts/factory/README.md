@@ -337,7 +337,9 @@ Until the requested checks passed, `crewmill review` refuses a builder's request
 The notice pass looks back 24 hours for the same failed job, step and normalized diagnostic on different owners' pull requests against one base revision.
 It ignores a bare exit code, incomplete evidence, shared commits and overlapping paths.
 It reports the job, signature, affected pulls and job minutes once to the lead and tells their owners.
-A new base revision starts a fresh comparison.
+The watcher looks up the default branch tip at the workflow start time because GitHub can retain an older base revision in the pull request response.
+A landing starts a fresh comparison for new faults.
+An already open match keeps its original alert, expiry and fix exemption when the base moves.
 
 With `checks.request.holdSharedFailures: true` the command saves a request for the affected batch and shows the hold in status and the dashboard.
 The default is notification only.
@@ -347,9 +349,12 @@ The notice pass starts at most one eligible request per pass through the usual l
 An owner whose head lacks the landed fix hears to merge the base before asking again.
 Holds do not alter check results or queue eligibility.
 
-The detector examines up to three new failed jobs per pass.
-Each reads at most the Actions job, one annotation page, one bounded log, the base commit, one changed-file page and one commit page.
+The detector examines up to three failed jobs per pass.
+The delivery record carries the job identity to the next pass if the budget runs out and permits at most three attempts after API read errors, independent of the ordinary owner notice.
+Each reads at most the Actions job, one annotation page, one bounded log, one commit at run start, one changed-file page and one commit page.
 A missing or incomplete list, a log without a diagnostic or an unreadable API response leaves that observation out.
+The lead hears once if a marked fix cannot be read, while other releases continue.
+A request waits for each fix that landed during its hold, including fixes for later faults in the same requested suite.
 The watcher also reads up to three marked fixes per repository and one held pull request with up to four comparisons before starting a request.
 It uses the existing notice lock to serialize releases and stores signatures and hashed file names privately in the installation home.
 

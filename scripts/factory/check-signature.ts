@@ -20,6 +20,17 @@ export function signature(step: string, lines: string[]) {
             )
           ? 'runner-lost'
           : '';
+    // Discard wrapper diagnostics before normalizing executable paths.
+    // The command and its exit status give no cause for a shared failure.
+    if (
+      /^(?:##\[error\])?(?:error:?\s*)?(?:(?:ELIFECYCLE|the)\s+)?(?:process(?: ['"].*?['"])?|command|script|step|operation|job|action|run) (?:completed|failed|finished|exited|was terminated)(?: with| returning)? (?:an? )?(?:exit )?(?:code|status)[: ]*-?\d+(?:[.!]|:.*)?$/i.test(
+        line.replace(/^.*?##\[error\]/i, ''),
+      ) ||
+      /^(?:##\[error\])?(?:the )?(?:operation|job|run|workflow|step) (?:was |is )?cancel(?:l)?ed[.!]?$/i.test(
+        line,
+      )
+    )
+      continue;
     if (kind) return kind + '-' + digest(step.slice(0, 160));
     const normalized = line
       .replace(/^(?:[0-9T:.Z-]+ )?##\[error\]/i, '')

@@ -3,9 +3,10 @@
 // (the heavy jobs) report through one gate job is green on a head only when
 // the requested checks passed on it. A run that failed on its own is told at
 // once, even while a newer run of the head is pending (issue 73).
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
+import { factoryPaths } from '../log.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { draftChecksGreen, prCheckNotices } from '../pr-check-notices.ts';
 import { FACTORY, PRODUCT } from '../project.ts';
@@ -73,6 +74,7 @@ const requested = (
 });
 
 function fixture(settings: CheckRequestSettings | null = label) {
+  const began = new Date(Date.now() - 120000).toISOString();
   const stateFile = join(testTempDir('pr-check-requested-'), 'notices.json');
   const runs: Run[] = [];
   const notices: string[] = [];
@@ -82,6 +84,7 @@ function fixture(settings: CheckRequestSettings | null = label) {
   const reloads: (boolean | undefined)[] = [];
   const listing = { omitted: 0 };
   const delivery: { result: boolean | 'absent' } = { result: true };
+  let annotationReads = 0;
   const run = vi.fn<Runner>((command, args) => {
     expect(command).toBe('gh');
     const path = args[1]!;
@@ -94,6 +97,25 @@ function fixture(settings: CheckRequestSettings | null = label) {
     if (path.startsWith(`repos/${FACTORY.repo}/pulls?state=open&`))
       return answer([]);
     const at = path.slice(`repos/${PRODUCT.repo}/`.length);
+    if (at === 'actions/jobs/541') return answer(runs[0]!.jobs[0]);
+    if (at.startsWith('check-runs/541/annotations')) {
+      if (annotationReads++ === 0) throw new Error('temporary failure');
+      return answer([
+        { annotation_level: 'failure', message: 'Out of memory' },
+      ]);
+    }
+    if (at.startsWith('commits?sha=')) {
+      const query = new URLSearchParams(at.split('?')[1]);
+      expect(query.get('sha')).toBe(PRODUCT.base);
+      expect(query.get('until')).toBe(began);
+      return answer([
+        { sha: 'c'.repeat(40), commit: { committer: { date: began } } },
+      ]);
+    }
+    if (at === 'pulls/' + number + '/files?per_page=100')
+      return answer([{ filename: 'src/one.ts' }]);
+    if (at === 'pulls/' + number + '/commits?per_page=100')
+      return answer([{ sha: head }]);
     const pull = {
       number,
       state: 'open',
@@ -122,6 +144,7 @@ function fixture(settings: CheckRequestSettings | null = label) {
         .map((one) => ({
           id: one.id,
           path: '.github/workflows/draft-checks.yml',
+          created_at: began,
           run_attempt: one.attempt ?? 1,
           event: one.event ?? 'pull_request',
           status: one.status ?? 'completed',
@@ -154,8 +177,9 @@ function fixture(settings: CheckRequestSettings | null = label) {
       });
     throw new Error(`unexpected call ${path}`);
   });
-  const tick = () =>
+  const tick = (paths?: ReturnType<typeof factoryPaths>) =>
     prCheckNotices({
+      paths,
       run,
       stateFile,
       owners,
@@ -207,6 +231,7 @@ function fixture(settings: CheckRequestSettings | null = label) {
     tick,
     green,
     jobReads,
+    evidenceRoot: () => factoryPaths({ FACTORY_HOME: stateFile + '.home' }),
     runsQueries,
     fresh,
     recorded,
@@ -950,4 +975,35 @@ test('silencing the same pending cause does not silence a later description edit
     notice('red', 100, ` Failed in Draft checks.${stillRunning(101)}`),
     notice('red', 102, ' Failed in Draft checks.'),
   ]);
+});
+
+test('a requested workflow job outside the built-in list uses the base at run start and retries just the evidence', () => {
+  const w = fixture();
+  const paths = w.evidenceRoot();
+  mkdirSync(paths.root, { recursive: true });
+  const red = requested(73, 'failure');
+  red.jobs = [
+    {
+      ...job('Heavy suite', 'failure'),
+      id: 541,
+      started_at: new Date(Date.now() - 60000).toISOString(),
+      steps: [{ name: 'Compile', conclusion: 'failure' }],
+    } as Job,
+  ];
+  w.runs.push(red);
+  expect(w.tick(paths)).toBe(true);
+  expect(w.notices[0]).toContain('red');
+  expect(w.tick(paths)).toBe(true);
+  expect(w.tick(paths)).toBe(true);
+  expect(w.notices).toHaveLength(1);
+  const ledger = readFileSync(join(paths.root, 'shared-checks.json'), 'utf8');
+  expect(ledger).toContain('Heavy suite');
+  const incidents = Object.values(JSON.parse(ledger).faults);
+  expect(incidents).toEqual([
+    expect.objectContaining({
+      samples: [expect.objectContaining({ pr: number })],
+    }),
+  ]);
+  expect(ledger).toContain('c'.repeat(40));
+  expect(ledger).not.toContain('b'.repeat(40));
 });

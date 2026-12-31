@@ -5,7 +5,12 @@
 // and its requested checks passed, the pull request waits on its owner, not
 // on CI, and no review is queued for it. A project without the setting runs
 // every check on every push, as before.
-import { heldFor, landedFixes, type ReadGitHub } from './shared-checks.ts';
+import {
+  heldFor,
+  releasePlan,
+  type HeldRequest,
+  type ReadGitHub,
+} from './shared-checks.ts';
 import { current, recordBatch } from './state.ts';
 import type { SubjectState } from './fold.ts';
 import { REQUEST_SUITES, type RequestSuites } from './github-reads.ts';
@@ -530,6 +535,13 @@ export function requestChecks(options: RequestChecksOptions): number {
                 checks_held: {
                   head,
                   ids: held,
+                  since: at.getTime(),
+                  // Preserve a permitted retry through the grace. A prior
+                  // request on this head is the reason for that intent.
+                  retryAt:
+                    prior?.fields.checks_requested_head === head
+                      ? prior.fields.checks_requested_at
+                      : undefined,
                   owner: options.session,
                   by: options.by,
                 },
@@ -844,34 +856,29 @@ export function resumeChecks(
   tell: (owner: string, message: string) => boolean,
 ) {
   const { repo } = PRODUCT;
-  const pending = Object.values(current(paths).subjects).filter(
-    (p) => p.kind === 'pr' && p.fields.checks_held,
-  );
-  if (!pending.length) return;
-  const index = Math.floor(now / 60000) % pending.length;
-  const subject = pending[index]!;
-  const pr = Number(subject.id);
-  const held = subject.fields.checks_held as {
-    ids: string[];
-    head: string;
-    owner: string;
-    by: string;
-  };
-  if (
-    !Array.isArray(held.ids) ||
-    !held.ids.every(
-      (id) => typeof id === 'string' && /^[a-f0-9]{16}$/.test(id),
-    ) ||
-    typeof held.owner !== 'string' ||
-    typeof held.by !== 'string' ||
-    held.by.split(':')[1] !==
-      held.owner.replace(/-/g, '').slice(0, 8).toLowerCase() ||
-    !SHA.test(held.head) ||
-    !Number.isSafeInteger(pr) ||
-    pr < 1 ||
-    heldFor(paths.root, repo, pr, settings, now).length
-  )
-    return;
+  const pending = Object.values(current(paths).subjects).flatMap((p) => {
+    if (p.kind !== 'pr' || !p.fields.checks_held) return [];
+    const pr = Number(p.id);
+    const held = p.fields.checks_held as HeldRequest;
+    if (
+      !Array.isArray(held.ids) ||
+      !held.ids.every(
+        (id) => typeof id === 'string' && /^[0-9a-f]{16}$/.test(id),
+      ) ||
+      typeof held.owner !== 'string' ||
+      typeof held.by !== 'string' ||
+      held.by.split(':')[1] !==
+        held.owner.replace(/-/g, '').slice(0, 8).toLowerCase() ||
+      !SHA.test(held.head) ||
+      !Number.isSafeInteger(pr) ||
+      pr < 1
+    )
+      return [];
+    return [{ pr, held }];
+  });
+  const selected = releasePlan(paths.root, repo, pending, settings, now);
+  if (!selected) return;
+  const { pr, held, fixes } = selected;
   const pull = readOwnerPull(run, 'repos/' + repo + '/pulls/' + pr);
   if (!pull || pull.number !== pr || !pull.head?.sha) return;
   const head = pull.head.sha;
@@ -881,7 +888,6 @@ export function resumeChecks(
     ownerOf(pull.body) === held.owner &&
     SHA.test(head);
   let start = open;
-  const fixes = landedFixes(paths.root, held.ids);
   // If several faults cleared together, never silently omit a proof.
   if (start && fixes.length > 4) {
     if (
@@ -938,7 +944,10 @@ export function resumeChecks(
     )
       return { skip: 'request changed' };
     if (
-      prior?.fields.checks_requested_head === head ||
+      (prior?.fields.checks_requested_head === head &&
+        (held.head !== head ||
+          !held.retryAt ||
+          held.retryAt !== prior.fields.checks_requested_at)) ||
       (prior?.sha === head &&
         ['success', 'failure', 'pending'].includes(
           String(prior.fields.requestedChecks),

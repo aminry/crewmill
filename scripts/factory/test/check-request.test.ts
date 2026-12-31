@@ -1,4 +1,5 @@
-import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { rosterPath } from '../seat-state.ts';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -20,6 +21,7 @@ import { current, record } from '../state.ts';
 import { run as task } from '../task-main.ts';
 
 import {
+  releasePlan,
   observeFailure,
   maintainFaults,
   heldFor,
@@ -1246,8 +1248,8 @@ const when = Date.parse('2026-12-23T08:00:00.000Z');
 const heavy = { ...label, holdSharedFailures: true };
 const oom =
   'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory';
-function scenario() {
-  const world = fixture();
+function scenario(retry = false) {
+  const world = retry ? staleMissingHead() : fixture();
   const leads: string[] = [];
   const builders: string[] = [];
   const { root } = world.paths;
@@ -1265,11 +1267,13 @@ function scenario() {
     const api: ReadGitHub = <T>(url: string) => {
       if (url.startsWith('check-runs/'))
         return [{ annotation_level: 'failure', message }] as T;
-      if (url.startsWith('commits/'))
-        return {
-          sha: tip,
-          commit: { committer: { date: new Date(landedAt).toISOString() } },
-        } as T;
+      if (url.startsWith('commits?sha='))
+        return [
+          {
+            sha: tip,
+            commit: { committer: { date: new Date(landedAt).toISOString() } },
+          },
+        ] as T;
       if (url.includes('/files')) return [{ filename: path }] as T;
       return [{ sha: commit }, { sha: String(pr).repeat(40) }] as T;
     };
@@ -1278,7 +1282,7 @@ function scenario() {
       pr,
       owner,
       head: String(pr).repeat(40),
-      base: tip,
+      branch: PRODUCT.base,
       now: when,
       job: {
         name: 'Heavy suite',
@@ -1294,6 +1298,7 @@ function scenario() {
     now = when,
     merged = false,
     settings: CheckRequestSettings | null = heavy,
+    broken = 0,
   ) =>
     maintainFaults({
       branch: PRODUCT.base,
@@ -1301,8 +1306,14 @@ function scenario() {
       repo,
       now,
       settings,
-      api: <T>() =>
-        ({ merged, merge_commit_sha: base, base: { ref: PRODUCT.base } }) as T,
+      api: <T>(url: string) => {
+        if (url === 'pulls/' + broken) throw new Error('unreadable');
+        return {
+          merged,
+          merge_commit_sha: base,
+          base: { ref: PRODUCT.base },
+        } as T;
+      },
       lead: (m) => !!leads.push(m),
       tell: (_, m) => !!builders.push(m),
     });
@@ -1346,7 +1357,8 @@ function scenario() {
     pass,
     holds,
     release,
-    decide: (fix: number | null) => decideFault(root, holds()[0]!, fix, when),
+    decide: (fix: number | null, id = holds()[0]!) =>
+      decideFault(root, id, fix, when),
   };
 }
 
@@ -1519,4 +1531,111 @@ test('a landing splits the history even for the same failure', () => {
   w.pass();
   expect(w.holds()).toEqual([]);
   expect(w.leads).toEqual([]);
+});
+
+test.each([
+  "The process '/usr/bin/git' failed with exit code 128",
+  'ELIFECYCLE Command failed with exit code 1.',
+  'Command failed with exit code 1: pnpm test',
+  'The operation was canceled.',
+])('no evidence for wrapper %s', (line) => {
+  expect(signature('Run', [line])).toBeUndefined();
+  expect(signature('Run', [line, 'Out of memory'])).toMatch(/^out-of-memory/);
+});
+test('held pulls do not consume the release slot ahead of an eligible request', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  expect(w.ask(heavy)).toBe(0);
+  expect(w.decide(4601)).toBe(true);
+  expect(
+    releasePlan(
+      w.paths.root,
+      PRODUCT.repo,
+      [8, 4601].map((pr) => ({
+        pr,
+        held: {
+          ids: [],
+          since: when,
+          head,
+          owner: session,
+          by: role + ':88f005b3',
+        },
+      })),
+      heavy,
+      when,
+    )?.pr,
+  ).toBe(4601);
+});
+test('a marked fault survives a landing without opening another hold on its fix', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  const ids = w.holds();
+  expect(w.decide(7)).toBe(true);
+  for (const pr of [3, 4])
+    w.fail(pr, oom, undefined, undefined, undefined, 'c'.repeat(40));
+  w.pass();
+  expect(w.leads).toHaveLength(1);
+  expect(w.holds()).toEqual(ids);
+  expect(w.holds(7)).toEqual([]);
+});
+test('a held retry of a previously requested but missing check resumes exactly once', () => {
+  const w = scenario(true);
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  expect(w.ask(heavy)).toBe(0);
+  expect(w.out.at(-1)).toContain('held');
+  expect(w.decide(null)).toBe(true);
+  w.release();
+  w.release();
+  expect(writes(w.calls)).toHaveLength(1);
+});
+test('a later shared fault landing during a hold adds its own required merge proof', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  const earlier = w.holds()[0]!;
+  expect(w.ask(heavy)).toBe(0);
+  w.fail(3, 'no space left on device');
+  w.fail(4, 'no space left on device');
+  w.pass();
+  expect(w.holds()).toHaveLength(2);
+  const later = w.holds().find((id) => id !== earlier)!;
+  expect(w.decide(7, later)).toBe(true);
+  w.pass(when + 200, true);
+  expect(w.decide(null, earlier)).toBe(true);
+  w.release(false);
+  expect(writes(w.calls)).toEqual([]);
+  expect(w.builders.at(-1)).toContain('Merge');
+  w.release();
+  expect(
+    releasePlan(w.paths.root, PRODUCT.repo, [], heavy, when + 999),
+  ).toBeUndefined();
+  expect(
+    readFileSync(join(w.paths.root, 'shared-checks.json'), 'utf8'),
+  ).not.toContain(later);
+});
+test('an unreadable marked fix warns once and does not prevent a dismissal', () => {
+  const w = scenario();
+  w.fail(1);
+  w.fail(2);
+  w.pass();
+  const fault = w.holds()[0]!;
+  expect(w.decide(4601)).toBe(true);
+  w.fail(3, 'no space left on device');
+  w.fail(4, 'no space left on device');
+  w.pass(when + 10, false, heavy, 4601);
+  expect(w.ask(heavy)).toBe(0);
+  expect(w.decide(null)).toBe(true);
+  w.pass(when + 20, false, heavy, 4601);
+  expect(
+    w.leads.filter((m) => m.includes(fault) && m.includes('cannot read')),
+  ).toHaveLength(1);
+  w.release();
+  expect(writes(w.calls)).toHaveLength(1);
 });

@@ -608,9 +608,11 @@ export function recheckHold(
       prior?.head === pull.head && prior.commit === moved.commit
         ? prior
         : undefined;
-    if (heldFor(deps.root, PRODUCT.repo, pull.number, settings, at).length)
-      return 'checks held for shared failure';
-    const reason = askChecks(deps.run, settings, pull);
+    const paused =
+      heldFor(deps.root, PRODUCT.repo, pull.number, settings, at).length > 0;
+    const reason = paused
+      ? 'checks held for shared failure'
+      : askChecks(deps.run, settings, pull);
     if (reason) {
       if (!active) {
         const failure = blocked ?? {
@@ -623,13 +625,13 @@ export function recheckHold(
           !failure.overdue &&
           at - failure.since >= NOTICE_MS &&
           deps.lead?.(
-            `${PRODUCT.repo}${subject} held after landing ${moved.commit} for 30 minutes: could not request checks.`,
+            `${PRODUCT.repo}${subject} held after landing ${moved.commit} for 30 minutes: ${paused ? 'checks held for shared failure' : 'could not request checks'}.`,
           )
         )
           failure.overdue = true;
       }
       deps.out(`base-recheck: ${subject}: ${reason}; will retry`);
-      return `${why}; could not ask again`;
+      return paused ? reason : `${why}; could not ask again`;
     }
     if (fresh.failures) delete fresh.failures[pull.number];
     fresh.pulls[pull.number] = {
