@@ -14,9 +14,11 @@ import {
   PRODUCT_REPO,
   ROLE_LABEL,
   PROJECT as PROJECT_CONFIG,
+  PROJECT_CONFIG as FULL_PROJECT_CONFIG,
   projectMarkerValue,
   TASK_PROJECT,
 } from '../project.ts';
+import { modelRoutes } from '../model-routes.ts';
 import { notifyRoutes, readJob } from '../watch-notify.ts';
 import { ok } from 'node:assert/strict';
 import {
@@ -5755,7 +5757,7 @@ describe('the capacity router (issue 3403)', () => {
 
     test("each role's entries, in the owner's order", () => {
       expect(ROUTES).toEqual({
-        lead: [ANTIGRAVITY_OPUS, OPUS, ASTRA],
+        lead: [ANTIGRAVITY_OPUS, OPUS, ASTRA, NEON],
         reviewer: [OPUS, ANTIGRAVITY_OPUS, NEON, ASTRA],
         security: [OPUS, ANTIGRAVITY_OPUS, NEON],
         ...Object.fromEntries(SEATS.map(({ role }) => [role, BUILDER_ORDER])),
@@ -10381,25 +10383,27 @@ describe('daily desk replacement', () => {
     expect(mutating(t.calls)[0]).toContain('high');
   });
 
-  test.each([false, true])(
-    'honors the subscription reading for Claude and Codex (both exhausted: %s)',
-    (both) => {
+  test.each([
+    [['claude'], 'codex/gpt-6.2-astra'],
+    [['claude', 'codex'], 'antigravity/gemini-4-neon'],
+    [['claude', 'codex', 'antigravity-gemini'], null],
+  ] as const)(
+    'honors the subscription reading for fallback accounts %j',
+    (exhausted, expected) => {
       const t = stoppedDesk(300);
-      const readings = (both ? ['claude', 'codex'] : ['claude']).map(
-        (account) => ({
-          account,
-          window: '5-hour',
-          usedPct: 100,
-          observedAt: new Date(NOW).toISOString(),
-          resetsAt: t.reset.toISOString(),
-        }),
-      );
+      const readings = exhausted.map((account) => ({
+        account,
+        window: '5-hour',
+        usedPct: 100,
+        observedAt: new Date(NOW).toISOString(),
+        resetsAt: t.reset.toISOString(),
+      }));
       writeFileSync(
         join(t.paths.root, 'subscription-usage.json'),
         JSON.stringify({ readings }),
       );
-      expect(recycle(t.deps, t.state)).toBe(both ? 'idle' : 'done');
-      if (both) {
+      expect(recycle(t.deps, t.state)).toBe(expected ? 'done' : 'idle');
+      if (!expected) {
         expect(mutating(t.calls)).toEqual([]);
         expect(t.out.join(' ')).toContain(
           'no other entry of its role has room',
@@ -10411,10 +10415,58 @@ describe('daily desk replacement', () => {
           until: t.reset.toISOString(),
         });
       } else {
-        expect(mutating(t.calls)[0]).toContain('codex/gpt-6.2-astra');
+        expect(mutating(t.calls)[0]).toContain(expected);
       }
     },
   );
+
+  test('chooses neon on automatic lead recycling when modelRoutes puts neon first for the desk', () => {
+    expect(
+      ROUTES.lead!.map((entry) => `${entry.provider}/${entry.model}`),
+    ).toEqual([
+      'antigravity/claude-opus-5-5',
+      'claude/claude-opus-5-6',
+      'codex/gpt-6.2-astra',
+      'antigravity/gemini-4-neon',
+    ]);
+    const neonFirst = modelRoutes({
+      ...FULL_PROJECT_CONFIG,
+      task: {
+        ...FULL_PROJECT_CONFIG.task,
+        modelRoutes: { lead: ['neon', 'antigravity-opus', 'opus', 'astra'] },
+      },
+    });
+
+    const daily = desk({
+      provider: 'antigravity/gemini-4-neon',
+      mode: 'full-access',
+    });
+    daily.deps.routes = neonFirst;
+    expect(recycle(daily.deps, daily.state)).toBe('done');
+    const [dailyRun, dailyArchive] = mutating(daily.calls);
+    expect(dailyRun).toContain('antigravity/gemini-4-neon');
+    expect(dailyRun).toContain('full-access');
+    expect(dailyArchive).toEqual(['paseo', 'archive', OLD]);
+    expect(readFileSync(join(daily.paths.root, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${NEW} | Antigravity gemini-4-neon |`,
+    );
+
+    const failover = stoppedDesk(300, {
+      provider: 'claude/claude-opus-5-6',
+      mode: 'auto',
+    });
+    failover.deps.routes = neonFirst;
+    expect(recycle(failover.deps, failover.state)).toBe('done');
+    const [failoverRun, failoverArchive] = mutating(failover.calls);
+    expect(failoverRun).toContain('antigravity/gemini-4-neon');
+    expect(failoverRun).toContain('full-access');
+    expect(failoverArchive).toEqual(['paseo', 'archive', OLD]);
+    expect(
+      current(failover.paths).subjects['agent:lead']?.fields.desk_limit,
+    ).toMatchObject({
+      movedTo: 'antigravity-gemini',
+    });
+  });
 
   test.each([10, 30])(
     'leaves a %s-minute reset to watch and records it once',

@@ -377,7 +377,7 @@ const REPLACED: readonly string[] = [...Object.keys(STANDING), ...BUILDERS];
  * ($6.54).
  * - Every builder: Claude Opus (the highest-scoring Claude model), then
  *   Sonnet, then Sol and Neon only when the Claude account is limited.
- * - The desk: Antigravity Opus, Claude Opus, then Astra for quota failover.
+ * - The desk: Antigravity Opus, Claude Opus, Astra, then Neon.
  * - G5: Claude Opus, Antigravity Opus, then Neon and Astra.
  * - G6: Claude Opus, Antigravity Opus, then Neon. Never Codex, whatever this
  *   says: the OpenAI cyber filter blocks security reviews (capacity.ts drops
@@ -7866,18 +7866,34 @@ function recycleDesk(
     if (work) return `${work.what} of its own is alive (pid ${work.pid})`;
     return null;
   };
-  if (!incident) {
-    const restartAccount = accountOf(entry.provider, entry.model);
-    const excluded = accountExclusion(restartAccount, role, now, inactiveRoles);
-    if (excluded)
-      return wait('the restart account is unavailable (' + excluded + ')');
-    const until =
-      limitedUntil(accounts, restartAccount, now) ??
-      usageLimit(usage, restartAccount, now);
-    if (until) return wait(`the restart account has no room (reset ${until})`);
-  }
   const whyNot = quiet(listed, state);
   if (whyNot) return wait(whyNot);
+  if (!incident) {
+    const picked = router.route(role);
+    if (picked) {
+      if (!picked.entry)
+        return wait(`the restart account is unavailable (${picked.reason})`);
+      if (!picked.room)
+        return wait(`the restart account has no room (${picked.reason})`);
+      entry = picked.entry;
+      route = picked;
+    } else {
+      const restartAccount = accountOf(entry.provider, entry.model);
+      const excluded = accountExclusion(
+        restartAccount,
+        role,
+        now,
+        inactiveRoles,
+      );
+      if (excluded)
+        return wait('the restart account is unavailable (' + excluded + ')');
+      const until =
+        limitedUntil(accounts, restartAccount, now) ??
+        usageLimit(usage, restartAccount, now);
+      if (until)
+        return wait(`the restart account has no room (reset ${until})`);
+    }
+  }
   const why = incident
     ? `usage limit until ${incident.until}: switching to ${providerText(entry)}`
     : 'daily desk restart after at least 30 minutes idle';

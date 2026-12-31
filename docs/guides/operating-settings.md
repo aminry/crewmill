@@ -67,7 +67,7 @@ Builders reserve room for queued reviews and at least one review slot when revie
 When the installation registry caps the project below its settings (its own `maxSessions` below `maxBuilderSessions`, or the registry's below `maxBuilderSessions` plus the G5 and G6 review session limits), `crewmill config apply` prints a `warning:` line for each cap, `crewmill config show` lists it under `warnings`, and `crewmill status` shows it as a `Session cap:` line, each naming both values and the `crewmill project cap` command that raises the cap.
 Model routes list the role's reviewed choices; the order is the tie-break when accounts are within the router's band of each other.
 Builder roles can use `sol`, `neon` and `sonnet`.
-The desk can use `antigravity-opus`, `opus` and `astra`.
+The desk can use `antigravity-opus`, `opus`, `astra` and `neon`.
 G5 can use `neon`, `opus` and `astra`, and G6 can use `neon` and `opus`.
 A project can supply model order defaults under `task.modelRoutes`.
 The `routingPolicy` object accepts these operating settings:
