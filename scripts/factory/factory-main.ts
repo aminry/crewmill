@@ -20,6 +20,7 @@
 //   crewmill cost reviews <first UTC day> <last UTC day>
 //   crewmill cost escapes [<first UTC day> [<last UTC day>]]
 //   crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
+//   crewmill decision-search <words...>  find the ten newest matching desk answers locally (owner or lead)
 //   crewmill dependency-notices
 //   crewmill doctor --first-app <owner/repo> <passing-sha> <failing-sha>  register the first Review gates App in an owner terminal
 //   crewmill doctor --publisher <owner/repo> <passing-sha> <failing-sha>  verify the existing Review gates App before setup

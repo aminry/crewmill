@@ -157,17 +157,21 @@ export function loadRevocationTail(
 
 // The installer launches its collector without a project selector. Resolve
 // the log's registered home even there, including disabled historical logs.
-export function ownerProjectFor(
-  paths: Paths,
-  installation = sharedRoot(paths),
-) {
+export function deskProjectFor(paths: Paths, installation = sharedRoot(paths)) {
   const registry = readRegistry(installation);
-  if (!registry) return '';
+  if (!registry) return undefined;
   const entry = registry.projects.find(
     (p) => projectHome(installation, p) === resolve(paths.root),
   );
   if (!entry) throw new Error('This log has no registered project home.');
-  return entry.id;
+  return entry;
+}
+
+export function ownerProjectFor(
+  paths: Paths,
+  installation = sharedRoot(paths),
+) {
+  return deskProjectFor(paths, installation)?.id ?? '';
 }
 
 /** The current state: the snapshot plus every complete line after it. */
