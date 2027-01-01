@@ -1375,6 +1375,9 @@ describe('answer on the card: local link, tailnet controls and Seattle answered 
     expect(card).toContain('option-btn');
     expect(card).toContain('Use other answer</button>');
     expect(card).not.toContain('Save draft');
+    expect(html).not.toMatch(
+      /class="draft-source"[^>]*><article[^>]*id="ask-dashboard-push"/,
+    );
     expect(html.match(/id="ask-dashboard-push"/g)).toHaveLength(1);
   });
 
@@ -1385,6 +1388,9 @@ describe('answer on the card: local link, tailnet controls and Seattle answered 
       html,
     )?.[0];
     expect(card).toBeDefined();
+    expect(html).toMatch(
+      /class="draft-source"[^>]*><article[^>]*id="ask-dashboard-push"/,
+    );
     expect(card).toContain('class="ask-controls"');
     expect(card).toMatch(
       /<button type="button" class="option-btn"[^>]*>[^]*?Turn them on/,
