@@ -2244,6 +2244,120 @@ describe('a landing that deletes or renames source files', () => {
     expect(world.writes).toEqual([labelled]);
   });
 
+  test.each([
+    'current',
+    'coverage',
+    'ancestor',
+    'stale',
+    'missing',
+    'cancelled',
+    'failure',
+    'failed job',
+    'cancelled job',
+    'newer skipped gate',
+    'omitted suite',
+    'matrix suite',
+    'before ask',
+  ])(
+    'same-head reuse after an ask checks the latest refresh receipt and jobs (%s)',
+    (kind) => {
+      const { world, history, queue, asked } = recheck();
+      const configured = { ...settings, checks: ['Requested suite'] };
+      const oldBase = history.head();
+      const landed = history.land(landedAt, moveCart);
+      world.heavy = 'success';
+      queue(at, configured);
+      expect(world.writes).toEqual([labelled]);
+      const cutoff = (asked()['3942'] as { run: number }).run;
+      const refreshId = kind === 'before ask' ? cutoff : cutoff + 1;
+      // The older receipt was unavailable at the ask. Only the stale case
+      // now has a current receipt on the complete pass.
+      history.world.jobMerges.set(9001, {
+        merge: '1'.repeat(40),
+        base: kind === 'stale' ? landed : oldBase,
+        pull: 3942,
+      });
+      history.world.jobMerges.set(9002, {
+        merge: '2'.repeat(40),
+        base: kind === 'stale' ? oldBase : landed,
+        pull: 3942,
+      });
+      if (kind === 'ancestor') history.world.headCommon = landed;
+      history.world.unreadableLog = kind === 'missing' || kind === 'ancestor';
+      const job = (name: string, conclusion = 'success') => ({
+        name,
+        status: 'completed',
+        conclusion,
+      });
+      const suiteConclusion =
+        new Map([
+          ['failed job', 'failure'],
+          ['cancelled job', 'cancelled'],
+          ['coverage', 'success'],
+        ]).get(kind) ?? 'skipped';
+      const refresh = {
+        id: refreshId,
+        created_at: '2026-12-12T08:10:00Z',
+        conclusion:
+          kind === 'cancelled' || kind === 'failure' ? kind : 'success',
+        jobs: [
+          { ...job('Draft checks'), id: 9002 },
+          job(
+            'Draft criterion coverage',
+            kind === 'coverage' || kind.endsWith('job') ? 'skipped' : 'success',
+          ),
+          job('Pre-queue checks'),
+        ],
+      };
+      if (kind !== 'omitted suite')
+        refresh.jobs.push(
+          job(
+            kind === 'matrix suite'
+              ? 'Requested suite (one)'
+              : 'Requested suite',
+            suiteConclusion,
+          ),
+        );
+      world.customRuns = [
+        refresh,
+        {
+          id: cutoff - 2,
+          created_at: world.runStarted,
+          conclusion: 'success',
+          jobs: [
+            { ...job('Draft checks'), id: 9001 },
+            job('Draft criterion coverage'),
+            job('Pre-queue checks'),
+            job('Requested suite'),
+          ],
+        },
+      ];
+      if (kind === 'newer skipped gate')
+        world.customRuns.unshift({
+          ...refresh,
+          id: refreshId + 1,
+          jobs: refresh.jobs.map((entry) =>
+            entry.name === 'Pre-queue checks'
+              ? job(entry.name, 'skipped')
+              : entry,
+          ),
+        });
+      queue('2026-12-12T08:12:00Z', configured);
+      if (['current', 'ancestor', 'coverage'].includes(kind)) {
+        expect(world.writes).toEqual([labelled, '@mergifyio queue']);
+        expect(asked()['3942']).toBeUndefined();
+      } else {
+        expect(world.writes).toEqual([labelled]);
+        expect(asked()['3942']).toBeDefined();
+        if (kind === 'stale')
+          expect(asked()['3942']).toMatchObject({
+            staleRun: refreshId,
+            stale: '2'.repeat(40),
+          });
+      }
+    },
+  );
+
   test('a cheap current admission pass cannot inherit a skipped requested suite', () => {
     const { world, history, queue } = recheck();
     history.land(landedAt, moveCart);
