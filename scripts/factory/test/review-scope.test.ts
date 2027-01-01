@@ -121,6 +121,10 @@ const pushAfterApproval = (extra: string[] = []) =>
 
 test('the review policy turns delta reviews off per gate and names risk tiers per class and for unmatched paths', () => {
   const legacy = policyOf();
+  expect(legacy.needsG6Delta).toBe(false);
+  expect(() =>
+    policyOf({ ...RISKY, needsG6Delta: 'true' as unknown as boolean }),
+  ).toThrow('needsG6Delta');
   expect(legacy.deltaReviews('g5')).toBe(true);
   expect(legacy.deltaReviews('g6')).toBe(true);
   // The floor is always a risk tier, for every gate.
@@ -654,6 +658,69 @@ test('a guarded-paths hook error gives a product a full G6 review, and an explic
       checkGuarded: () => true,
     }),
   ).toMatchObject({ kind: 'delta' });
+});
+
+test('needs-g6 delta scope requires opt-in, standing approval and a safe change', () => {
+  const labelled = { ...pull, labels: [{ name: 'needs-g6' }] };
+  const approved = [g6('approved', APPROVED, 1)];
+  const enabled = { ...FLOOR, guardedPathsFloor: false, needsG6Delta: true };
+  const options = {
+    policy: policyOf(enabled),
+    delta: pushAfterApproval(),
+    checkGuarded: () => false,
+  };
+  expect(
+    decideScope(productTarget(), labelled, approved, LOGIN, options),
+  ).toEqual({
+    kind: 'delta',
+    from: APPROVED,
+    paths: ['scripts/a.ts'],
+  });
+  expect(decideScope(productTarget(), labelled, [], LOGIN, options).kind).toBe(
+    'full',
+  );
+  for (const overrides of [
+    { policy: policyOf({ ...enabled, needsG6Delta: false }) },
+    { policy: policyOf({ ...enabled, delta: { g6: false } }) },
+    { policy: policyOf({ ...enabled, classes: [], defaultRisk: ['g6'] }) },
+    {
+      policy: policyOf({
+        ...enabled,
+        classes: [{ ...FLOOR.classes[0]!, risk: ['g6'] }],
+      }),
+    },
+    { delta: pushAfterApproval(['AGENTS.md']) },
+    { checkGuarded: () => true },
+    {
+      checkGuarded: () => {
+        throw new Error('hook failed');
+      },
+    },
+    { fork: true },
+  ]) {
+    expect(
+      decideScope(productTarget(), labelled, approved, LOGIN, {
+        ...options,
+        ...overrides,
+      }).kind,
+    ).toBe('full');
+  }
+  expect(
+    decideScope(
+      productTarget(),
+      { ...labelled, labels: [...labelled.labels, { name: 'risk:auth' }] },
+      approved,
+      LOGIN,
+      options,
+    ).kind,
+  ).toBe('full');
+  expect(
+    decideScope(productTarget(), labelled, approved, LOGIN, {
+      ...options,
+      policy: policyOf({ ...enabled, guardedDelta: { g6: true } }),
+      checkGuarded: () => true,
+    }).kind,
+  ).toBe('delta');
 });
 
 test('a product pull request labelled for G6 gets a full G6 review, with nothing read', () => {

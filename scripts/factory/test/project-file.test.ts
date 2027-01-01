@@ -1755,6 +1755,7 @@ test('validates review.policy, watch.routes and task.urgentFastStart in project.
     maxRounds: 2,
     default: ['g6'],
     guardedPathsFloor: true,
+    needsG6Delta: true,
     classes: [
       {
         name: 'settings',
@@ -1789,6 +1790,7 @@ test('validates review.policy, watch.routes and task.urgentFastStart in project.
   );
   expect(loaded.task.urgentFastStart).toBe(false);
   expect(loaded.review.policy?.maxRounds).toBe(2);
+  expect(loaded.review.policy?.needsG6Delta).toBe(true);
   expect(loaded.review.policy?.guardedPathsFloor).toBe(true);
   expect(loaded.watch?.routes?.['hw-cpu-pressure']).toEqual({
     to: 'platform',
@@ -1869,6 +1871,17 @@ test('validates review.policy, watch.routes and task.urgentFastStart in project.
       'project.task.urgentFastStart',
       (cfg) => {
         (cfg.task as Record<string, unknown>).urgentFastStart = 'yes';
+      },
+    ],
+    [
+      'project.review.policy.needsG6Delta',
+      (cfg) => {
+        (cfg.review as Record<string, unknown>).policy = {
+          maxRounds: 2,
+          default: ['g6'],
+          needsG6Delta: 'yes',
+          classes: [],
+        };
       },
     ],
     [

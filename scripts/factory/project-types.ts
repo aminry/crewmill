@@ -312,6 +312,8 @@ export interface ReviewPolicy {
   delta?: Record<string, boolean>;
   /** Exact, base-owned generated files that alone may carry an approval. */
   carryPaths?: string[];
+  /** Allow a delta after G6 approval despite the needs-g6 label. */
+  needsG6Delta?: boolean;
   /** Let the guarded-paths hook leave the scope at the delta for these gates. */
   guardedDelta?: Record<string, boolean>;
   /** The gates for which a path no class matches is a risk tier (see `ReviewPolicyClass.risk`). */

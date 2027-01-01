@@ -844,6 +844,7 @@
               "uniqueItems": true,
               "items": { "type": "string", "minLength": 1 }
             },
+            "needsG6Delta": { "type": "boolean" },
             "guardedDelta": {
               "type": "object",
               "propertyNames": { "$ref": "#/$defs/slug" },

@@ -1564,6 +1564,7 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
 
   // Delta reviews: off for G5. Unproven settings require a full G6 review.
   const crewmillPolicy = {
+    needsG6Delta: true,
     maxRounds: 2,
     default: ['g6'],
     delta: { g5: false },
@@ -1713,6 +1714,14 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
 // one test ran 20 to 32 seconds on CI against the 30-second limit (the
 // merge queue run of #504 timed out at 31.8 s).
 test.each([
+  {
+    reviewPolicy: {
+      maxRounds: 2,
+      default: ['g6'],
+      classes: [],
+      needsG6Delta: 'true',
+    },
+  },
   { urgentFastStart: 'false' },
   { watchRoutes: { 'unknown-kind': { to: 'log' } } },
   { watchRoutes: { 'hw-cpu-pressure': {} } },

@@ -178,7 +178,8 @@ carryPaths:
 
 `guardedDelta` lets the named gate read every changed line since its own approval at the delta's tier, even when the product's guarded-paths hook would widen that review.
 The reviewer must consider interactions with earlier changes using the previous approval as context.
-Explicit class risk, G6 labels, a full review requested through `delta: { g6: false }`, forks, unreadable changes, script-read Markdown and paths containing a `..` segment still require full review.
+Set `needsG6Delta: true` to allow a delta after prior G6 approval on a product pull request labelled `needs-g6`, subject to the guarded-paths hook unless `guardedDelta.g6` is true.
+Explicit class risk, risk labels, a full review requested through `delta: { g6: false }`, forks, unreadable changes, script-read Markdown and paths containing a `..` segment still require full review.
 
 `carryPaths` defaults to empty and accepts exact repository-relative file names from the base branch's `.factory/project.yml` only.
 A pull request cannot add its own exception.
