@@ -9046,7 +9046,7 @@ describe('finished review cost capture and bounded retry', () => {
     const f = fixture();
     const { dirs } = localTranscriptDirs();
     f.controls.inspectCost = () => 0;
-    f.controls.inspectModel = () => 'gpt-6.2-astra';
+    f.controls.inspectModel = () => 'codex-auto-review';
     expect(f.ask(PRODUCT_REPO, 9205, 'g5')).toBe(0);
     f.tick({}, 'on', { dirs });
     const agent = f.agents[0]!;
@@ -9056,7 +9056,7 @@ describe('finished review cost capture and bounded retry', () => {
       JSON.stringify({
         id: agent.id,
         provider: 'codex',
-        config: { model: 'gpt-6.2-astra' },
+        config: { model: 'codex-auto-review' },
         labels: { team: TASK_PROJECT.team, role: REVIEW_ROLES.g5.label },
         createdAt: '2026-12-19T00:05:00Z',
         persistence: { sessionId: thread },
@@ -9070,13 +9070,13 @@ describe('finished review cost capture and bounded retry', () => {
         JSON.stringify({
           timestamp: '2026-12-19T00:05:00Z',
           type: 'turn_context',
-          payload: { model: 'gpt-6.2-astra' },
+          payload: { model: 'codex-auto-review' },
         }),
         JSON.stringify({
           timestamp: '2026-12-19T00:06:00Z',
           type: 'token_usage_record',
           payload: {
-            response_id: 'astra-rev-1',
+            response_id: 'unpriced-rev-1',
             usage: {
               input_tokens: 100_000,
               cached_input_tokens: 0,
