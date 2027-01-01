@@ -1363,6 +1363,85 @@ describe('the review cost report by tier', () => {
     );
   });
 
+  test('recovery retains a partial Codex estimate in the review report', () => {
+    const t = setup();
+    const agent = crypto.randomUUID();
+    const session = crypto.randomUUID();
+    const child = crypto.randomUUID();
+    const day = '2026-12-12';
+    const created = `${day}T06:10:00Z`;
+    writeFileSync(
+      join(t.dirs.agentsDir, 'wt', `${agent}.json`),
+      JSON.stringify({
+        id: agent,
+        provider: 'codex',
+        config: { model: 'gpt-6.2-sol' },
+        labels: { team: PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: created,
+        lastActivityAt: `${day}T06:15:00Z`,
+        persistence: { sessionId: session },
+      }),
+    );
+    const dir = join(t.dirs.codexSessionsDir, '2026', '12', '12');
+    mkdirSync(dir, { recursive: true });
+    for (const [id, model] of [
+      [session, 'gpt-6.2-sol'],
+      [child, 'codex-auto-review'],
+    ] as const) {
+      const lines = [
+        { type: 'session_meta', payload: { id, session_id: session } },
+        { type: 'turn_context', payload: { model } },
+        {
+          type: 'token_usage_record',
+          payload: {
+            response_id: id,
+            usage: {
+              input_tokens: 100_000,
+              cached_input_tokens: 0,
+              cache_write_input_tokens: 0,
+              output_tokens: 10_000,
+            },
+          },
+        },
+      ];
+      writeFileSync(
+        join(dir, `rollout-${day}T06-10-00-${id}.jsonl`),
+        lines
+          .map((line) => JSON.stringify({ timestamp: created, ...line }))
+          .join('\n') + '\n',
+      );
+    }
+    const row = {
+      id: crypto.randomUUID(),
+      repo: PRODUCT_REPO,
+      number: 66,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: 'f'.repeat(40),
+      requestedAt: created,
+      startedAt: created,
+      finishedAt: `${day}T06:14:00Z`,
+      archivedAt: `${day}T06:15:00Z`,
+      status: 'finished',
+      attempts: 1,
+      agent,
+      verdict: { word: 'APPROVE', id: 106 },
+    };
+    writeFileSync(
+      join(t.paths.root, 'review-sessions.json'),
+      JSON.stringify([row]),
+    );
+    expect(recoverTokens(t.deps, day, day, true).reviews).toBe(1);
+    expect(readAllReviews(t.paths)[0]?.cost).toMatchObject({
+      amount: 0.3,
+      estimated: true,
+      unpricedRequests: 1,
+    });
+    const report = reviewCostReport(t.paths, stateWith(), day, day, t.dirs);
+    expect(report).toContain('| not classified | 1 | 0 | 1 | $0.30 |');
+    expect(report).toContain('Partial estimates exclude 1 unpriced');
+  });
+
   test('recoverTokens previews and backfills missing costs on live and archived finished reviews', () => {
     const t = setup();
     const liveAgent = '33333333-3333-4333-8333-333333333333';
