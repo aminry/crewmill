@@ -259,10 +259,18 @@ describe('the Codex adapter', () => {
     });
     // 600 input at $2, 400 cache reads at $0.10, 100 output at $10 per million.
     expect(reading.turnCostUsd).toBeCloseTo(0.00224, 10);
-    // A model with no list price here costs nothing known.
+    // 600 input at $8, 400 cache reads at $0.40, 100 output at $40 per million.
     expect(
       readCodexOutput(done, { provider: 'codex', model: 'gpt-6.2-astra' }, DAY)
         .turnCostUsd,
+    ).toBeCloseTo(0.00896, 10);
+    // A model with no list price here costs nothing known.
+    expect(
+      readCodexOutput(
+        done,
+        { provider: 'codex', model: 'codex-auto-review' },
+        DAY,
+      ).turnCostUsd,
     ).toBe(0);
   });
 

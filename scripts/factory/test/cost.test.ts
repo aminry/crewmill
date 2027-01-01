@@ -1552,7 +1552,7 @@ describe('the review cost report by tier', () => {
       JSON.stringify({
         id: unpricedAgent,
         provider: 'codex',
-        config: { model: 'gpt-6.2-astra' },
+        config: { model: 'codex-auto-review' },
         labels: { team: PROJECT.team, role: REVIEW_ROLES.g5.label },
         createdAt: '2026-12-12T06:10:00Z',
         lastActivityAt: '2026-12-12T06:15:00Z',
@@ -1567,7 +1567,7 @@ describe('the review cost report by tier', () => {
         JSON.stringify({
           timestamp: '2026-12-12T06:10:00Z',
           type: 'turn_context',
-          payload: { model: 'gpt-6.2-astra' },
+          payload: { model: 'codex-auto-review' },
         }),
         JSON.stringify({
           timestamp: '2026-12-12T06:11:00Z',
@@ -1734,5 +1734,113 @@ describe('the review cost report by tier', () => {
     expect(verdict(`review-${liveRow.id}`)).toBe('verified');
     expect(verdict(`review-${archivedRow.id}`)).toBe('verified');
     expect(verdict(`review-${untouchedArchivedRow.id}`)).toBe('verified');
+  });
+
+  test('recoverTokens and reviewCostReport price gpt-6.2-astra review transcripts without unpriced-model', () => {
+    const t = setup();
+    const astraAgent = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const astraThread = 'aaaaaaaa-2222-4222-8222-222222222222';
+    const head = 'a'.repeat(40);
+    writeFileSync(
+      join(t.dirs.agentsDir, 'wt', `${astraAgent}.json`),
+      JSON.stringify({
+        id: astraAgent,
+        provider: 'codex',
+        config: { model: 'gpt-6.2-astra' },
+        labels: { team: PROJECT.team, role: REVIEW_ROLES.g5.label },
+        createdAt: '2026-12-12T06:10:00Z',
+        lastActivityAt: '2026-12-12T06:15:00Z',
+        persistence: { sessionId: astraThread },
+      }),
+    );
+    const rolloutDir = join(t.dirs.codexSessionsDir, '2026', '12', '12');
+    mkdirSync(rolloutDir, { recursive: true });
+    writeFileSync(
+      join(rolloutDir, `rollout-2026-12-12T06-10-00-${astraThread}.jsonl`),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-12T06:10:00Z',
+          type: 'turn_context',
+          payload: { model: 'gpt-6.2-astra' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-12T06:11:00Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'astra-rec-1',
+            usage: {
+              input_tokens: 100_000,
+              cached_input_tokens: 20_000,
+              cache_write_input_tokens: 10_000,
+              output_tokens: 10_000,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+    const astraRow = {
+      id: 'aaaaaaaa-3333-4333-8333-333333333333',
+      repo: PRODUCT_REPO,
+      number: 70,
+      reviewer: 'g5' as const,
+      proofPlan: false,
+      head,
+      requestedAt: '2026-12-12T06:09:00Z',
+      startedAt: '2026-12-12T06:10:00Z',
+      finishedAt: '2026-12-12T06:14:00Z',
+      archivedAt: '2026-12-12T06:15:00Z',
+      status: 'finished' as const,
+      attempts: 1,
+      agent: astraAgent,
+      tier: { tier: 2 as const, reasons: ['changed files'], head },
+      verdict: { word: 'APPROVE' as const, id: 108 },
+      costMissing: 'unpriced-model',
+    };
+    writeFileSync(
+      join(t.paths.root, 'review-sessions.json'),
+      `${JSON.stringify([astraRow])}\n`,
+    );
+
+    const preview = recoverTokens(t.deps, '2026-12-12', '2026-12-12', false);
+    expect(preview).toEqual({ sessions: 1, sessionDays: 1, reviews: 1 });
+
+    const written = recoverTokens(t.deps, '2026-12-12', '2026-12-12', true);
+    expect(written).toEqual({ sessions: 1, sessionDays: 1, reviews: 1 });
+
+    const after = readAllReviews(t.paths).find(
+      (row) => row.id === astraRow.id,
+    )!;
+    expect(after.costMissing).toBeUndefined();
+    expect(after.cost).toEqual({
+      amount: 1.068,
+      model: 'gpt-6.2-astra',
+      at: '2026-12-12T06:14:00Z',
+      created: '2026-12-12T06:10:00Z',
+      estimated: true,
+    });
+
+    const state = stateWith(
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-12T07:00:00Z',
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:70',
+        state: 'landed',
+        fields: {
+          landed_at: '2026-12-12T07:00:00Z',
+          reviewTier: { tier: 2, reasons: ['changed files'], head },
+        },
+      }),
+    );
+    const report = reviewCostReport(
+      t.paths,
+      state,
+      '2026-12-12',
+      '2026-12-12',
+      t.dirs,
+    );
+    expect(report).toContain('| 2026-12-12 | $1.07 | 1 | $1.07 |');
+    expect(report).toContain('| 2 standard | 1 | 0 | 1 | $1.07 | 1 | $1.07 |');
   });
 });

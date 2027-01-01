@@ -49,9 +49,10 @@ export interface Price extends Card {
  * prompts over 200k tokens are on its long card. Gemini 3.6 and 3.8 Flash
  * double from 2027-01-01, as the page says: their later cards.
  *
- * OpenAI (developers.openai.com/api/docs/pricing, read 2026-12-10): prompts
- * over 272k tokens are on the long-context card. `codex-auto-review`, the
- * model of Codex's own approval reviews, is not on the list.
+ * OpenAI (developers.openai.com/api/docs/pricing, read 2026-12-10 and
+ * 2027-01-01 UTC for `gpt-6.2-astra`): prompts over 272k tokens are on the
+ * long-context card. `codex-auto-review`, the model of Codex's own approval
+ * reviews, is not on the list.
  */
 export const PRICES: Record<string, Price> = {
   'claude-fable-5-2': {
@@ -187,6 +188,21 @@ export const PRICES: Record<string, Price> = {
     cacheWrite5m: 0.25,
     cacheWrite1h: 0.25,
     cacheRead: 0.025,
+  },
+  'gpt-6.2-astra': {
+    input: 8,
+    output: 40,
+    cacheWrite5m: 10,
+    cacheWrite1h: 20,
+    cacheRead: 0.4,
+    long: {
+      over: 272_000,
+      input: 16,
+      output: 60,
+      cacheWrite5m: 20,
+      cacheWrite1h: 40,
+      cacheRead: 0.8,
+    },
   },
   'gpt-6.2-sol': {
     input: 2,
