@@ -1350,11 +1350,32 @@ describe('answer on the card: local link, tailnet controls and Seattle answered 
     expect(card).toContain(
       'for="ask-other-dashboard-push">Your answer</label>',
     );
-    expect(card).toContain('Save draft</button>');
+    expect(card).toContain('Review answer</button>');
+    expect(card).not.toContain('Save draft');
     expect(card).not.toContain('option-btn');
     expect(askCard(views(state).inbox, 'ask:dashboard-push')).not.toMatch(
       /<input|<button/,
     );
+  });
+
+  test('a single legacy option signs separately and keeps a complete emoji in the heading', () => {
+    const { state } = tonight();
+    const ask = state.subjects!['ask:dashboard-push']!;
+    delete ask.title;
+    const prefix = 'a'.repeat(78) + '🌲';
+    ask.fields = {
+      for: 'owner',
+      answer_kind: 'choice',
+      options: [{ id: '1', label: 'Proceed' }],
+      question: prefix + ' and more',
+    };
+    const html = views(state, { interactive: true }).inbox;
+    const card = askCard(html, 'ask:dashboard-push');
+    expect(card).toContain('<h3>' + prefix + '…</h3>');
+    expect(card).toContain('option-btn');
+    expect(card).toContain('Use other answer</button>');
+    expect(card).not.toContain('Save draft');
+    expect(html.match(/id="ask-dashboard-push"/g)).toHaveLength(1);
   });
 
   test('tailnet view renders option buttons and the Other answer input', () => {

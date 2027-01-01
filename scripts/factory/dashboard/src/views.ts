@@ -107,8 +107,11 @@ export function askCard(
   const heading =
     ask.title.trim().replace(/^OWNER:\s*/, '') || question || slug;
   const firstLine = heading.split(/[\r\n]/, 1)[0]!.trim();
+  const characters = Array.from(firstLine);
   const title =
-    firstLine.length > 80 ? firstLine.slice(0, 79).trimEnd() + '…' : firstLine;
+    characters.length > 80
+      ? characters.slice(0, 79).join('').trimEnd() + '…'
+      : firstLine;
   const bodySource =
     ask.body && ask.body.trim()
       ? ask.body

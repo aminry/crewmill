@@ -590,7 +590,7 @@ function askDraft(
     throw new Usage(`--kind is one of ${ANSWER_KINDS.join(', ')}`);
   if (answerKind === 'choice' && options.length < 2)
     throw new Usage(
-      '--kind choice needs at least two --option "<id>: <label>" values',
+      'a choice needs at least two --option "<id>: <label>" values',
     );
   const fields: Record<string, unknown> = {
     for: forWhom,

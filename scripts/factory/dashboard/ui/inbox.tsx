@@ -585,6 +585,16 @@ interface Draft {
   blocked?: boolean;
 }
 
+function canBatch(card: AskCard & { interactive: boolean }) {
+  // Batch passkey validation requires two choices. Legacy cards can sign individually.
+  return (
+    card.interactive &&
+    !card.gated &&
+    !/^goal-\d+-[a-f0-9]{12}$/.test(card.slug) &&
+    (card.answerKind !== 'choice' || (card.boundOptions?.length ?? 0) >= 2)
+  );
+}
+
 function draftKey(card: AskCard) {
   return JSON.stringify([card.project, card.slug]);
 }
@@ -878,12 +888,7 @@ export function InboxView({
               </article>
             ))}
             {cards
-              .filter(
-                (card) =>
-                  !card.interactive ||
-                  card.gated ||
-                  /^goal-\d+-[a-f0-9]{12}$/.test(card.slug),
-              )
+              .filter((card) => !canBatch(card))
               .map((card) => (
                 <AskCardView
                   key={draftKey(card)}
@@ -894,12 +899,7 @@ export function InboxView({
             {views.interactive && (
               <AnswerQueue
                 review={activeReview}
-                cards={cards.filter(
-                  (card) =>
-                    card.interactive &&
-                    !card.gated &&
-                    !/^goal-\d+-[a-f0-9]{12}$/.test(card.slug),
-                )}
+                cards={cards.filter(canBatch)}
               />
             )}
           </div>
