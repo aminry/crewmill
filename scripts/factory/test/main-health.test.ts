@@ -996,6 +996,48 @@ describe('quarantined tests', () => {
     expires: '2026-12-20',
   };
 
+  test('warns on occupied slots and consecutive failures of the same active nightly test', () => {
+    const h = harness();
+    h.github.trackQuarantineStreaks = true;
+    h.github.quarantineBranch = 'ci/ledger';
+    const options = {
+      quarantineCap: 2,
+      quarantineWarnAt: 1,
+      quarantineFailureStreak: 2,
+    };
+    const now = new Date(start + 9 * HOUR);
+    h.setQuarantine([entry, { ...entry, expires: '2026-12-15' }]);
+    h.red(1, 1, [boards, boards], { kind: 'nightly' });
+    h.run(2, 2);
+    h.tick(3);
+    expect(mainHealthAlerts(h.root, now, options)).toEqual([
+      expect.stringContaining('quarantine-pressure ref:main-health high 1'),
+    ]);
+    h.red(3, 4, [boards], { kind: 'nightly' });
+    expect(h.tick(5).quarantineBranch).toBe('ci/ledger');
+    expect(mainHealthAlerts(h.root, now)).toEqual([]);
+    expect(mainHealthAlerts(h.root, now, options)).toEqual([
+      expect.stringContaining('1/2'),
+      expect.stringMatching(
+        /quarantine-streak test:[a-f0-9]+ failing 2 consecutive nightly failures for .*boards.spec.ts/,
+      ),
+    ]);
+    expect(quarantineLines(h.root, now, options).join(' ')).toContain(
+      '1/2 active on origin/ci/ledger',
+    );
+    expect(quarantineLines(h.root, now, options).join(' ')).toContain(
+      'opens a board`: 2 consecutive nightly failures',
+    );
+    h.run(4, 6, { kind: 'nightly' });
+    h.tick(7);
+    expect(
+      mainHealthAlerts(h.root, now, { quarantineFailureStreak: 2 }),
+    ).toEqual([]);
+    expect(
+      mainHealthAlerts(h.root, new Date('2026-12-21'), options).join(' '),
+    ).not.toContain('quarantine-pressure');
+  });
+
   test('do not count towards red', () => {
     const h = harness();
     h.setQuarantine([entry]);
@@ -4349,6 +4391,43 @@ describe('GitHub evidence', () => {
         `${TESTS_MARKER} ${JSON.stringify([{ ...own, file: 'apps/worker/a.test.ts' }])}`,
       ),
     ).toEqual([]);
+  });
+
+  test('fetches the configured ledger and reads both git commands from its tracking ref', () => {
+    const calls: string[][] = [];
+    const entry = { file: boards.file, expires: '2026-12-20' };
+    const ledger = { ...config, quarantineBranch: 'ci/ledger' };
+    const reader = healthGitHub(
+      (command, args) => {
+        calls.push([command, ...args]);
+        if (args.includes('fetch')) return ok('');
+        if (args.includes('ls-tree')) return ok(config.quarantineFile);
+        return ok(JSON.stringify({ tests: [entry] }));
+      },
+      project,
+      ledger,
+      new Date(start),
+    );
+    expect(reader.quarantine()).toEqual([entry]);
+    const ref = 'refs/remotes/origin/ci/ledger';
+    expect(calls).toEqual([
+      expect.arrayContaining([
+        'git',
+        'fetch',
+        'origin',
+        '+refs/heads/ci/ledger:' + ref,
+      ]),
+      expect.arrayContaining(['ls-tree', ref]),
+      expect.arrayContaining(['show', ref + ':' + config.quarantineFile]),
+    ]);
+    expect(
+      healthGitHub(
+        () => ({ code: 1, stdout: '', stderr: '' }),
+        project,
+        ledger,
+        new Date(start),
+      ).quarantine(),
+    ).toBeNull();
   });
 
   test('the quarantine list comes from main, and may be absent', () => {

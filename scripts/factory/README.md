@@ -2631,6 +2631,10 @@ mainHealth:
     - Run Web tests
   exemptWaves: [factory] # waves that still start while main is red
   quarantineFile: .factory/quarantine.json # optional
+  quarantineBranch: ledger # optional, fetch this branch instead of reading the base
+  quarantineCap: 10 # active slots, warn at capacity by default
+  quarantineWarnAt: 8 # warn from this many active entries
+  quarantineFailureStreak: 3 # consecutive nightly failures
   standingLabels: ['role:lead'] # labels of the standing issue, besides main-red
   sources: # optional: main signals besides full runs, each with the job that logs its failure list
     push:
@@ -2697,6 +2701,14 @@ The state keeps each source's evidence with the test (`evidence` in `main-health
 Routing, quarantine, the containment pause and the main-red notices go by the named test, whatever its source.
 
 It stays red until a green full run that started no earlier than the red runs and the active `main-red` quarantine count is within containment.
+With an explicit quarantine branch the watcher fetches its tip into the corresponding origin tracking ref before reading the list.
+A failed fetch retains the last readable list.
+Status counts unexpired entries against the cap and shows current streaks when streak monitoring is enabled.
+The watch reminds the lead daily while occupancy reaches the warning level or a test meets the failure threshold.
+Only the latest 80 full runs are retained.
+Skipped runs, safety nets and releases do not count towards nightly streaks.
+A judged nightly without a matching failure ends the streak.
+Omit both capacity settings and the streak threshold to disable reminders.
 An active quarantine entry suppresses the matching test as failed-run evidence; a failed run whose every failure is explained and quarantined is treated as green evidence.
 A unit suite failure has no project, so its entry may omit `project` or name `unit` or `vitest`; such an entry matches only a test without a project, and the spellings count as one entry.
 Distinct active entries with reason `main-red` also count toward the containment threshold, even when the quarantined tests do not run or the full run is green.

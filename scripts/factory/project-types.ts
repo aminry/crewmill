@@ -685,7 +685,7 @@ export interface ProjectFile {
   };
   resetRecipes?: Record<string, unknown>;
   /** Stop-the-line on a red main (main-health.ts); absent switches it off. */
-  mainHealth?: {
+  mainHealth?: QuarantineOptions & {
     /** The full-run job that runs only when the suites ran, and logs what failed. */
     evidenceJob: string;
     /** Step names whose failure is a budget or coverage failure. */
@@ -766,4 +766,11 @@ export interface CheckRequestSettings {
    * such re-check.
    */
   sourcePaths?: RegexSpec[];
+}
+
+export interface QuarantineOptions {
+  quarantineBranch?: string;
+  quarantineCap?: number;
+  quarantineWarnAt?: number;
+  quarantineFailureStreak?: number;
 }

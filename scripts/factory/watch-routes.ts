@@ -44,6 +44,8 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   'nightly-overdue': { to: 'lead', everyMin: Infinity },
   // No green full run on main for 12 h (main-health.ts): again every 24 h
   // while it lasts.
+  'quarantine-pressure': { to: 'lead', everyMin: 24 * 60 },
+  'quarantine-streak': { to: 'lead', everyMin: 24 * 60 },
   'main-green-overdue': { to: 'lead', everyMin: 24 * 60 },
   'main-health-pause-lifted': { to: 'lead', everyMin: Infinity, once: true },
   'main-safety-replay-failed': {

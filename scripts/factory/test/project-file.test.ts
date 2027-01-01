@@ -1980,6 +1980,26 @@ test('validate reports evidence only for the checkout selected by the project ho
   expect(other.stderr).not.toContain('run 123');
 });
 
+test('main health accepts an alternate quarantine branch and positive thresholds', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.mainHealth = {
+    evidenceJob: 'Coverage',
+    checkSteps: [],
+    quarantineFile: 'ledger.json',
+    quarantineBranch: 'ci/ledger',
+    quarantineWarnAt: 4,
+    quarantineCap: 5,
+    quarantineFailureStreak: 3,
+  };
+  const check = () => checkProjectData(config, 'main', 'reject');
+  expect(check).not.toThrow();
+  config.mainHealth.quarantineFailureStreak = 0;
+  expect(check).toThrow(/quarantineFailureStreak/);
+  config.mainHealth.quarantineFailureStreak = 3;
+  config.mainHealth.quarantineBranch = '../bad';
+  expect(check).toThrow(/quarantineBranch/);
+});
+
 test('main health warns about missing push and configured queue sources without rejecting the file', () => {
   const config = parse(defaultProjectYaml()) as ProjectFile;
   config.landing = {

@@ -138,7 +138,7 @@ export function reportStatus(
         ].join('\n')
       : undefined,
     quarantine: MAIN_HEALTH?.quarantineFile
-      ? quarantineLines(paths.root, now)
+      ? quarantineLines(paths.root, now, MAIN_HEALTH)
       : undefined,
     actionsBudget: budgetStatusLine(paths.root),
     fleetSpend: fleetSpendStatusLine(
