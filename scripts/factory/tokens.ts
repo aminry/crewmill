@@ -108,6 +108,7 @@ const DAY = /^\d{4}-\d{2}-\d{2}T/;
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 
 interface Request {
+  model?: string;
   key: string | undefined;
   day: string;
   usage: Usage;
@@ -414,11 +415,14 @@ const TOTAL_KEYS = [
   'output_tokens',
 ] as const;
 
+type UnpricedRequest = (model: string, file: string, session: string) => void;
+
 /** The usage in Codex rollouts on each of `days`, each response once. */
 export function readCodexUsage(
   files: string[],
   days: string[] | null,
   chunk = CHUNK,
+  onUnpriced?: (model: string, file: string) => void,
 ): Record<string, Usage> {
   const wanted = days && new Set(days);
   const seen = new Set<string>();
@@ -456,7 +460,7 @@ export function readCodexUsage(
       if (parsed.type === 'token_usage_record') {
         const usage = codexUsage(model, payload.usage, day);
         if (usage)
-          records.push({ key: keyOf(payload.response_id), day, usage });
+          records.push({ key: keyOf(payload.response_id), day, usage, model });
       } else if (
         parsed.type === 'event_msg' &&
         payload.type === 'token_count' &&
@@ -478,7 +482,7 @@ export function readCodexUsage(
         previous = now;
         const usage = codexUsage(model, fresh ? now : step, day);
         if (usage && usage.input + usage.cacheRead + usage.output > 0)
-          totals.push({ key: undefined, day, usage });
+          totals.push({ key: undefined, day, usage, model });
       }
     }
     for (const request of records.length ? records : totals) {
@@ -487,6 +491,7 @@ export function readCodexUsage(
         if (seen.has(request.key)) continue;
         seen.add(request.key);
       }
+      if (request.usage.unpriced) onUnpriced?.(request.model ?? '', file);
       addUsage((byDay[request.day] ??= emptyUsage()), request.usage);
     }
   }
@@ -785,6 +790,7 @@ function sessionUsageReader(dirs: ContextDirs) {
     record: Record<string, unknown>,
     from: number,
     days: string[] | null,
+    onUnpriced?: UnpricedRequest,
   ): Record<string, Usage> | null => {
     if (record.provider === 'claude') {
       const files = claudeFiles(record, dirs.projectsDir);
@@ -803,6 +809,8 @@ function sessionUsageReader(dirs: ContextDirs) {
         ? readCodexUsage(
             days ? files.filter((file) => modifiedSince(file, from)) : files,
             days,
+            CHUNK,
+            (model, file) => onUnpriced?.(model, file, session),
           )
         : null;
     }
@@ -1062,9 +1070,16 @@ export function sessionCostReader(dirs: ContextDirs, team: string) {
           ? recordCreated
           : 0;
     const from = Math.max(0, anchor - 60_000);
+    let unpricedReviews = 0;
     let byDay: Record<string, Usage> | null;
     try {
-      byDay = read(record, from, null);
+      byDay = read(record, from, null, (model, file, session) => {
+        if (
+          model === 'codex-auto-review' &&
+          !file.endsWith(`-${session}.jsonl`)
+        )
+          unpricedReviews++;
+      });
     } catch {
       return {
         status: 'unavailable',
@@ -1080,7 +1095,11 @@ export function sessionCostReader(dirs: ContextDirs, team: string) {
       };
     const days = Object.values(byDay);
     const total = days.length ? days.reduce(addUsage, emptyUsage()) : null;
-    if (total && total.unpriced > 0)
+    if (
+      total &&
+      total.unpriced > 0 &&
+      (total.dollars <= 0 || total.unpriced !== unpricedReviews)
+    )
       return {
         status: 'unavailable',
         reason: 'unpriced-model',
@@ -1099,7 +1118,7 @@ export function sessionCostReader(dirs: ContextDirs, team: string) {
         estimated: provider !== 'claude',
         ...(model ? { model } : {}),
         ...(created ? { created } : {}),
-        unpriced: 0,
+        unpriced: total.unpriced,
       };
     }
     return {

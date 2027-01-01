@@ -278,6 +278,12 @@ test('shared sessions, incomplete prices and truncated review history affect onl
     rounds: 1,
     usd: null,
   });
+  const partial = review('partial', 'reviewer', 1);
+  single.reviews[0] = partial;
+  // Both builder sessions belong to this issue.
+  expect(analyticsSnapshot(single).landings[0]!.usd).toBe(4 + 2 + 1);
+  partial.cost = { ...partial.cost!, estimated: true, unpricedRequests: 1 };
+  expect(analyticsSnapshot(single).landings[0]!.usd).toBeNull();
   single.reviews.length = 0;
   Object.assign(single.book.finished[a]!, { unpricedRequests: 1 });
   expect(analyticsSnapshot(single).landings[0]!.usd).toBeNull();

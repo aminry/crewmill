@@ -353,6 +353,7 @@ export function recoverTokens(
             row.startedAt ??
             row.requestedAt,
           ...(reading.estimated ? { estimated: true as const } : {}),
+          ...(reading.unpriced ? { unpricedRequests: reading.unpriced } : {}),
         });
       } else if (snap && reading.reason !== 'unpriced-model') {
         updates.set(row.id, {
