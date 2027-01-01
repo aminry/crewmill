@@ -54,7 +54,7 @@ export const REVIEW_POLICY_CLASSES: readonly {
  * Markdown that needs the strictest (`default`) review gates all the same, the
  * same list as `review.scriptReadMarkdown`: every session loads these as its rules.
  */
-export const G6_MARKDOWN = ['AGENTS.md', 'CLAUDE.md'];
+export const G6_MARKDOWN = ['AGENTS.md', 'CLAUDE.md', 'docs/notes/README.md'];
 
 export const needsG6 = (path: string): boolean => {
   if (path.split('/').includes('..') || G6_MARKDOWN.includes(path))

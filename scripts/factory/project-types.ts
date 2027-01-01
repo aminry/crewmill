@@ -39,6 +39,8 @@ export interface Reviewer {
   inDefault?: boolean;
   /** Earlier approvals also require a reproducible merge with matching modes. */
   requiresCleanMerge?: boolean;
+  /** This path supplies instructions, so even an identical patch needs a fresh approval. */
+  exactHeadPath?: string;
 }
 
 /** A check that must pass on the head, and the app that alone may publish it. */

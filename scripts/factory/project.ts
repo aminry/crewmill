@@ -27,6 +27,7 @@ import {
   settingsRevision,
 } from './project-bootstrap.ts';
 import { installationName, pathsWithName } from './installation.ts';
+import { protectedIndex, readReminders } from './role-reminders.ts';
 import { loadProjectSnapshot } from './project-file.ts';
 import {
   factoryLandingQueue,
@@ -491,6 +492,26 @@ export const gatesForPaths = REVIEW_POLICY.gatesForPaths;
 export const needsG6Review = (path: string) =>
   REVIEW_POLICY.gatesForPath(path).includes('g6');
 
+const reminderIndex = protectedIndex(defaults) && protectedIndex(config);
+
+export function withRoleReminders(
+  prompt: string,
+  role: string,
+  now = new Date(),
+) {
+  if (!reminderIndex) return prompt;
+  const target =
+    SEATS.find((seat) => seat.role === seatOf(role))?.label ?? role;
+  const block = readReminders(
+    PRODUCT_DIR,
+    PRODUCT_CONFIG_COMMIT,
+    reminderIndex,
+    target,
+    now,
+  );
+  return block ? prompt + '\n\n' + block : prompt;
+}
+
 const { landing, ...factoryRest } = config.factory;
 delete factoryRest.mergeQueue;
 const factoryMergeQueue =
@@ -535,6 +556,10 @@ export const FACTORY: Project = {
       needed: REVIEW_POLICY.gateNeeded('g6'),
       inDefault: REVIEW_POLICY.gateInDefault('g6'),
       requiresCleanMerge: true,
+      ...(config.product.repo.toLowerCase() ===
+        factoryRest.repo.toLowerCase() && reminderIndex
+        ? { exactHeadPath: reminderIndex }
+        : {}),
     },
   ],
   landing: landing && {

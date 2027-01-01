@@ -50,6 +50,7 @@ import {
   REVIEW_SESSION_LIMITS,
   COMMIT_IDENTITY,
   TASK_PROJECT,
+  withRoleReminders,
 } from './project.ts';
 import type { ReviewSessionSettings } from './project-types.ts';
 import {
@@ -666,7 +667,10 @@ function startReview(
           workspace,
           scratch: cwd,
           home: deps.paths.root,
-          prompt,
+          prompt:
+            review.repo === PRODUCT.repo
+              ? withRoleReminders(prompt, role, deps.now())
+              : prompt,
         }),
       ).id;
     } catch (error) {

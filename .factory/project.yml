@@ -69,11 +69,12 @@ review:
       flags: ''
     - source: ^scripts\/factory\/dashboard\/public\/icon[\w-]*\.png$
       flags: ''
-  # No script parses these, but every session here loads them as its rules
-  # (CLAUDE.md imports AGENTS.md), so a change to them needs G6 as code does.
+  # Sessions load the rules and may select reminders from the area index.
+  # G6 reviews all three as code.
   scriptReadMarkdown:
     - AGENTS.md
     - CLAUDE.md
+    - docs/notes/README.md
   # Per-path review policy (owner decision 2026-12-19, issue 413): no AI review
   # for ordinary settings, docs and notes; G6 for code and review controls; at most
   # two rounds per gate on one PR. Overridable via `crewmill config apply`.
