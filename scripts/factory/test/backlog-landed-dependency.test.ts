@@ -930,7 +930,7 @@ describe('a dependency wait on a pull request number #N', () => {
     expect(ends(state, 20)).toEqual([{ issue: '11', by: 'closed' }]);
   });
 
-  test('a pull request error or foreign base repository keeps the dependent issue waiting', () => {
+  test('a pull request error, open state, or foreign base repository keeps the dependent issue waiting', () => {
     const failed = world(
       [issue(20, { body: 'Depends on: #41' })],
       ['Add the store (#41)'],
@@ -938,6 +938,14 @@ describe('a dependency wait on a pull request number #N', () => {
       { 41: { state: 'closed', merged: true, httpError: 'HTTP 502' } },
     );
     expect(waiting(failed.sync(), 20)).toEqual(['41']);
+
+    const inconsistent = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Add the store (#41)'],
+      [],
+      { 41: { state: 'open', merged: true, base: PRODUCT.base } },
+    );
+    expect(waiting(inconsistent.sync(), 20)).toEqual(['41']);
 
     const foreign = world(
       [issue(20, { body: 'Depends on: #41' })],

@@ -402,8 +402,8 @@ function mergedBasePullOnGitHub(
     if (result.code !== 0 || result.signal) return false;
     const pull = JSON.parse(result.stdout) as RestPull | null;
     if (!pull || typeof pull !== 'object' || Array.isArray(pull)) return false;
-    if (pull.number !== undefined && String(pull.number) !== id) return false;
-    if (pull.state !== undefined && pull.state !== 'closed') return false;
+    if (pull.number !== Number(id)) return false;
+    if (pull.state !== 'closed') return false;
     const baseRepo = pull.base?.repo?.full_name;
     if (
       baseRepo !== undefined &&
