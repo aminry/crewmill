@@ -1342,6 +1342,7 @@ export function mainHealthTick({
           (other) =>
             other.verdict !== 'skip' && !other.unread && isNewer(other, run),
         );
+      let streakOnly = false;
       for (const run of newest) {
         const had = known.get(run.id);
         if (
@@ -1362,21 +1363,23 @@ export function mainHealthTick({
             // green that clears, so nothing is judged for now. A run read
             // before whose second read fails keeps its record and holds nothing.
             else if (
+              !streakOnly &&
               (!had ||
                 had.updated !== run.updated ||
                 had.attempt !== run.attempt) &&
               at - Date.parse(run.updated) < UNREAD_WAIT_MS
             )
               unreadRecent = true;
-          } else partial = true;
+          } else if (streakOnly) break;
+          else partial = true;
         }
         // A green safety net or release settles health but says nothing about
         // consecutive nightlies. Keep reading up to the latest green nightly.
-        if (
-          known.get(run.id)?.verdict === 'green' &&
-          (!github.trackQuarantineStreaks || run.kind === 'nightly')
-        )
-          break;
+        if (known.get(run.id)?.verdict === 'green') {
+          if (!github.trackQuarantineStreaks || run.kind === 'nightly') break;
+          // Older evidence is best effort and must never delay health.
+          streakOnly = true;
+        }
       }
       // A retrying run disappears from `listed` while attempt 2 runs, or if
       // attempt 2 is cancelled. Re-check once 60 minutes have passed so an

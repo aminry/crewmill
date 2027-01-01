@@ -2702,6 +2702,7 @@ Routing, quarantine, the containment pause and the main-red notices go by the na
 
 It stays red until a green full run that started no earlier than the red runs and the active `main-red` quarantine count is within containment.
 With an explicit quarantine branch the watcher fetches its tip into the corresponding origin tracking ref before reading the list.
+Anyone who can write to this branch can suppress failures and change containment, so protect it like the base branch or grant write access only to the ledger writer.
 A failed fetch retains the last readable list.
 Status counts unexpired entries against the cap and shows current streaks when streak monitoring is enabled.
 The watch reminds the lead daily while occupancy reaches the warning level or a test meets the failure threshold.

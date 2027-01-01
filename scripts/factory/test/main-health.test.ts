@@ -996,6 +996,27 @@ describe('quarantined tests', () => {
     expires: '2026-12-20',
   };
 
+  test('older unread nightlies cannot delay a green safety net when tracking streaks', () => {
+    const h = harness();
+    h.github.trackQuarantineStreaks = true;
+    h.red(1, 1, [boards], { kind: 'nightly' });
+    h.run(2, 2);
+    const record = h.github.record;
+    h.github.record = (run) => (run.id === 1 ? null : record(run));
+    expect(h.tick(2.5).status).toBe('green');
+  });
+
+  test('reading older nightlies to the tick limit still judges the latest green run', () => {
+    const h = harness();
+    h.github.trackQuarantineStreaks = true;
+    for (let id = 1; id <= READS_PER_TICK; id++)
+      h.red(id, id / 100, [boards], { kind: 'nightly' });
+    h.run(READS_PER_TICK + 1, 2);
+    const state = h.tick(3);
+    expect(state.records).toHaveLength(READS_PER_TICK);
+    expect(state.status).toBe('green');
+  });
+
   test('warns on occupied slots and consecutive failures of the same active nightly test', () => {
     const h = harness();
     h.github.trackQuarantineStreaks = true;
