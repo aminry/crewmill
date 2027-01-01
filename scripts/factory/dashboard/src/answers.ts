@@ -33,6 +33,7 @@ import {
   type AskOption,
   stamp,
   textProblem,
+  deskOnlyApproval,
   requiresVerifiedAnswer,
 } from '../../schema.ts';
 import {
@@ -171,8 +172,6 @@ export class Answers implements AnswerRoutes {
       return fail(400, 'Expected a JSON object.');
     const body = raw as Record<string, unknown>;
     const ask = typeof body.ask === 'string' ? body.ask.trim() : '';
-    if (preparing && requiresVerifiedAnswer(ask, undefined))
-      return fail(403, 'Confirm this design separately.');
     if (!SLUG.test(ask)) return fail(400, 'Invalid ask slug.');
     if (typeof body.answer !== 'string' || !body.answer.trim())
       return fail(400, 'Answer is required.');
@@ -211,8 +210,10 @@ export class Answers implements AnswerRoutes {
       return fail(409, 'Ask is not open.');
     if (subject.fields.for !== 'owner')
       return fail(403, 'This ask is not addressed to the owner.');
-    if (subject.fields.approval !== undefined)
-      return fail(403, 'Approval asks cannot be answered from the dashboard.');
+    if (preparing && requiresVerifiedAnswer(ask, subject.fields.approval))
+      return fail(403, 'Confirm this answer separately.');
+    if (deskOnlyApproval(subject.fields.approval))
+      return fail(403, 'This approval cannot be answered here.');
 
     const kindOf = subject.fields.answer_kind;
     if (kindOf !== 'choice' && kindOf !== 'text' && kindOf !== 'ack')
@@ -250,6 +251,7 @@ export class Answers implements AnswerRoutes {
 
     const payload = buildAskChallengePayload({
       repository: PRODUCT_REPO.toLowerCase(),
+      approval: subject.fields.approval,
       ask,
       instance,
       question: String(subject.fields.question ?? ''),
@@ -316,10 +318,10 @@ export class Answers implements AnswerRoutes {
         body: { error: 'Invalid answer list or position.' },
       };
     const { project, ...payload } = batch.items[index]!;
-    if (requiresVerifiedAnswer(payload.ask, undefined))
+    if (requiresVerifiedAnswer(payload.ask, payload.approval))
       return {
         status: 403,
-        body: { error: 'Confirm this design separately.' },
+        body: { error: 'Confirm this answer separately.' },
       };
     if (
       batch.origin !== this.origin ||
@@ -371,8 +373,8 @@ export class Answers implements AnswerRoutes {
     // One-use: remove immediately before any check so replay always fails.
     this.challenges.delete(nonce);
 
-    if (pending.batch && requiresVerifiedAnswer(ask, undefined))
-      return fail(403, 'Confirm this design separately.');
+    if (pending.batch && requiresVerifiedAnswer(ask, pending.payload.approval))
+      return fail(403, 'Confirm this answer separately.');
     const nowMs = this.now();
     if (nowMs > pending.expiresAtMs) return fail(410, 'Challenge expired.');
 
@@ -463,10 +465,10 @@ export class Answers implements AnswerRoutes {
           refusalStatus = 403;
           return { refuse: 'This answer requires separate confirmation.' };
         }
-        if (subject.fields.approval !== undefined) {
+        if (deskOnlyApproval(subject.fields.approval)) {
           refusalStatus = 403;
           return {
-            refuse: 'Approval asks cannot be answered from the dashboard.',
+            refuse: 'This approval cannot be answered here.',
           };
         }
         const kindOf = subject.fields.answer_kind;
@@ -488,6 +490,7 @@ export class Answers implements AnswerRoutes {
         );
         const livePayload = buildAskChallengePayload({
           repository: PRODUCT_REPO.toLowerCase(),
+          approval: subject.fields.approval,
           ask,
           instance,
           question: String(subject.fields.question ?? ''),

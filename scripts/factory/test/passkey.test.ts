@@ -568,18 +568,20 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
     note = '',
     overrides: {
       by?: string;
+      approval?: 'production';
       question?: string;
       options?: { id: string; label: string }[];
       answer_kind?: 'choice' | 'text' | 'ack';
       answer_text?: string;
       signOverrides?: Parameters<typeof signAssertion>[2];
-      target?: { issue: string; repository: string };
+      target?: { issue?: string; repository: string };
     } = {},
   ) {
     const nonce = encodeBase64Url(Buffer.alloc(32, 0x22));
     const expires_at = '2026-12-10T05:02:00Z';
     const payload = buildAskChallengePayload({
       ...overrides.target,
+      ...(overrides.approval ? { approval: overrides.approval } : {}),
       ask: slug,
       instance,
       question: overrides.question ?? 'Enable fleet routing?',
@@ -855,7 +857,7 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
     },
   );
 
-  test('condition 6: refuses every approval class in the fold even with a valid passkey assertion', () => {
+  test('a routine signature cannot authorize any approval class', () => {
     const key = makeTestKey('iphone');
     for (const approval of APPROVALS) {
       const state = emptyState();
@@ -864,13 +866,96 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
         state,
         [
           JSON.stringify(askEvent(slug, { approval })),
-          JSON.stringify(makeOwnerResolve(key, slug, 1, '1')),
+          JSON.stringify(
+            makeOwnerResolve(key, slug, 1, '1', '', {
+              target: { repository: PRODUCT_REPO.toLowerCase() },
+            }),
+          ),
         ],
         { ownerKeys: [key.ownerKey], ownerOrigin: ORIGIN },
       );
       expect(state.subjects[`ask:${slug}`]!.state).toBe('open');
       expect(state.problems.ignored).toBe(1);
-      expect(state.problems.recent[0]!.reason).toContain('G6 condition 6');
+      expect(state.problems.recent[0]!.reason).toContain(
+        approval === 'production' ? 'challenge' : 'G6 condition 6',
+      );
+    }
+  });
+
+  test('production asks require a repository-bound production signature and other/unknown classes fail closed', () => {
+    const key = makeTestKey('iphone');
+    const repo = PRODUCT_REPO.toLowerCase();
+
+    // Valid v2 production-bound signature resolves a production ask.
+    const ok = emptyState();
+    foldLines(
+      ok,
+      [
+        JSON.stringify(askEvent('prod-ok', { approval: 'production' })),
+        JSON.stringify(
+          makeOwnerResolve(key, 'prod-ok', 1, '1', '', {
+            approval: 'production',
+            target: { repository: repo },
+          }),
+        ),
+      ],
+      { ownerKeys: [key.ownerKey], ownerOrigin: ORIGIN },
+    );
+    expect(ok.subjects['ask:prod-ok']).toMatchObject({
+      state: 'resolved',
+      fields: { answer: '1', answered_via: 'passkey' },
+    });
+    expect(ok.problems.ignored).toBe(0);
+
+    // Legacy v1 (no repository) signature is refused on production even when legacy proofs are allowed.
+    const legacy = emptyState();
+    foldLines(
+      legacy,
+      [
+        JSON.stringify(askEvent('prod-v1', { approval: 'production' })),
+        JSON.stringify(
+          makeOwnerResolve(key, 'prod-v1', 1, '1', '', {
+            approval: 'production',
+          }),
+        ),
+      ],
+      {
+        ownerKeys: [key.ownerKey],
+        ownerOrigin: ORIGIN,
+        allowLegacyOwnerProof: true,
+      },
+    );
+    expect(legacy.subjects['ask:prod-v1']!.state).toBe('open');
+    expect(legacy.problems.ignored).toBe(1);
+    expect(legacy.problems.recent[0]!.reason).toContain(
+      'does not belong to this repository',
+    );
+
+    // Defense-in-depth: applyEvent refuses unknown/non-production approvals directly.
+    for (const approval of [
+      'secret',
+      'billing',
+      'data',
+      'standing-exception',
+      'unknown',
+      '',
+      null,
+    ]) {
+      const state = emptyState();
+      const slug = `desk-${String(approval)}`;
+      expect(
+        applyEvent(state, askEvent(slug, { approval }), { line: 1 }),
+      ).toEqual([]);
+      const ignored = applyEvent(
+        state,
+        makeOwnerResolve(key, slug, 1, '1', '', {
+          approval: 'production',
+          target: { repository: repo },
+        }) as Parameters<typeof applyEvent>[1],
+        { ownerKeys: [key.ownerKey], ownerOrigin: ORIGIN, line: 2 },
+      );
+      expect(ignored.join('\n')).toContain('G6 condition 6');
+      expect(state.subjects[`ask:${slug}`]!.state).toBe('open');
     }
   });
 

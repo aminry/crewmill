@@ -1,3 +1,4 @@
+import { deskOnlyApproval } from '../../schema.ts';
 import { isGoalGraph, type GoalGraph } from '../../goal/graph.ts';
 import { askCardLinks, type AskLink } from '../../ask-links.ts';
 import { OPERATIONS_SUBJECT } from '../../project-operations.ts';
@@ -23,17 +24,21 @@ export const STALE_AFTER = 10 * MINUTE;
 /** How far back "what landed" and resolved incidents reach. */
 export const RECENT = 24 * HOUR;
 
-/**
- * Approval classes that are never answered on the dashboard (G6 condition 6,
- * the lead's ruling): the owner replies to the lead directly.
- */
+/** Desk-only approval labels. Unknown classes also require the lead. */
 export const GATED_APPROVALS: Record<string, string> = {
-  production: 'Production change',
   secret: 'Secret change',
   billing: 'Billing change',
   data: 'Data change',
   'standing-exception': 'Standing-approval exception',
 };
+
+function deskLabel(approval: unknown) {
+  if (!deskOnlyApproval(approval)) return undefined;
+  return typeof approval === 'string' &&
+    Object.hasOwn(GATED_APPROVALS, approval)
+    ? GATED_APPROVALS[approval]
+    : 'Needs the lead';
+}
 
 export interface Option {
   id: string;
@@ -65,6 +70,7 @@ export interface AskView {
   links: AskLink[];
   /** Set when the ask can only be answered through the lead. */
   gated?: string;
+  production?: boolean;
 }
 
 export interface AnsweredAskView {
@@ -374,7 +380,6 @@ export function ownerAsks(
     .map(([key, subject]): AskView => {
       const fields = subject.fields ?? {};
       const opts = options(fields.options);
-      const approval = str(fields.approval);
       const bodyEntry = state.ask_bodies?.[key];
       const recommend = opts.find((option) => option.id === fields.recommend);
       const summary = str(fields.summary)?.trim() || undefined;
@@ -408,12 +413,8 @@ export function ownerAsks(
         answerKind: str(fields.answer_kind) ?? 'choice',
         context: str(fields.context),
         links: askCardLinks(subject, repo, bodyEntry),
-        // Any approval class marks the ask as gated, an unknown one too: the
-        // safe reading of a tag the dashboard doesn't know is "ask the lead".
-        gated:
-          fields.approval !== undefined
-            ? (GATED_APPROVALS[approval ?? ''] ?? 'Needs the lead')
-            : undefined,
+        production: fields.approval === 'production',
+        gated: deskLabel(fields.approval),
       };
     })
     .sort(

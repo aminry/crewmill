@@ -720,7 +720,7 @@ export const ANSWER_KINDS = ['choice', 'text', 'ack'] as const;
 /**
  * What an ask would authorize (section 11, G6 condition 6): an owner answer to
  * one of these authorizes nothing until a passkey-verified resolve exists, and
- * the dashboard offers no answer control for it.
+ * only production can be signed individually on the dashboard.
  */
 export const APPROVALS = [
   'production',
@@ -729,6 +729,10 @@ export const APPROVALS = [
   'data',
   'standing-exception',
 ] as const;
+
+export function deskOnlyApproval(approval: unknown) {
+  return approval !== undefined && approval !== 'production';
+}
 
 // Goal approval asks bind an issue and design head (goal/approve.ts).
 // They need a dashboard signature and therefore omit the approval class.

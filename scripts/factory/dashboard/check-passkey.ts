@@ -211,6 +211,24 @@ try {
         ],
       },
     },
+    {
+      v: 1,
+      ts: '2026-12-10T04:55:00Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:release',
+      title: 'Deploy the release?',
+      fields: {
+        for: 'owner',
+        question: 'Deploy the release?',
+        approval: 'production',
+        answer_kind: 'choice',
+        options: [
+          { id: 'approve', label: 'Approve' },
+          { id: 'decline', label: 'Decline' },
+        ],
+      },
+    },
   ];
   writeFileSync(
     paths.log,
@@ -1072,6 +1090,37 @@ try {
     console.log(
       'PASS 5: local port shows zero passkey controls and links open cards to configured tailnetOrigin',
     );
+
+    const localRelease = localPage.locator('article#ask-release');
+    await localRelease.getByText('Production change.').waitFor();
+    assert(
+      (await localRelease.locator('a.button').getAttribute('href')) ===
+        `${origin}/#ask-release`,
+      'local production link opens the same tailnet ask',
+    );
+    const release = page.locator('main article#ask-release');
+    await release.getByText('Production change.').waitFor();
+    await release.locator('[data-option-id="approve"]').click();
+    await release.getByText('Confirm production change: Approve').waitFor();
+    assert(
+      current(paths).subjects['ask:release']?.state === 'open',
+      'review alone cannot approve a production change',
+    );
+    await release.getByRole('button', { name: 'Confirm with passkey' }).click();
+    await page
+      .locator('.answered-asks [data-key="answered:ask:release"]')
+      .waitFor({ timeout: 8000 });
+    const resolved = current(paths, {
+      ownerKeys: registeredKeys,
+      ownerOrigin: origin,
+    }).subjects['ask:release'];
+    assert(
+      resolved?.state === 'resolved' &&
+        resolved.fields.answer === 'approve' &&
+        resolved.fields.answered_by === 'owner:mac',
+      'production answer verifies on replay',
+    );
+    console.log('PASS: individual production approval with a passkey');
 
     const panel = page.locator('dialog.panel[open] .passkeys');
     const openPanel = async () => {
