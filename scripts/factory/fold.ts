@@ -237,6 +237,8 @@ export interface FoldOptions {
   /** Optional configured tailnet origin to enforce alongside the event's origin. */
   ownerOrigin?: string;
   ownerProject?: string;
+  /** Search observes accepted answers only, after all desk authority checks. */
+  onResolution?: (subject: SubjectState, line: number) => void;
   /** Optional callback receiving every problem without the 50-entry recent cap. */
   onProblem?: (
     kind: 'malformed' | 'ignored',
@@ -306,6 +308,7 @@ export function foldLines(
       line,
       subjects: archive.subjects,
     }));
+  const retiredAsks = new Set<number>();
   for (const text of lines) {
     state.log_lines += 1;
     const line = state.log_lines;
@@ -335,7 +338,7 @@ export function foldLines(
       )
         ? retired.archive
         : state;
-    for (const reason of applyEvent(target, event, {
+    const reasons = applyEvent(target, event, {
       retired: !!retired,
       line,
       ownerKeys: getOwnerKeys,
@@ -343,7 +346,16 @@ export function foldLines(
       ownerOrigin: options.ownerOrigin,
       ownerProject: options.ownerProject,
       allowLegacyOwnerProof: options.allowLegacyOwnerProof,
-    })) {
+    });
+    if (options.onResolution && !reasons.length) {
+      if (retired && event.op === 'ask') retiredAsks.add(line);
+      if (!retired && event.op === 'resolve') {
+        const ask = target.subjects[event.subject]!;
+        if (!retiredAsks.has(Number(ask.fields.ask_instance)))
+          options.onResolution(ask, line);
+      }
+    }
+    for (const reason of reasons) {
       problem(state, 'ignored', line, reason);
       options.onProblem?.('ignored', { line, reason }, raw);
     }

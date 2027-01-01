@@ -88,6 +88,13 @@ describe('gh', () => {
     ).toContain(CREDENTIAL);
   });
 
+  test('desk search stays local', () => {
+    for (const session of [builder, review])
+      expect(
+        refusal('crewmill', ['decision-search', 'shipping'], session),
+      ).toBeTruthy();
+  });
+
   test('refuses an escape in a gh api path, which GitHub would decode past the segment checks', () => {
     for (const path of [
       'repos/owner/repo/key%73',

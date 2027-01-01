@@ -1701,6 +1701,147 @@ esac
     );
   });
 
+  test('local decision search scopes accepted answers to one active desk', () => {
+    const f = setupTwoProjectSeats('project-decision-search-');
+    const search = ['decision-search', 'shipping'];
+    const blog = ['--project', 'blog', ...search];
+    const lead = { PASEO_AGENT_ID: f.blogLead, FACTORY_AGENT_ROLE: 'lead' };
+    const ambiguous = f.command(search);
+    expect(ambiguous.status).toBe(2);
+    expect(ambiguous.stderr).toContain('name one with --project');
+    for (const denied of [
+      f.command(blog, { ...lead, FACTORY_AGENT_ROLE: 'backend-a' }),
+      f.command(blog, { ...lead, PASEO_AGENT_ID: f.shopLead }),
+    ]) {
+      expect(denied.status).toBe(2);
+      expect(denied.stderr).toContain('owner shell or current lead session');
+      expect(denied.stdout).toBe('');
+    }
+
+    function answer(
+      id: string,
+      value: string,
+      by = 'lead:db9944b3',
+      relayed = false,
+    ) {
+      const subject = 'ask:' + id;
+      return [
+        {
+          subject,
+          op: 'ask',
+          by: 'platform:b1b75648',
+          fields: {
+            for: relayed ? 'owner' : 'lead',
+            question: 'Shipping date?',
+            answer_kind: 'text',
+          },
+        },
+        {
+          subject,
+          op: 'resolve',
+          by,
+          fields: { answer: value, ...(relayed ? { relayed: true } : {}) },
+        },
+      ];
+    }
+    function log(home: string, events: object[]) {
+      writeFileSync(
+        join(home, 'events.jsonl'),
+        events
+          .map((event, i) =>
+            JSON.stringify({
+              v: 1,
+              ts: new Date(Date.UTC(2026, 0, 1, 0, 0, i))
+                .toISOString()
+                .replace('.000', ''),
+              ...event,
+            }),
+          )
+          .join('\n') + '\n',
+      );
+    }
+    const [opening, lateAnswer] = answer('spanning', 'answered after the cut');
+    const friday = 'Friday\n\x1b[31m\u009b\u202e\u{e0067}';
+    log(f.root, answer('sibling', 'private'));
+    log(f.blogHome, [
+      ...answer('old', 'retired'),
+      opening!,
+      {
+        op: 'repository',
+        by: 'collector:repository',
+        subject: 'collector:repository',
+        fields: { id: 1, slug: 'acme/blog', cut: '2026-01-01T00:00:02Z' },
+      },
+      lateAnswer!,
+      ...answer('denied', 'unauthorized', 'platform:b1b75648'),
+      ...answer('ship', friday),
+    ]);
+    for (const result of [f.command(blog), f.command(search, lead)]) {
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain('ask:spanning');
+      expect(result.stdout).not.toContain('\x1b');
+      expect(result.stdout).not.toContain('\u009b');
+      expect(result.stdout).not.toContain('\u202e');
+      expect(result.stdout).not.toContain('\u{e0067}');
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        reference: 'ask:ship',
+        answer: friday,
+        status: 'active',
+        by: 'lead:db9944b3',
+        via: 'direct',
+      });
+    }
+    expect(
+      f.command(['--project', 'blog', 'decision-search', 'FRIDAY']).stdout,
+    ).toContain('ask:ship');
+    log(f.blogHome, answer('forwarded', 'Tuesday', 'lead:db9944b3', true));
+    // Keep Git available for project selection but hide the installed key ref.
+    standIn(
+      join(f.root, 'bin', 'git'),
+      `#!/bin/sh
+if [ "$*" = "rev-parse --verify origin/main" ]; then exit 1; fi
+PATH=\${PATH#*:} exec git "$@"
+`,
+    );
+    const missingKeys = f.command(blog);
+    expect(missingKeys.stderr).toContain('Cannot verify signed owner answers');
+    expect(JSON.parse(missingKeys.stdout)).toMatchObject({
+      reference: 'ask:forwarded',
+      via: 'lead-relay',
+      status: 'active',
+    });
+    log(
+      f.blogHome,
+      Array.from({ length: 12 }, (_, index) =>
+        answer('reply-' + index, 'Monday', 'lead:00000000'),
+      ).flat(),
+    );
+    const latest = f.command(blog);
+    expect(latest.status, latest.stderr).toBe(0);
+    const rows = latest.stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(rows).toHaveLength(10);
+    expect(rows[0]).toMatchObject({
+      reference: 'ask:reply-11',
+      via: 'owner-shell',
+    });
+    expect(rows[9].reference).toBe('ask:reply-2');
+    log(f.blogHome, [
+      {
+        op: 'repository',
+        by: 'collector:repository',
+        subject: 'collector:repository',
+        fields: { id: 2, slug: 'acme/shop' },
+      },
+      ...answer('wrong', 'outside'),
+    ]);
+    const mismatch = f.command(blog);
+    expect(mismatch.status).not.toBe(0);
+    expect(mismatch.stdout).toBe('');
+  });
+
   test('refuses send, config and crewmill-task from the owner shell without --project', () => {
     const f = setupTwoProjectSeats('project-owner-shell-');
     for (const args of [
