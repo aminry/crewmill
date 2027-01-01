@@ -49,6 +49,11 @@ export function effectiveReviewPolicy(
 export function validateReviewPolicy(review: ProjectFile['review']): void {
   const policy = review.policy;
   if (!policy) return;
+  if (
+    policy.needsG6Delta !== undefined &&
+    typeof policy.needsG6Delta !== 'boolean'
+  )
+    throw new Error('project.review.policy.needsG6Delta must be a boolean');
   for (const path of policy.carryPaths ?? []) {
     const folded = path.toLowerCase();
     if (
@@ -179,6 +184,7 @@ export interface CompiledReviewPolicy {
    * the policy turns it off for the gate).
    */
   deltaReviews(gate: ReviewGate): boolean;
+  readonly needsG6Delta: boolean;
   guardedDelta(gate: ReviewGate): boolean;
   /**
    * Why a change to this path needs a full review from this gate rather than a
@@ -429,6 +435,7 @@ export function compiledReviewPolicy(
     gateInDefault,
     maxRoundsFor,
     deltaReviews,
+    needsG6Delta: policy.needsG6Delta === true,
     guardedDelta: (gate) => policy.guardedDelta?.[gate] === true,
     riskFor,
     isDeclarationPath,

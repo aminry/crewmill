@@ -489,7 +489,11 @@ The review is a full one instead, with the reason on its row, when the delta tou
 `crewmill review` prints the scope of each request it records, for example `(delta review of the change since <sha>, 2 paths)` or `(full review, not a delta from <sha>: <reason>)`, and the session start decides it again from the verdicts as they stand then.
 The reviewer's prompt names both heads and the merge base, gives the delta's paths, its conflicted paths and its diff, lists the checklist items for those paths, points at the earlier approval as context, and gives the commands to read the delta again in a scratch clone and to read the whole pull request.
 A delta verdict is an ordinary verdict on the new head: the merge job, carry and the review gates read it as any other.
-For a product's G6 the paths its `guarded-paths` hook guards are a risk tier too, under the legacy rule and under `review.policy.guardedPathsFloor`, since those are what make G6 owed there: a delta the hook guards, or a hook error, gives a full G6 review, and so does a pull request labelled for G6.
+For a product's G6 the paths its `guarded-paths` hook guards are a risk tier too, under the legacy rule and under `review.policy.guardedPathsFloor`, since those are what make G6 owed there: a delta the hook guards, or a hook error, gives a full G6 review, and a G6 label requires full review by default.
+Set `review.policy.needsG6Delta: true` to allow a product pull request labelled `needs-g6` to use a delta after G6 approved an earlier head.
+A `risk:` label always requires full G6 review.
+The opted-in delta must pass the guarded-paths hook even without `guardedPathsFloor`, unless `guardedDelta: { g6: true }` explicitly allows guarded deltas.
+All other delta checks still apply.
 The review policy sets risk tiers and the switch: `risk: [<gate>, ...]` on a class makes its paths a risk tier for those gates, `defaultRisk: [<gate>, ...]` does the same for paths no class matches, and `delta: { <gate>: false }` turns delta reviews off for a gate (a gate left out has them on).
 
 #### Self-check before a final review
