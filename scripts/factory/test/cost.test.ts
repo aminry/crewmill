@@ -34,7 +34,11 @@ import type { ContextDirs } from '../context.ts';
 import type { Usage } from '../tokens.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { factoryPaths } from '../log.ts';
-import { readAllReviews, readReviewArchive } from '../review-request.ts';
+import {
+  parseReviewRow,
+  readAllReviews,
+  readReviewArchive,
+} from '../review-request.ts';
 import { sweepReviews } from '../sweep-reviews.ts';
 import { FACTORY, PRODUCT_REPO, PROJECT, REVIEW_ROLES } from '../project.ts';
 import type { RunResult } from '../runner.ts';
@@ -1432,11 +1436,20 @@ describe('the review cost report by tier', () => {
       JSON.stringify([row]),
     );
     expect(recoverTokens(t.deps, day, day, true).reviews).toBe(1);
-    expect(readAllReviews(t.paths)[0]?.cost).toMatchObject({
+    const recovered = readAllReviews(t.paths)[0]!;
+    expect(recovered.cost).toMatchObject({
       amount: 0.3,
       estimated: true,
       unpricedRequests: 1,
     });
+    for (const unpricedRequests of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(
+        parseReviewRow({
+          ...recovered,
+          cost: { ...recovered.cost, unpricedRequests },
+        }),
+      ).toBeUndefined();
+    }
     const report = reviewCostReport(t.paths, stateWith(), day, day, t.dirs);
     expect(report).toContain('| not classified | 1 | 0 | 1 | $0.30 |');
     expect(report).toContain('Partial estimates exclude 1 unpriced');

@@ -8907,6 +8907,30 @@ describe('finished review cost capture and bounded retry', () => {
       ].join('\n') + '\n',
     );
 
+    const child = 'b2222222-2222-4222-8222-222222222223';
+    const timestamp = '2026-12-19T00:06:00Z';
+    writeFileSync(
+      join(rolloutDir, `rollout-2026-12-19T00-06-00-${child}.jsonl`),
+      [
+        { type: 'session_meta', payload: { id: child, session_id: thread } },
+        { type: 'turn_context', payload: { model: 'codex-auto-review' } },
+        {
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'codex-child-1',
+            usage: {
+              input_tokens: 100,
+              cached_input_tokens: 0,
+              cache_write_input_tokens: 0,
+              output_tokens: 10,
+            },
+          },
+        },
+      ]
+        .map((line) => JSON.stringify({ timestamp, ...line }))
+        .join('\n') + '\n',
+    );
+
     expect(f.verdict(agent.id, PRODUCT_REPO, 9202, 'g5')).toBe(0);
     agent.status = 'idle';
     f.tick({}, 'on', { dirs });
@@ -8916,6 +8940,7 @@ describe('finished review cost capture and bounded retry', () => {
     expect(retired.archivedAt).toBeDefined();
     expect(retired.cost?.amount).toBeCloseTo(2.75, 6);
     expect(retired.cost?.model).toBe('gpt-6.2-sol');
+    expect(retired.cost?.unpricedRequests).toBe(1);
     expect(retired.cost?.estimated).toBe(true);
     expect(f.archived).toEqual([agent.id]);
     expect(costSnapshots(f.paths)).toEqual([]);
