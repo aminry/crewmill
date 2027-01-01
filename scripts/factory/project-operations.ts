@@ -619,6 +619,7 @@ const reviewPolicyKeys = new Set([
   'default',
   'classes',
   'delta',
+  'needsG6Delta',
   'guardedDelta',
   'defaultRisk',
   'declarationPaths',

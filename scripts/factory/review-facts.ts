@@ -310,10 +310,13 @@ export function carriedFrom(
  * Whether the labels alone ask for G6: the label the project names, or any in
  * its risk family. One copy of the label half of the rule, for every decider.
  */
-export function labelsNeedG6(labels: readonly unknown[]): boolean {
+export function labelsNeedG6(
+  labels: readonly unknown[],
+  { riskOnly = false } = {},
+): boolean {
   return labels.some(
     (label) =>
-      label === PRODUCT.labels.needsG6 ||
+      (!riskOnly && label === PRODUCT.labels.needsG6) ||
       (typeof label === 'string' && label.startsWith(PRODUCT.labels.risk)),
   );
 }

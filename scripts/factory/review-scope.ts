@@ -173,7 +173,12 @@ export function decideScope(
     reviewer === 'g6' &&
     repo.toLowerCase() === PRODUCT_REPO.toLowerCase() &&
     repo.toLowerCase() !== FACTORY.repo.toLowerCase();
-  if (productG6 && labelsNeedG6((pull.labels ?? []).map(({ name }) => name)))
+  const labels = (pull.labels ?? []).map(({ name }) => name);
+  const labelledG6 = productG6 && labelsNeedG6(labels);
+  if (
+    labelledG6 &&
+    (!policy.needsG6Delta || labelsNeedG6(labels, { riskOnly: true }))
+  )
     return full('the pull request is labelled for G6');
   const base = pull.base?.sha;
   if (!base || !SHA.test(base) || !SHA.test(head))
@@ -196,7 +201,7 @@ export function decideScope(
   if (
     productG6 &&
     !policy.guardedDelta(reviewer) &&
-    (!policy.hasExplicitPolicy || policy.guardedPathsFloor) &&
+    (labelledG6 || !policy.hasExplicitPolicy || policy.guardedPathsFloor) &&
     checkGuardedPathsFailClosed(
       paths,
       undefined,
