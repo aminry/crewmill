@@ -180,7 +180,10 @@ function ago(now: Date, iso: string | null | undefined): string {
 }
 function dependencyEndText(end: DependencyEnd) {
   const name = end.issue.includes('#') ? end.issue : `#${end.issue}`;
-  if (end.by === 'landed') return `${name} landed in PR #${end.pr}`;
+  if (end.by === 'landed')
+    return end.issue === end.pr
+      ? `PR #${end.pr} landed`
+      : `${name} landed in PR #${end.pr}`;
   if (end.by === 'plan-task') return `${name} plan task ${end.task} done`;
   return `${name} closed`;
 }

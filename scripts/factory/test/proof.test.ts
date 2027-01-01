@@ -2,7 +2,12 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import type { FactoryState } from '../fold.ts';
-import { landedPulls, REVERTS_FILE, UnmatchedRevert } from '../proof.ts';
+import {
+  landedPulls,
+  readMain,
+  REVERTS_FILE,
+  UnmatchedRevert,
+} from '../proof.ts';
 import { PRODUCT } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -341,5 +346,26 @@ describe('reverts of queue and hand landings', () => {
     expect(
       standing(facts, main('Context change (#11)', 'Real work (#12)')),
     ).toEqual([12]);
+  });
+
+  test('readMain distinguishes a standing revert pull request from one that was itself reverted', () => {
+    const reverted = readMain(
+      state([11, 'Fix x'], [12, 'Revert "Fix x"']),
+      main('Fix x (#11)', 'Revert "Fix x" (#12)'),
+      root(),
+    );
+    expect(reverted.reverted.has(11)).toBe(true);
+    expect(reverted.reverted.has(12)).toBe(true);
+    expect(reverted.undone.has(11)).toBe(true);
+    expect(reverted.undone.has(12)).toBe(false);
+
+    const reapplied = readMain(
+      state([11, 'Fix x'], [12, 'Revert "Fix x"'], [13, 'Reapply "Fix x"']),
+      main('Fix x (#11)', 'Revert "Fix x" (#12)', 'Reapply "Fix x" (#13)'),
+      root(),
+    );
+    expect(reapplied.undone.has(11)).toBe(false);
+    expect(reapplied.undone.has(12)).toBe(true);
+    expect(reapplied.undone.has(13)).toBe(false);
   });
 });
