@@ -93,6 +93,8 @@ export interface HealthConfig {
    */
   testSteps?: readonly string[];
   quarantineFile?: string;
+  quarantineBranch?: string;
+  quarantineFailureStreak?: number;
   /** Main push runs and queue drafts, each with the job that logs its failure list. */
   sources?: MainHealthSources;
 }
@@ -1036,6 +1038,10 @@ export function healthGitHub(
   };
 
   return {
+    ...(config.quarantineBranch
+      ? { quarantineBranch: config.quarantineBranch }
+      : {}),
+    trackQuarantineStreaks: Boolean(config.quarantineFailureStreak),
     runs: () => {
       const ci = { repo, base, workflow: project.workflow };
       const dispatched = mainCIRuns(run, ci, 'workflow_dispatch');
@@ -1195,7 +1201,23 @@ export function healthGitHub(
     signal: signalOne,
     quarantine: () => {
       if (!config.quarantineFile) return [];
-      const ref = `refs/remotes/origin/${base}`;
+      const ref = `refs/remotes/origin/${config.quarantineBranch ?? base}`;
+      if (config.quarantineBranch) {
+        const fetched = run(
+          'git',
+          [
+            '-C',
+            project.checkout,
+            'fetch',
+            '--no-tags',
+            '--no-write-fetch-head',
+            'origin',
+            `+refs/heads/${config.quarantineBranch}:${ref}`,
+          ],
+          { timeoutMs: 20_000 },
+        );
+        if (fetched.code !== 0) return null;
+      }
       const listed = run('git', [
         '-C',
         project.checkout,

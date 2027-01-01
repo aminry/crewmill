@@ -1483,6 +1483,14 @@
           "uniqueItems": true,
           "items": { "$ref": "#/$defs/slug" }
         },
+        "quarantineBranch": { "$ref": "#/$defs/branch" },
+        "quarantineCap": { "$ref": "#/$defs/positiveInteger" },
+        "quarantineWarnAt": { "$ref": "#/$defs/positiveInteger" },
+        "quarantineFailureStreak": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 80
+        },
         "quarantineFile": { "$ref": "#/$defs/relativePath" },
         "standingLabels": {
           "type": "array",

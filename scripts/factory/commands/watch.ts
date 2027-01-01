@@ -595,10 +595,12 @@ export default {
       !watchJobOnly &&
       (all || rest.includes('--push')) &&
       (!onlySet ||
+        onlySet.has('quarantine-pressure') ||
+        onlySet.has('quarantine-streak') ||
         onlySet.has('main-green-overdue') ||
         onlySet.has('main-health-pause-lifted'))
     )
-      lines.push(...mainHealthAlerts(paths.root, now));
+      lines.push(...mainHealthAlerts(paths.root, now, MAIN_HEALTH));
     if (
       !watchJobOnly &&
       (all || rest.includes('--push')) &&

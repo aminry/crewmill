@@ -391,6 +391,8 @@ test('only the kinds in the table are ever sent', () => {
     'pr-blocked': 'owner',
     'recycle-due': 'agent',
     'main-push-red': 'lead',
+    'quarantine-pressure': 'lead',
+    'quarantine-streak': 'lead',
     'main-green-overdue': 'lead',
     'main-health-pause-lifted': 'lead',
     'main-revert': 'lead',
@@ -441,6 +443,21 @@ test('only the kinds in the table are ever sent', () => {
   ];
   expect(t.send(lines, 0)).toEqual([]);
   expect(t.sends).toEqual([]);
+});
+
+test('quarantine reminders wait a day even when counts rise', () => {
+  for (const kind of ['quarantine-pressure', 'quarantine-streak']) {
+    const t = setup();
+    const line = (count: number) => [
+      `ACTION ${kind} ref:main-health high ${count} quarantine warning`,
+    ];
+    t.send(line(3), 0);
+    t.send(line(4), 60);
+    expect(t.sends).toHaveLength(1);
+    expect(t.sends[0]).toContain(LEAD);
+    t.send(line(4), 1440);
+    expect(t.sends).toHaveLength(2);
+  }
 });
 
 test("the job's --only routed is every kind in ROUTES, so a new route cannot be left out of the job", () => {
