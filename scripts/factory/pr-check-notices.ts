@@ -766,7 +766,7 @@ function checkResult(
   request?: Requested & { unrequested: Set<string> },
   last?: Delivery['workflow'],
   reportRunning = false,
-  requireAdmission = false,
+  admission?: { refresh?: RefreshRun },
 ): Notice | null {
   // The listing is scoped to one workflow and head, newest first. Only
   // retire a stored red when this listing proves its exact attempt was
@@ -844,11 +844,21 @@ function checkResult(
       config.listedJobs.every((name) =>
         jobs.every((job) => job.name !== name || job.conclusion === 'success'),
       );
+    // Remember only the latest refresh. Keep walking for a full pass on
+    // this exact head before allowing any explicitly skipped work to count.
+    if (
+      admission &&
+      request &&
+      run === runs[0] &&
+      result === 'green' &&
+      reusableRefresh(jobs, config.requiredJobs, request.checks)
+    )
+      admission.refresh = { runId: run.id, attempt: run.run_attempt, jobs };
     if (result === 'green' && !hasRequiredJobs) continue;
     if (
       result === 'green' &&
       request &&
-      !(requireAdmission
+      !(admission
         ? admissionPassed(jobs, config.requiredJobs, request.checks)
         : requestedPassed(jobs, request.checks))
     ) {
@@ -1057,8 +1067,41 @@ function admissionPassed(
   );
 }
 
+interface RefreshRun {
+  runId: number;
+  attempt: number;
+  jobs: Job[];
+}
+
+function reusableRefresh(
+  jobs: Job[],
+  required: readonly string[],
+  requested: readonly string[],
+) {
+  if (
+    jobs.some(
+      (job) => job.conclusion !== 'success' && job.conclusion !== 'skipped',
+    )
+  )
+    return false;
+  if (!admissionPassed(jobs, [preQueueCheck], [])) return false;
+  // A missing job or an unresolved matrix name cannot establish reuse.
+  const names = [...required, ...requested];
+  return (
+    jobs.some(
+      (job) => job.conclusion === 'skipped' && names.includes(job.name),
+    ) &&
+    names.every(
+      (name) =>
+        jobs.some((job) => job.name === name) &&
+        jobs.every((job) => !standsFor(job, name) || job.name === name),
+    )
+  );
+}
+
 /** How a head's Pre-queue checks stand, by the newest decisive run of its Draft checks. */
 export interface PreQueueChecks {
+  refresh?: RefreshRun;
   runId: number;
   attempt: number;
   /** Newest workflow run observed on the head, even if it skipped required jobs. */
@@ -1108,6 +1151,7 @@ export function preQueueChecks(
   const latest = runs[0];
   if (!latest) return null;
   const pending = runs.some((run) => run.status !== 'completed');
+  const admission: { refresh?: RefreshRun } = {};
   const notice = checkResult(
     api,
     product,
@@ -1117,7 +1161,7 @@ export function preQueueChecks(
     request && { ...request, unrequested: new Set<string>() },
     undefined,
     false,
-    Boolean(request),
+    request ? admission : undefined,
   );
   if (!notice && (!request || pending)) return null;
   const jobs = notice?.jobs ?? [];
@@ -1143,7 +1187,15 @@ export function preQueueChecks(
   );
   const decidedAt = Date.parse(chosen.created_at ?? '');
   if (!Number.isFinite(since) || !Number.isFinite(decidedAt)) return null;
+  const refresh =
+    completeRun &&
+    notice?.result === 'green' &&
+    admission.refresh &&
+    chosen.id < latest.id
+      ? admission.refresh
+      : undefined;
   return {
+    ...(refresh ? { refresh } : {}),
     result: held || !notice ? 'held' : notice.result,
     since,
     decidedAt,

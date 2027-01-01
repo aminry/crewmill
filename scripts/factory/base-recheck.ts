@@ -431,7 +431,7 @@ export function includesLanding(
 function evidence(
   run: Runner,
   pull: RecheckPull,
-  checks: PreQueueChecks,
+  checks: Pick<PreQueueChecks, 'jobs'>,
   landing: string,
 ) {
   let merge: string | null;
@@ -469,7 +469,10 @@ function labelCutoff(previous: Asked | undefined, checks: PreQueueChecks) {
   return { run, attempt };
 }
 
-const isNewerRun = (asked: Asked, checks: PreQueueChecks) =>
+const isNewerRun = (
+  asked: Asked,
+  checks: Pick<PreQueueChecks, 'runId' | 'attempt'>,
+) =>
   checks.runId > (asked.run ?? 0) ||
   (checks.runId === asked.run && checks.attempt > (asked.attempt ?? 1));
 
@@ -502,11 +505,12 @@ export function recheckHold(
   // The jobs are read on each pass. A rerun gets its own attempt and must
   // present a new checkout receipt, even after another attempt succeeded.
   const verified = state.passed?.[pull.number];
-  const cached =
+  const hasReceipt = (candidate: Pick<PreQueueChecks, 'runId' | 'attempt'>) =>
     verified?.head === pull.head &&
     verified.commit === moved.commit &&
-    verified.run === checks?.runId &&
-    verified.attempt === checks?.attempt;
+    verified.run === candidate.runId &&
+    verified.attempt === candidate.attempt;
+  const cached = checks && hasReceipt(checks);
   const latestRun = checks?.latestRunId ?? checks?.runId ?? 0;
   const newerThanAsk = Boolean(checks && asked && isNewerRun(asked, checks));
   // An active ask already rejected runs up to asked.run. While a newer run on
@@ -517,7 +521,7 @@ export function recheckHold(
     Boolean(checks) &&
     checks!.runId !== latestRun &&
     !newerThanAsk;
-  const proof =
+  let proof =
     !checks?.completeRun || checks.running
       ? { reason: 'waiting for required jobs' }
       : !asked && checks.result === 'red'
@@ -529,8 +533,26 @@ export function recheckHold(
             : supersededByAsk
               ? { reason: 'waiting for required jobs' }
               : evidence(deps.run, pull, checks, moved.commit);
+  // Only a complete green on this head can supply skipped jobs. Verify
+  // the refresh's own checkout and bind the receipt to its run and attempt.
+  if (
+    proof.reason &&
+    checks?.refresh &&
+    checks.completeRun &&
+    checks.result === 'green' &&
+    !checks.running &&
+    (!asked || isNewerRun(asked, checks.refresh))
+  ) {
+    checks = { ...checks, ...checks.refresh };
+    proof = hasReceipt(checks)
+      ? { reason: null }
+      : evidence(deps.run, pull, checks, moved.commit);
+  }
   if (checks && !proof.reason && checks.result === 'green' && !asked?.refresh) {
-    if (!deps.write || (cached && !asked && !state.failures?.[pull.number]))
+    if (
+      !deps.write ||
+      (hasReceipt(checks) && !asked && !state.failures?.[pull.number])
+    )
       return null;
     return update(deps.root, (fresh) => {
       if (fresh.moved?.commit !== moved.commit)
