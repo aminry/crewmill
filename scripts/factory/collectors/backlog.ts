@@ -421,36 +421,30 @@ function mergedBasePullOnGitHub(
  * How a same-repository pull request referenced directly on `Depends on: #N`
  * has ended for its dependents, or null while it has not.
  *
- * A pull request already tracked in state (`pr:N`) ends only when its state is
- * `landed` and `main` still holds its landing (proving it targeted
- * `PRODUCT.base` and was not reverted). When `pr:N` is not in state, a GitHub
- * pull read confirms it merged into `PRODUCT.base` and `main` (when provided)
- * confirms it was not reverted. Open, closed-unmerged, and non-base merges
- * keep the dependent waiting.
+ * A pull request already tracked in state (`pr:N`) must have `state === 'landed'`;
+ * when absent from state, a GitHub pull read must confirm it merged into
+ * `PRODUCT.base`. In both cases `main` must be readable and hold the pull
+ * request's landing without having reverted it (a standing revert pull request
+ * itself still counts as landed until undone). Open, closed-unmerged, non-base,
+ * and not-yet-fetched merges keep the dependent waiting.
  */
 export function pullPrerequisiteEnd(
   state: FactoryState,
   id: string,
   main: () => MainLog | null,
   readPull?: (id: string) => boolean,
-  hasMain = true,
 ): DependencyEnd | null | typeof UNREAD {
   if (!/^[1-9]\d*$/.test(id)) return null;
   const number = Number(id);
   const tracked = knownStatePull(state, id);
   if (tracked) {
     if (tracked.state !== 'landed') return null;
-    const log = main();
-    if (!log) return UNREAD;
-    if (!log.landings.has(number) || log.reverted.has(number)) return null;
-    return { issue: id, by: 'landed', pr: id };
+  } else if (!readPull?.(id)) {
+    return null;
   }
-  if (!readPull?.(id)) return null;
-  if (hasMain) {
-    const log = main();
-    if (!log) return UNREAD;
-    if (log.reverted.has(number)) return null;
-  }
+  const log = main();
+  if (!log) return UNREAD;
+  if (!log.landings.has(number) || log.undone.has(number)) return null;
   return { issue: id, by: 'landed', pr: id };
 }
 
@@ -720,10 +714,7 @@ export function collectBacklog(
       : undefined;
   const pullEnd = (id: string) => {
     if (!pullEnds.has(id))
-      pullEnds.set(
-        id,
-        pullPrerequisiteEnd(state, id, mainOnce, readPull, Boolean(mainLog)),
-      );
+      pullEnds.set(id, pullPrerequisiteEnd(state, id, mainOnce, readPull));
     return pullEnds.get(id) ?? null;
   };
   for (const task of held) {

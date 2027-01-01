@@ -2,12 +2,14 @@ import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { candidates } from '../claims.ts';
 import { collect } from '../collect.ts';
-import { backlog } from '../collectors/backlog.ts';
+import { backlog, collectBacklog } from '../collectors/backlog.ts';
 import { appendLines, factoryPaths } from '../log.ts';
 import { PRODUCT, PRODUCT_REPO } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { current } from '../state.ts';
 import { statusLines } from '../status.ts';
+import { emptyState } from '../fold.ts';
+import { taskStore } from '../task-store/index.ts';
 import { input } from './status-fixture.ts';
 
 const now = new Date('2026-12-14T07:00:00Z');
@@ -746,7 +748,14 @@ describe('a dependency wait on a pull request number #N', () => {
       ],
       ['Add the store (#41)'],
       [],
-      { 41: { state: 'closed', merged: true, base: PRODUCT.base } },
+      {
+        41: {
+          state: 'closed',
+          merged: true,
+          base: PRODUCT.base,
+          baseRepo: PRODUCT_REPO,
+        },
+      },
     );
     const state = w.sync();
     expect(waiting(state, 20)).toEqual([]);
@@ -854,18 +863,144 @@ describe('a dependency wait on a pull request number #N', () => {
     expect(waiting(onGitHub.sync(), 20)).toEqual(['41']);
   });
 
-  test('unreadable main holds a PR dependency wait and remembers a prior end', () => {
-    const w = world(
+  test('unreadable main holds a PR dependency wait and remembers a prior end (in state and on GitHub)', () => {
+    const inState = world(
       [issue(20, { body: 'Depends on: #41' })],
       ['Add the store (#41)'],
       [landed(41, 'Add the store', {})],
     );
-    expect(waiting(w.sync(), 20)).toEqual([]);
-    w.log.main = ['Add the store (#41)', 'Revert "Something unknown" (#43)'];
-    const held = w.sync();
-    expect(waiting(held, 20)).toEqual(['41']);
-    expect(held.subjects['issue:20']?.fields.dependencies_seen_ended).toEqual([
-      '41',
+    expect(waiting(inState.sync(), 20)).toEqual([]);
+    inState.log.main = [
+      'Add the store (#41)',
+      'Revert "Something unknown" (#43)',
+    ];
+    const heldInState = inState.sync();
+    expect(waiting(heldInState, 20)).toEqual(['41']);
+    expect(
+      heldInState.subjects['issue:20']?.fields.dependencies_seen_ended,
+    ).toEqual(['41']);
+
+    const onGitHub = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Add the store (#41)'],
+      [],
+      { 41: { state: 'closed', merged: true, base: PRODUCT.base } },
+    );
+    expect(waiting(onGitHub.sync(), 20)).toEqual([]);
+    onGitHub.log.main = [
+      'Add the store (#41)',
+      'Revert "Something unknown" (#43)',
+    ];
+    const heldOnGitHub = onGitHub.sync();
+    expect(waiting(heldOnGitHub, 20)).toEqual(['41']);
+    expect(
+      heldOnGitHub.subjects['issue:20']?.fields.dependencies_seen_ended,
+    ).toEqual(['41']);
+  });
+
+  test('an untracked merged base PR absent from local main waits until main holds the landing', () => {
+    const w = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Other work (#40)'],
+      [],
+      { 41: { state: 'closed', merged: true, base: PRODUCT.base } },
+    );
+    expect(waiting(w.sync(), 20)).toEqual(['41']);
+    w.log.main = ['Other work (#40)', 'Add the store (#41)'];
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '41', by: 'landed', pr: '41' }]);
+  });
+
+  test('collectBacklog without mainLog fails closed for a merged pull request', () => {
+    const run: Runner = (_command, args) => {
+      const path = args[1] ?? '';
+      if (path.startsWith(`${endpoint}?state=open&`))
+        return ok([
+          {
+            number: 20,
+            id: 10_020,
+            title: 'Work 20',
+            labels: [{ name: 'role:platform' }, { name: 'wave:factory' }],
+            state: 'open',
+            state_reason: null,
+            closed_at: null,
+            body: 'Depends on: #41',
+            repository_url: repoUrl,
+            issue_dependencies_summary: {
+              blocked_by: 0,
+              total_blocked_by: 0,
+              blocking: 0,
+              total_blocking: 0,
+            },
+          },
+        ]);
+      if (path.startsWith(`${endpoint}?state=closed&`)) return ok([]);
+      if (path.endsWith('/issues/41'))
+        return ok({
+          number: 41,
+          id: 20_041,
+          title: 'PR 41',
+          labels: [],
+          state: 'closed',
+          body: '',
+          repository_url: repoUrl,
+          pull_request: { url: `${repoUrl}/pulls/41` },
+        });
+      if (path.endsWith('/pulls/41'))
+        return ok({
+          number: 41,
+          state: 'closed',
+          merged: true,
+          base: { ref: PRODUCT.base },
+        });
+      throw new Error(`unexpected: ${path}`);
+    };
+    const observations = collectBacklog(
+      taskStore(run),
+      emptyState(),
+      undefined,
+      now,
+      undefined,
+      run,
+    );
+    const dep = observations.find((obs) => obs.subject === 'issue:20');
+    expect(dep?.fields?.waiting_for_issues).toEqual(['41']);
+  });
+
+  test('a standing revert pull request clears a direct Depends on wait until it is itself reverted', () => {
+    const inState = world(
+      [issue(20, { body: 'Depends on: #43' })],
+      ['Add the store (#41)', 'Revert "Add the store" (#43)'],
+      [
+        landed(41, 'Add the store', {}),
+        landed(43, 'Revert "Add the store"', {}),
+      ],
+    );
+    const cleared = inState.sync();
+    expect(waiting(cleared, 20)).toEqual([]);
+    expect(ends(cleared, 20)).toEqual([
+      { issue: '43', by: 'landed', pr: '43' },
+    ]);
+    // Once the revert PR itself is reverted (reapplied), the wait resumes.
+    inState.log.main = [
+      'Add the store (#41)',
+      'Revert "Add the store" (#43)',
+      'Reapply "Add the store" (#44)',
+    ];
+    appendLines(inState.paths, [landed(44, 'Reapply "Add the store"', {})]);
+    expect(waiting(inState.sync(), 20)).toEqual(['43']);
+
+    const onGitHub = world(
+      [issue(20, { body: 'Depends on: #43' })],
+      ['Add the store (#41)', 'Revert "Add the store" (#43)'],
+      [],
+      { 43: { state: 'closed', merged: true, base: PRODUCT.base } },
+    );
+    const clearedGitHub = onGitHub.sync();
+    expect(waiting(clearedGitHub, 20)).toEqual([]);
+    expect(ends(clearedGitHub, 20)).toEqual([
+      { issue: '43', by: 'landed', pr: '43' },
     ]);
   });
 
