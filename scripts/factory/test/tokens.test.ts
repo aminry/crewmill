@@ -22,6 +22,7 @@ import {
   type Usage,
 } from '../tokens.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
+import { MODEL_ENTRIES } from '../model-routes.ts';
 import { utcDayOf } from '../prices.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PROJECT } from '../project.ts';
@@ -569,6 +570,53 @@ describe('[Shop#3501] list prices of the other harnesses', () => {
     expect(listPrice('claude-opus-5-5-high', tokens, DAY)).toBe(4);
     expect(listPrice('gemini-4-neon', tokens, DAY)).toBe(3);
     expect(listPrice('codex-auto-review', tokens, DAY)).toBeNull();
+  });
+
+  test('gpt-6.2-astra uses its short-context and >272k long-context cards', () => {
+    const short = {
+      input: 100_000,
+      write5m: 50_000,
+      write1h: 25_000,
+      read: 50_000,
+      output: 10_000,
+    };
+    // 100k*$8 + 50k*$10 + 25k*$20 + 50k*$0.40 + 10k*$40 per million = $2.22.
+    expect(listPrice('gpt-6.2-astra', short, DAY)).toBeCloseTo(2.22, 9);
+    expect(standardListPrice('gpt-6.2-astra', short, DAY)).toBeCloseTo(2.22, 9);
+
+    const long = {
+      input: 200_000,
+      write5m: 50_000,
+      write1h: 25_000,
+      read: 50_000,
+      output: 10_000,
+    };
+    // Prompt is 325k (>272k): 200k*$16 + 50k*$20 + 25k*$40 + 50k*$0.80 + 10k*$60 per million = $5.84.
+    expect(listPrice('gpt-6.2-astra', long, DAY)).toBeCloseTo(5.84, 9);
+    // Cumulative standard pricing stays on the short-context card:
+    // 200k*$8 + 50k*$10 + 25k*$20 + 50k*$0.40 + 10k*$40 per million = $3.02.
+    expect(standardListPrice('gpt-6.2-astra', long, DAY)).toBeCloseTo(3.02, 9);
+  });
+
+  test('every model routed in MODEL_ENTRIES resolves to a positive price card', () => {
+    const sample = {
+      input: 1000,
+      write5m: 0,
+      write1h: 0,
+      read: 0,
+      output: 1000,
+    };
+    for (const [route, entry] of Object.entries(MODEL_ENTRIES)) {
+      const model = entry.model ?? '';
+      expect(model, route).not.toBe('');
+      expect(Object.hasOwn(PRICES, model), `${route} (${model})`).toBe(true);
+      for (const day of [DAY, '2027-01-01']) {
+        const one = listPrice(model, sample, day);
+        const standard = standardListPrice(model, sample, day);
+        expect(one, `${route} (${model}) on ${day}`).toBeGreaterThan(0);
+        expect(standard, `${route} (${model}) on ${day}`).toBeGreaterThan(0);
+      }
+    }
   });
 });
 
@@ -1276,15 +1324,59 @@ describe('sessionCostReader', () => {
     );
     db.close();
 
-    // 3. Codex session on an unpriced model (gpt-6.2-astra) -> non-retryable.
-    const astraAgent = AGENT(3);
-    const astraThread = '33333333-3333-4333-8333-333333333333';
+    // 3. Codex session on an unpriced model (codex-auto-review) -> non-retryable.
+    const unpricedAgent = AGENT(3);
+    const unpricedThread = '33333333-3333-4333-8333-333333333333';
     h.agent(3, {
       provider: 'codex',
       role: 'reviewer',
-      session: astraThread,
+      session: unpricedThread,
       created: '2026-12-31T04:55:00.000Z',
     });
+    h.write(
+      join(
+        dirs.codexSessionsDir,
+        '2026',
+        '12',
+        '31',
+        `rollout-2026-12-31T04-55-00-${unpricedThread}.jsonl`,
+      ),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-31T04:55:00.000Z',
+          type: 'turn_context',
+          payload: { model: 'codex-auto-review' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T04:56:00.000Z',
+          type: 'token_usage_record',
+          payload: {
+            response_id: 'r-unpriced',
+            usage: {
+              input_tokens: 1000,
+              cached_input_tokens: 0,
+              cache_write_input_tokens: 0,
+              output_tokens: 200,
+            },
+          },
+        }),
+      ],
+    );
+
+    // 3b. Codex session on gpt-6.2-astra -> priced at list price, not unpriced-model.
+    const astraAgent = AGENT(10);
+    const astraThread = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    writeFileSync(
+      join(dirs.agentsDir, 'folder', `${astraAgent}.json`),
+      JSON.stringify({
+        id: astraAgent,
+        provider: 'codex',
+        config: { model: 'gpt-6.2-astra' },
+        labels: { team: TEAM, role: 'reviewer' },
+        createdAt: '2026-12-31T04:55:00.000Z',
+        persistence: { sessionId: astraThread },
+      }),
+    );
     h.write(
       join(
         dirs.codexSessionsDir,
@@ -1305,10 +1397,10 @@ describe('sessionCostReader', () => {
           payload: {
             response_id: 'r-astra',
             usage: {
-              input_tokens: 1000,
-              cached_input_tokens: 0,
-              cache_write_input_tokens: 0,
-              output_tokens: 200,
+              input_tokens: 100_000,
+              cached_input_tokens: 20_000,
+              cache_write_input_tokens: 10_000,
+              output_tokens: 10_000,
             },
           },
         }),
@@ -1361,7 +1453,7 @@ describe('sessionCostReader', () => {
         JSON.stringify({
           timestamp: '2026-12-31T04:55:00.000Z',
           type: 'turn_context',
-          payload: { model: 'gpt-6.2-astra' },
+          payload: { model: 'codex-auto-review' },
         }),
         JSON.stringify({
           timestamp: '2026-12-31T04:56:00.000Z',
@@ -1453,7 +1545,7 @@ describe('sessionCostReader', () => {
             output: 1000,
             costUsd: 0.5,
           },
-          'gpt-6.2-astra': {
+          'codex-auto-review': {
             input: 10_000,
             cacheWrite5m: 0,
             cacheWrite1h: 0,
@@ -1489,10 +1581,20 @@ describe('sessionCostReader', () => {
       created: '2026-12-31T04:50:00.000Z',
       unpriced: 0,
     });
-    expect(read(astraAgent)).toEqual({
+    expect(read(unpricedAgent)).toEqual({
       status: 'unavailable',
       reason: 'unpriced-model',
       retryable: false,
+    });
+    // 70k uncached input ($0.56) + 20k cached ($0.008) + 10k 30m write ($0.10) + 10k output ($0.40) = $1.068.
+    expect(read(astraAgent, Date.parse('2026-12-31T04:55:00Z'))).toEqual({
+      status: 'ok',
+      amount: 1.068,
+      provider: 'codex',
+      estimated: true,
+      model: 'gpt-6.2-astra',
+      created: '2026-12-31T04:55:00.000Z',
+      unpriced: 0,
     });
     expect(read(mixedAgent, Date.parse('2026-12-31T04:55:00Z'))).toEqual({
       status: 'unavailable',
