@@ -858,6 +858,7 @@ export function resolveReviewCost(
         created:
           detail?.createdAt ?? reading.created ?? review.startedAt ?? now,
         ...(reading.estimated ? { estimated: true as const } : {}),
+        ...(reading.unpriced ? { unpricedRequests: reading.unpriced } : {}),
       },
     };
   return { missing: { reason: reading.reason, retryable: reading.retryable } };

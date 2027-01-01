@@ -460,7 +460,11 @@ export function analyticsSnapshot(inputs: Inputs): AnalyticsSnapshot {
       }
       for (const [id, cost] of sessions)
         add(id, cost.unpricedRequests ? null : cost.cost);
-      for (const review of started) add(review.agent!, review.cost?.amount);
+      for (const review of started)
+        add(
+          review.agent!,
+          review.cost?.unpricedRequests ? null : review.cost?.amount,
+        );
       if (own.some((r) => !r.agent && !r.unstarted && r.startedAt))
         priced = false;
       return {

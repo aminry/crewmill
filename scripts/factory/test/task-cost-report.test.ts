@@ -467,6 +467,17 @@ describe('crewmill cost tasks', () => {
     expect(run(emptyState(), [claimOf(pruned, 24 * 6)]).missing).toEqual([]);
   });
 
+  test('a partial review retains known dollars and excludes its task from the median', () => {
+    const data = fixture();
+    const row = data.reviews[0]!;
+    row.cost = { ...row.cost!, estimated: true, unpricedRequests: 1 };
+    const result = taskCosts({ ...data, now: NOW, days: 7 });
+    const task = result.tasks.find((one) => one.issue === '101')!;
+    expect(task.total).toBe(9.75);
+    expect(task.missing).toEqual(['G5 round 1 on #11 has 1 unpriced request']);
+    expect(renderTaskCosts(result)).toContain('there is no median task');
+  });
+
   test('unpriced requests mark a task incomplete, and a short owner marker two tasks share assigns nothing', () => {
     const twinA = 'abcdef01-1111-4111-8111-111111111111';
     const twinB = 'abcdef01-2222-4222-8222-222222222222';

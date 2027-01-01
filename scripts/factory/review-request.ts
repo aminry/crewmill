@@ -218,6 +218,8 @@ export interface ReviewRequest extends ReviewTarget {
     created: string;
     /** True when priced from local transcripts at list price rather than runtime-reported dollars. */
     estimated?: true;
+    /** Child requests omitted from a partial list-price estimate. */
+    unpricedRequests?: number;
   };
 }
 
@@ -424,6 +426,9 @@ export function parseReviewRow(raw: unknown): ReviewRequest | undefined {
     (row.cost !== undefined &&
       row.cost.estimated !== undefined &&
       row.cost.estimated !== true) ||
+    (row.cost?.unpricedRequests !== undefined &&
+      (!Number.isSafeInteger(row.cost.unpricedRequests) ||
+        row.cost.unpricedRequests < 1)) ||
     !Number.isSafeInteger(row.attempts) ||
     row.attempts < 0 ||
     (row.startFailures !== undefined &&

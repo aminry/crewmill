@@ -128,6 +128,7 @@ export function reviewTierTable(
       { g5: 0, g6: 0, costed: 0, dollars: 0, landed: 0 },
     ]),
   );
+  let unpriced = 0;
   for (const request of requests) {
     if (
       request.repo !== PRODUCT_REPO ||
@@ -140,6 +141,7 @@ export function reviewTierTable(
     if (request.cost) {
       row.costed += 1;
       row.dollars += request.cost.amount;
+      unpriced += request.cost.unpricedRequests ?? 0;
     }
   }
   for (const subject of reportSubjects(state).flatMap((subjects) =>
@@ -173,6 +175,10 @@ export function reviewTierTable(
     '',
     "Product PR reviews only (the factory repository's own are left out). A session is counted under the tier its request recorded, by the day it started; a landed pull request under the highest tier any of its heads had. Nothing here changes which reviews a pull request gets.",
   );
+  if (unpriced)
+    lines.push(
+      `Partial estimates exclude ${unpriced} unpriced Codex auto-review request${unpriced === 1 ? '' : 's'}.`,
+    );
   return lines;
 }
 

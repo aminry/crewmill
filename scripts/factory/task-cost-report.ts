@@ -337,6 +337,11 @@ function taskRow(
     if (typeof amount === 'number' && Number.isFinite(amount))
       entry.dollars += amount;
     else entry.unknown += 1;
+    const unpriced = row.cost?.unpricedRequests;
+    if (unpriced)
+      missing.push(
+        `${gate} ${row.proofPlan ? 'proof plan' : `round ${round}`} on #${row.number} has ${unpriced} unpriced request${unpriced === 1 ? '' : 's'}`,
+      );
     entries.set(key, entry);
   }
   const reviewEntries = [...entries.values()].sort(

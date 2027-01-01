@@ -1012,7 +1012,39 @@ describe('[Shop#3501] Codex sessions', () => {
         (2_000 * 2 + 8_000 * 0.1 + 100 * 10) / 1e6,
       6,
     );
+    expect(sessionCostReader(c.dirs, TEAM)(AGENT(1))).toMatchObject({
+      status: 'ok',
+      amount: 0.852788,
+      estimated: true,
+      unpriced: 1,
+    });
   });
+
+  test.each([
+    ['codex-auto-review', 'gpt-6.2-sol'],
+    ['codex-auto-review', 'codex-auto-review'],
+    ['gpt-6.2-sol', 'unknown-child'],
+  ])(
+    'rejects incomplete pricing for parent %s and child %s',
+    (parent, child) => {
+      const c = codexHome();
+      for (const [id, model] of [
+        [THREAD, parent],
+        [REVIEW, child],
+      ] as const) {
+        c.write(join(c.archived, `rollout-2026-12-09T00-00-00-${id}.jsonl`), [
+          meta(id, THREAD),
+          turn(model),
+          record(id, '2026-12-09T03:00:00.000Z', 50, 0, 5),
+        ]);
+      }
+      expect(sessionCostReader(c.dirs, TEAM)(AGENT(1))).toEqual({
+        status: 'unavailable',
+        reason: 'unpriced-model',
+        retryable: false,
+      });
+    },
+  );
 
   test('a rollout from before the records is read from its running total', () => {
     const total = (ts: string, input: number, cached: number, output: number) =>
