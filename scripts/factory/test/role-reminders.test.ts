@@ -10,7 +10,7 @@ import { fixtureGit, projectFixture } from './project-fixture.ts';
 
 const { protectedIndex, readReminders, reminderBlock } = reminders;
 
-// Opt the example project into the same floor as the factory index.
+// Exercise the factory's own repository with the example project's area path.
 vi.mock('../project-file.ts', async (load) => {
   const actual = await load<typeof import('../project-file.ts')>();
   return {
@@ -19,6 +19,7 @@ vi.mock('../project-file.ts', async (load) => {
       ...args: Parameters<typeof actual.loadProjectSnapshot>
     ) {
       const snapshot = actual.loadProjectSnapshot(...args);
+      snapshot.config.factory.repo = snapshot.config.product.repo;
       snapshot.config.review.scriptReadMarkdown.push(
         snapshot.config.task.areas,
       );
@@ -33,6 +34,13 @@ const original = 'Check the rename source when selecting gates.';
 const corrected = 'Check both sides of each rename before selecting gates.';
 const index = (text: string) =>
   [header, '- backend 2027-01-01 ' + text, '## More'].join('\n');
+
+test('the factory assigns exact-head approval of its configured area index to G6', () => {
+  const guard = project.FACTORY.reviewers.find(
+    (reviewer) => reviewer.name === project.G6_NAME,
+  );
+  expect(guard?.exactHeadPath).toBe(project.TASK_PROJECT.areas);
+});
 
 test('the configured area index needs the script-read floor and G6', () => {
   const { review, task } = project.PROJECT_CONFIG;

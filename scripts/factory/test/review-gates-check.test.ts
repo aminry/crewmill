@@ -265,6 +265,24 @@ describe('reviewGatesCheck', () => {
     }
   });
 
+  test.each([0, 300])(
+    'an incomplete comparison of %i files cannot carry G6 for a protected index',
+    (count) => {
+      const change = ahead(
+        Array.from({ length: count }, (_, i) => file('src/file-' + i + '.ts')),
+      );
+      const stale = check(
+        {
+          comments: by(g5(NUMBER, HEAD), g6(OLD)),
+          compares: { [HEAD]: change, [OLD]: change },
+        },
+        project,
+      );
+      expect(stale.conclusion).toBe('failure');
+      expect(stale.summary).toContain('exact head');
+    },
+  );
+
   test('an approval of an earlier head carries when the change is the same, with the clean-merge proof for G6', () => {
     const { deps: d, cleanMerges } = deps({
       comments: by(g5(NUMBER, OLD), g6(OLD)),
