@@ -4,7 +4,7 @@ import { candidates } from '../claims.ts';
 import { collect } from '../collect.ts';
 import { backlog } from '../collectors/backlog.ts';
 import { appendLines, factoryPaths } from '../log.ts';
-import { PRODUCT_REPO } from '../project.ts';
+import { PRODUCT, PRODUCT_REPO } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { current } from '../state.ts';
 import { statusLines } from '../status.ts';
@@ -42,11 +42,25 @@ const issue = (number: number, extra: Partial<Fake> = {}): Fake => ({
   ...extra,
 });
 
+interface FakePull {
+  state: 'open' | 'closed';
+  merged: boolean;
+  base?: string;
+  baseRepo?: string;
+  /** Simulate HTTP 404 / error on the pull request read. */
+  httpError?: string;
+}
+
 /**
  * GitHub's issues, main's first-parent log (subjects oldest first) and the
  * factory state's own pull requests and plan tasks, as event lines.
  */
-function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
+function world(
+  issues: Fake[],
+  main: string[] = [],
+  seed: string[] = [],
+  pulls: Record<number, FakePull> = {},
+) {
   const paths = factoryPaths({
     FACTORY_HOME: testTempDir('shop-landed-dependency-'),
   });
@@ -138,8 +152,45 @@ function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
         ),
       );
     const single = /\/issues\/(\d+)$/.exec(path);
-    if (single && byNumber.has(Number(single[1])))
-      return ok(shape(byNumber.get(Number(single[1]))!));
+    if (single) {
+      const number = Number(single[1]);
+      if (byNumber.has(number)) return ok(shape(byNumber.get(number)!));
+      if (number in pulls) {
+        const pull = pulls[number]!;
+        if (pull.httpError)
+          return { code: 1, stdout: '', stderr: pull.httpError };
+        return ok({
+          number,
+          id: 20_000 + number,
+          title: `PR ${number}`,
+          labels: [],
+          state: pull.state,
+          body: '',
+          repository_url: repoUrl,
+          pull_request: {
+            url: `${repoUrl}/pulls/${number}`,
+          },
+        });
+      }
+    }
+    const pullPath = /\/pulls\/(\d+)$/.exec(path);
+    if (pullPath) {
+      const number = Number(pullPath[1]);
+      if (number in pulls) {
+        const pull = pulls[number]!;
+        if (pull.httpError)
+          return { code: 1, stdout: '', stderr: pull.httpError };
+        return ok({
+          number,
+          state: pull.state,
+          merged: pull.merged,
+          base: {
+            ref: pull.base ?? PRODUCT.base,
+            ...(pull.baseRepo ? { repo: { full_name: pull.baseRepo } } : {}),
+          },
+        });
+      }
+    }
     throw new Error(`unexpected: ${command} ${args.join(' ')}`);
   };
   const sync = () => {
@@ -660,5 +711,247 @@ describe('a dependency wait ends when the prerequisite lands', () => {
     expect(text.indexOf('#20: #11 closed')).toBeLessThan(
       text.indexOf('#21: #11 closed'),
     );
+  });
+});
+
+describe('a dependency wait on a pull request number #N', () => {
+  test('a merged pull request in state targeting the base branch clears waiting_for_issues and allows dispatch', () => {
+    const w = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', {})],
+    );
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '41', by: 'landed', pr: '41' }]);
+    expect(state.subjects['issue:20']?.fields.dependencies_seen_ended).toEqual([
+      '41',
+    ]);
+    expect(claimable(state)).toContain('20');
+    // Already tracked in state, so no per-issue or per-PR GitHub call is needed.
+    expect(
+      w.calls.some(
+        (call) => call.endsWith('/issues/41') || call.endsWith('/pulls/41'),
+      ),
+    ).toBe(false);
+    const text = statusLines(input({ state, now })).join('\n');
+    expect(text).toContain('#20: PR #41 landed (Work 20)');
+  });
+
+  test('a merged pull request not in state targeting the base branch clears waiting_for_issues via GitHub', () => {
+    const w = world(
+      [
+        issue(20, { body: 'Depends on: #41' }),
+        issue(21, { body: 'Depends on: #41' }),
+      ],
+      ['Add the store (#41)'],
+      [],
+      { 41: { state: 'closed', merged: true, base: PRODUCT.base } },
+    );
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(waiting(state, 21)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '41', by: 'landed', pr: '41' }]);
+    expect(claimable(state)).toContain('20');
+    expect(claimable(state)).toContain('21');
+    // Shared across dependents: at most one pull read per pass.
+    expect(w.calls.filter((call) => call.endsWith('/pulls/41'))).toHaveLength(
+      1,
+    );
+  });
+
+  test('an open pull request keeps the dependent issue waiting (in state and on GitHub)', () => {
+    const inState = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      [],
+      [open(41, { github_open: true }, 'review')],
+    );
+    const stateFromState = inState.sync();
+    expect(waiting(stateFromState, 20)).toEqual(['41']);
+    expect(ends(stateFromState, 20)).toBeUndefined();
+    expect(claimable(stateFromState)).not.toContain('20');
+    expect(inState.calls).not.toContain('git log');
+
+    const onGitHub = world([issue(20, { body: 'Depends on: #41' })], [], [], {
+      41: { state: 'open', merged: false, base: PRODUCT.base },
+    });
+    const stateFromGitHub = onGitHub.sync();
+    expect(waiting(stateFromGitHub, 20)).toEqual(['41']);
+    expect(ends(stateFromGitHub, 20)).toBeUndefined();
+    expect(claimable(stateFromGitHub)).not.toContain('20');
+    expect(onGitHub.calls).not.toContain('git log');
+  });
+
+  test('a closed-unmerged pull request keeps the dependent issue waiting (in state and on GitHub)', () => {
+    const inState = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      [],
+      [
+        line({
+          by: 'collector:github',
+          op: 'set',
+          subject: 'pr:41',
+          state: 'closed',
+          fields: { merged: false },
+        }),
+      ],
+    );
+    const stateFromState = inState.sync();
+    expect(waiting(stateFromState, 20)).toEqual(['41']);
+    expect(ends(stateFromState, 20)).toBeUndefined();
+    expect(claimable(stateFromState)).not.toContain('20');
+
+    const onGitHub = world([issue(20, { body: 'Depends on: #41' })], [], [], {
+      41: { state: 'closed', merged: false, base: PRODUCT.base },
+    });
+    const stateFromGitHub = onGitHub.sync();
+    expect(waiting(stateFromGitHub, 20)).toEqual(['41']);
+    expect(ends(stateFromGitHub, 20)).toBeUndefined();
+    expect(claimable(stateFromGitHub)).not.toContain('20');
+  });
+
+  test('a pull request merged into a non-base branch keeps the dependent issue waiting (in state and on GitHub)', () => {
+    const inState = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Other work (#40)'],
+      [landed(41, 'Release fix', {})],
+    );
+    const stateFromState = inState.sync();
+    expect(waiting(stateFromState, 20)).toEqual(['41']);
+    expect(ends(stateFromState, 20)).toBeUndefined();
+    expect(claimable(stateFromState)).not.toContain('20');
+
+    const onGitHub = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Other work (#40)'],
+      [],
+      { 41: { state: 'closed', merged: true, base: 'release/1' } },
+    );
+    const stateFromGitHub = onGitHub.sync();
+    expect(waiting(stateFromGitHub, 20)).toEqual(['41']);
+    expect(ends(stateFromGitHub, 20)).toBeUndefined();
+    expect(claimable(stateFromGitHub)).not.toContain('20');
+    expect(onGitHub.calls).not.toContain('git log');
+  });
+
+  test('a merged base pull request that was reverted on main keeps the dependent issue waiting', () => {
+    const inState = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Add the store (#41)', 'Revert "Add the store" (#43)'],
+      [
+        landed(41, 'Add the store', {}),
+        landed(43, 'Revert "Add the store"', {}),
+      ],
+    );
+    expect(waiting(inState.sync(), 20)).toEqual(['41']);
+
+    const onGitHub = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Add the store (#41)', 'Revert "Add the store" (#43)'],
+      [],
+      { 41: { state: 'closed', merged: true, base: PRODUCT.base } },
+    );
+    expect(waiting(onGitHub.sync(), 20)).toEqual(['41']);
+  });
+
+  test('unreadable main holds a PR dependency wait and remembers a prior end', () => {
+    const w = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', {})],
+    );
+    expect(waiting(w.sync(), 20)).toEqual([]);
+    w.log.main = ['Add the store (#41)', 'Revert "Something unknown" (#43)'];
+    const held = w.sync();
+    expect(waiting(held, 20)).toEqual(['41']);
+    expect(held.subjects['issue:20']?.fields.dependencies_seen_ended).toEqual([
+      '41',
+    ]);
+  });
+
+  test('existing issue rules (open, not_planned, duplicate) and mistaken pr subjects are preserved', () => {
+    const w = world(
+      [
+        issue(11, { state: 'closed', state_reason: 'completed' }),
+        issue(12),
+        issue(13, { state: 'closed', state_reason: 'not_planned' }),
+        issue(14, { state: 'closed', state_reason: 'duplicate' }),
+        issue(20, { body: 'Depends on: #11, #12, #13, #14, #41' }),
+      ],
+      ['Add the store (#41)'],
+      [
+        landed(41, 'Add the store', {}),
+        // Agent mistakenly wrote a pr: subject for completed issue #11.
+        line({
+          by: 'platform:1a2b3c4d',
+          op: 'set',
+          subject: 'pr:11',
+          state: 'blocked',
+        }),
+      ],
+    );
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual(['12', '13', '14']);
+    expect(ends(state, 20)).toEqual([
+      { issue: '11', by: 'closed' },
+      { issue: '41', by: 'landed', pr: '41' },
+    ]);
+    // Issues 13 and 14 are known closed issues, so no pull lookups happen for them.
+    expect(
+      w.calls.some(
+        (call) => call.endsWith('/pulls/13') || call.endsWith('/pulls/14'),
+      ),
+    ).toBe(false);
+  });
+
+  test('a not_a_pr subject does not hide a completed issue', () => {
+    const w = world(
+      [
+        issue(11, {
+          state: 'closed',
+          state_reason: 'completed',
+          labels: ['wave:other'],
+        }),
+        issue(20, { body: 'Depends on: #11' }),
+      ],
+      [],
+      [
+        line({
+          by: 'collector:github',
+          op: 'set',
+          subject: 'pr:11',
+          state: 'closed',
+          fields: { merged: false, not_a_pr: true },
+        }),
+      ],
+    );
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '11', by: 'closed' }]);
+  });
+
+  test('a pull request error or foreign base repository keeps the dependent issue waiting', () => {
+    const failed = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Add the store (#41)'],
+      [],
+      { 41: { state: 'closed', merged: true, httpError: 'HTTP 502' } },
+    );
+    expect(waiting(failed.sync(), 20)).toEqual(['41']);
+
+    const foreign = world(
+      [issue(20, { body: 'Depends on: #41' })],
+      ['Add the store (#41)'],
+      [],
+      {
+        41: {
+          state: 'closed',
+          merged: true,
+          base: PRODUCT.base,
+          baseRepo: 'acme/other',
+        },
+      },
+    );
+    expect(waiting(foreign.sync(), 20)).toEqual(['41']);
   });
 });

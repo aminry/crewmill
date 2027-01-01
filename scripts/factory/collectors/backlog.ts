@@ -12,7 +12,7 @@ import { PLAN_ID, PRODUCT, TASK_PROJECT, PROJECT_CONFIG } from '../project.ts';
 import { isBuilderLabel, liveClaim, namesIssue } from '../claims.ts';
 import { BUNDLE_LABEL, issueParent, MAX_BUNDLE_MEMBERS } from '../bundles.ts';
 import { type Collector, type Observation } from '../collect.ts';
-import type { FactoryState } from '../fold.ts';
+import type { FactoryState, SubjectState } from '../fold.ts';
 import { factoryLogin, GOAL_LABEL } from '../goal/records.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
 import { refsOf } from '../pr-description.ts';
@@ -354,6 +354,106 @@ export function openPrerequisiteEnd(
   return { issue, by: 'landed', pr: last.pr };
 }
 
+const REPO_NAME =
+  /^(?!\.\.?$)[A-Za-z0-9][A-Za-z0-9_.-]*\/(?!\.\.?$)[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+interface RestPull {
+  number?: unknown;
+  state?: unknown;
+  merged?: unknown;
+  base?: { ref?: unknown; repo?: { full_name?: unknown } | null } | null;
+}
+
+/**
+ * A collector-confirmed pull request subject in state, or null when absent,
+ * marked `not_a_pr`, or only written with an agent-owned state (which could
+ * be a mistaken bare number for an issue).
+ */
+function knownStatePull(state: FactoryState, id: string): SubjectState | null {
+  const pull = state.subjects[`pr:${id}`];
+  if (!pull || pull.kind !== 'pr' || pull.fields.not_a_pr === true) return null;
+  if (
+    pull.state === 'landed' ||
+    pull.state === 'closed' ||
+    pull.state === 'in-train' ||
+    pull.state === 'draft' ||
+    pull.state === 'review' ||
+    pull.fields.github_open === true
+  )
+    return pull;
+  return null;
+}
+
+/**
+ * Whether GitHub reports `#id` in `repo` as a pull request merged into
+ * `PRODUCT.base`. Any error, 404, open/unmerged state or other base branch
+ * returns false.
+ */
+function mergedBasePullOnGitHub(
+  run: Runner,
+  repo: string,
+  id: string,
+): boolean {
+  if (!REPO_NAME.test(repo) || !/^[1-9]\d*$/.test(id)) return false;
+  try {
+    const result = run('gh', ['api', `repos/${repo}/pulls/${id}`], {
+      timeoutMs: 10_000,
+    });
+    if (result.code !== 0 || result.signal) return false;
+    const pull = JSON.parse(result.stdout) as RestPull | null;
+    if (!pull || typeof pull !== 'object' || Array.isArray(pull)) return false;
+    if (pull.number !== undefined && String(pull.number) !== id) return false;
+    if (pull.state !== undefined && pull.state !== 'closed') return false;
+    const baseRepo = pull.base?.repo?.full_name;
+    if (
+      baseRepo !== undefined &&
+      (typeof baseRepo !== 'string' ||
+        baseRepo.toLowerCase() !== repo.toLowerCase())
+    )
+      return false;
+    return pull.merged === true && pull.base?.ref === PRODUCT.base;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * How a same-repository pull request referenced directly on `Depends on: #N`
+ * has ended for its dependents, or null while it has not.
+ *
+ * A pull request already tracked in state (`pr:N`) ends only when its state is
+ * `landed` and `main` still holds its landing (proving it targeted
+ * `PRODUCT.base` and was not reverted). When `pr:N` is not in state, a GitHub
+ * pull read confirms it merged into `PRODUCT.base` and `main` (when provided)
+ * confirms it was not reverted. Open, closed-unmerged, and non-base merges
+ * keep the dependent waiting.
+ */
+export function pullPrerequisiteEnd(
+  state: FactoryState,
+  id: string,
+  main: () => MainLog | null,
+  readPull?: (id: string) => boolean,
+  hasMain = true,
+): DependencyEnd | null | typeof UNREAD {
+  if (!/^[1-9]\d*$/.test(id)) return null;
+  const number = Number(id);
+  const tracked = knownStatePull(state, id);
+  if (tracked) {
+    if (tracked.state !== 'landed') return null;
+    const log = main();
+    if (!log) return UNREAD;
+    if (!log.landings.has(number) || log.reverted.has(number)) return null;
+    return { issue: id, by: 'landed', pr: id };
+  }
+  if (!readPull?.(id)) return null;
+  if (hasMain) {
+    const log = main();
+    if (!log) return UNREAD;
+    if (log.reverted.has(number)) return null;
+  }
+  return { issue: id, by: 'landed', pr: id };
+}
+
 /**
  * What one open task's labels and title say. `blockers` are the IDs of
  * the tasks store dependencies name as blocking it, merged with the body's
@@ -588,6 +688,9 @@ export function collectBacklog(
   }
   // A prerequisite read outside the open list, when it turned out open.
   const readOpen = new Map<string, Task>();
+  // IDs already confirmed to be real issues (open list, closed wave list,
+  // GitHub blockers, or a successful `store.get` read), never pull requests.
+  const knownIssues = new Set(completed.keys());
   // How each open prerequisite has ended, read once a pass for all its
   // dependents that saw it end before, and once for the rest.
   const openEnds = new Map<string, ReturnType<typeof openPrerequisiteEnd>>();
@@ -609,13 +712,29 @@ export function collectBacklog(
       );
     return openEnds.get(key) ?? null;
   };
+  // How each direct pull-request prerequisite has ended, read once a pass.
+  const pullEnds = new Map<string, ReturnType<typeof pullPrerequisiteEnd>>();
+  const readPull =
+    run && store.kind === 'github-issues'
+      ? (id: string) => mergedBasePullOnGitHub(run, store.target, id)
+      : undefined;
+  const pullEnd = (id: string) => {
+    if (!pullEnds.has(id))
+      pullEnds.set(
+        id,
+        pullPrerequisiteEnd(state, id, mainOnce, readPull, Boolean(mainLog)),
+      );
+    return pullEnds.get(id) ?? null;
+  };
   for (const task of held) {
     const observation = facts(task);
     const dependencies = observation.fields.issue_dependencies;
     // A blocker's own state came with the read, so it needs no read of its own.
-    for (const [id, done] of blockers.get(task.id)?.completed ?? [])
+    for (const [id, done] of blockers.get(task.id)?.completed ?? []) {
+      knownIssues.add(id);
       // A blocker seen open now waits, whatever an earlier read this pass said.
       if (!completed.has(id) || !done) completed.set(id, done);
+    }
     const ends: DependencyEnd[] = [];
     // The dependencies this issue saw end before, and still sees ended or
     // could not judge this pass (main unread): it does not forget an end a
@@ -631,22 +750,33 @@ export function collectBacklog(
     const seen: string[] = [];
     const waiting = dependencies.filter((id) => {
       // Reuse this pass's open and closed lists. A prerequisite outside
-      // those lists gets a single store read shared by all its dependents.
+      // those lists gets a single store read shared by all its dependents,
+      // unless state already tracks it as a pull request.
       if (!completed.has(id) && /^[1-9]\d*$/.test(id)) {
-        const prerequisite = store.get(id);
-        if (prerequisite?.state === 'open') readOpen.set(id, prerequisite);
-        completed.set(
-          id,
-          prerequisite?.state === 'closed' &&
-            prerequisite.stateReason === 'completed',
-        );
+        if (knownStatePull(state, id)) {
+          completed.set(id, false);
+        } else {
+          const prerequisite = store.get(id);
+          if (prerequisite) knownIssues.add(id);
+          if (prerequisite?.state === 'open') readOpen.set(id, prerequisite);
+          completed.set(
+            id,
+            prerequisite?.state === 'closed' &&
+              prerequisite.stateReason === 'completed',
+          );
+        }
       }
       if (completed.get(id)) {
         ends.push({ issue: id, by: 'closed' });
         seen.push(id);
         return false;
       }
-      const end = openEnd(id, before.has(id));
+      const end =
+        open.has(`issue:${id}`) || readOpen.has(id)
+          ? openEnd(id, before.has(id))
+          : !knownIssues.has(id) && /^[1-9]\d*$/.test(id)
+            ? pullEnd(id)
+            : null;
       if (end === UNREAD) {
         if (before.has(id)) seen.push(id);
         return true;
