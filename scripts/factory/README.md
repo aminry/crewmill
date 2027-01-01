@@ -85,6 +85,7 @@ crewmill cost recover <first> <last> [--write]  preview or append missing UTC se
 crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
+crewmill decision-search <words...>  find the ten newest matching desk answers locally (owner or lead)
 crewmill dependency-notices
 crewmill doctor --first-app <owner/repo> <passing-sha> <failing-sha>  register the first Review gates App in an owner terminal
 crewmill doctor --publisher <owner/repo> <passing-sha> <failing-sha>  verify the existing Review gates App before setup
@@ -187,6 +188,14 @@ node scripts/factory/task.ts withdraw r2-allocation --reason "overtaken by event
 node scripts/factory/task.ts incident <slug> --severity prod --summary "..."
 node scripts/factory/task.ts list --kind pr --state ready
 ```
+
+From the owner shell or the registered local lead, run `crewmill --project <id> decision-search shipping date` to find the ten newest accepted answers containing both words across the question, answer and chosen label.
+On a single-project installation omit `--project <id>`.
+Each escaped JSON line includes the ask reference, answer date, recorded writer and channel.
+The desk marks a matching resolution active, a reopened or withdrawn ruling inactive and uncertain state unknown.
+Search replays the local event log with the installed owner keys and excludes retired history.
+Keep results in the local terminal since they can include private decisions.
+The relay refuses this command.
 
 To pause a pull request, the current lead or desk runs `crewmill-task blocked <number> "<reason>"` once.
 The command adds the repository's hold label, which the jobs read when they next check the pull request.
