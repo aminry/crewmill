@@ -37,6 +37,7 @@ import {
   COMMIT_IDENTITY,
   PRODUCT,
   PROJECT_CONFIG,
+  withRoleReminders,
   TASK_PROJECT,
 } from './project.ts';
 import { assignRoster, type PaseoAgent } from './roster.ts';
@@ -365,7 +366,11 @@ export function launchLead(
                 ? { FACTORY_PROJECT_ID: deps.env.FACTORY_PROJECT_ID }
                 : {}),
             },
-            prompt: firstLeadPrompt(root),
+            prompt: withRoleReminders(
+              firstLeadPrompt(root),
+              role,
+              new Date(at),
+            ),
             // The owner talks to the lead: its turns never wait behind the others'.
             interactive: true,
           },

@@ -1,3 +1,5 @@
+import { reminderBlock } from '../role-reminders.ts';
+import { paseoRunArgs } from '../runtime/index.ts';
 import { storeGeminiKey } from '../runtime/standalone/gemini-key.ts';
 // Exercise the private-file store even on a Mac with a real login keychain.
 vi.mock('node:os', async (original) => ({
@@ -286,6 +288,26 @@ describe('the standalone runtime', () => {
     expect(() =>
       runtime.list({ includeArchived: true, requireReadable: true }),
     ).toThrow();
+  });
+
+  test('the fresh standalone Claude turn receives the same advisory lines as Paseo', async () => {
+    const t = setup();
+    const block = reminderBlock(
+      '## Reviewed role reminders\n- backend 2099-01-01 Check both sides of a rename.',
+      'backend',
+      new Date('2027-01-01Z'),
+    );
+    const spec = {
+      role: 'backend-a',
+      entry,
+      workspace: t.work,
+      prompt: 'Read the area notes.\n\n' + block,
+    };
+    const expected = paseoRunArgs({ ...spec, workspace: 'wks_aabb' }).at(-1);
+    expect(expected).toContain('Check both sides');
+    const id = t.runtime().start(spec).id!;
+    await until(t.supervisor(), () => t.store.read(id).status === 'idle');
+    expect(t.readCalls()[0]!.prompt).toBe(expected);
   });
 
   test('a session survives a supervisor restart and resumes its provider session on the next message', async () => {

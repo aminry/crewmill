@@ -112,6 +112,7 @@ import {
   PRODUCT,
   REPORT_ONLY_ROLES,
   STANDING,
+  withRoleReminders,
   TASK_PROJECT,
 } from './project.ts';
 import type { NoticeSettings } from './project-types.ts';
@@ -1209,7 +1210,10 @@ export function sessionSpec(
         ? { FACTORY_PROJECT_ID: process.env.FACTORY_PROJECT_ID }
         : {}),
     },
-    prompt: promptFor(role, program, file, limited, closed, task, wake),
+    prompt: withRoleReminders(
+      promptFor(role, program, file, limited, closed, task, wake),
+      role,
+    ),
     // The owner talks to the desk: its turns never wait behind the others'.
     ...(role === TASK_PROJECT.desk ? { interactive: true } : {}),
     // A builder's prompt names files outside its worktree (its slot's

@@ -1,3 +1,5 @@
+import { reminderBlock } from '../role-reminders.ts';
+import { paseoRunArgs } from '../runtime/index.ts';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { writeInstallationSettings } from '../runtime/settings.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
@@ -1517,6 +1519,7 @@ it('starts a scripted Claude with just the subscription for its turn', () => {
       'printf "%s" "scripted-"',
       'printf "%s" "${1#scripted-}"',
       'echo ready',
+      'while IFS= read -r line; do printf "%s\\n" "$line"; done',
       'echo "$CLAUDE_CODE_OAUTH_TOKEN" >&2',
     ].join('\n'),
     { mode: 0o700 },
@@ -1533,12 +1536,27 @@ it('starts a scripted Claude with just the subscription for its turn', () => {
     expect(
       refuse([item, '--'], { CLAUDE_CODE_OAUTH_TOKEN: 'fixture' }),
     ).toContain('unexpected session variable');
+  const block = reminderBlock(
+    '## Reviewed role reminders\n- backend 2099-01-01 Check both sides of a rename.',
+    'backend',
+    new Date('2027-01-01T00:00:00Z'),
+  );
+  expect(block).toContain('Check both sides');
+  const initial = {
+    role: 'backend-a',
+    workspace: 'wks_aabb',
+    entry: { provider: 'claude' },
+    prompt: 'Read the area notes.\n\n' + block,
+  };
+  const prompt = paseoRunArgs(initial).at(-1);
+  expect(prompt).toBe(initial.prompt);
   for (const fake of ['scripted-one', 'scripted-two']) {
     const result = spawnSync(
       process.execPath,
       [wrapper, 'PATH=' + bin, '--', fake],
       {
         cwd: bin,
+        input: fake === 'scripted-one' ? '' : prompt + '\n',
         encoding: 'utf8',
         env: {
           CLAUDE_CODE_OAUTH_TOKEN: fake,
@@ -1550,6 +1568,9 @@ it('starts a scripted Claude with just the subscription for its turn', () => {
     );
     expect(result.status).toBe(0);
     expect(result.stderr).toBe('[redacted]\n');
-    expect(result.stdout).toBe('[redacted]ready\n');
+    if (fake === 'scripted-one')
+      expect(result.stdout).toBe('[redacted]ready\n');
+    else
+      expect(result.stdout).toBe('[redacted]ready\n' + initial.prompt + '\n');
   }
 });

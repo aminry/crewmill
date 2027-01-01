@@ -1,3 +1,4 @@
+import { protectedIndex } from '../role-reminders.ts';
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { parse } from 'yaml';
@@ -22,6 +23,9 @@ export const project = {
   ...FACTORY,
   reviewers: FACTORY.reviewers.map((reviewer, index) => ({
     ...reviewer,
+    ...(index === 1 && protectedIndex(config)
+      ? { exactHeadPath: config.task.areas }
+      : {}),
     inDefault: policy.gateInDefault(index === 0 ? 'g5' : 'g6'),
     needed: policy.gateNeeded(index === 0 ? 'g5' : 'g6'),
   })),
