@@ -99,6 +99,7 @@ describe('a product inside the app', () => {
       'model-routes.ts',
       'project-roles.ts',
       'review-policy.ts',
+      'role-reminders.ts',
       'watch-routes.ts',
       'project.schema.json',
       'project.ts',

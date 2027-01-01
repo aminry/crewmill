@@ -241,6 +241,48 @@ describe('reviewGatesCheck', () => {
     ).toBe('Waiting for G5');
   });
 
+  test('the reviewed area index requires G6 on this head even after a clean merge or rename', () => {
+    const index = 'docs/notes/README.md';
+    expect(policy.gatesForPath(index)).toContain('g6');
+    expect(project.reviewers[1]?.exactHeadPath).toBe(index);
+    const guarded = {
+      ...project,
+      reviewers: project.reviewers.slice(1),
+    };
+    for (const changed of [
+      file(index),
+      { ...file('README.md'), previous_filename: index },
+    ]) {
+      const change = ahead([changed]);
+      const world = { compares: { [HEAD]: change, [OLD]: change } };
+      expect(check(world, guarded).title).toContain('G6');
+      const stale = check({ ...world, comments: by(g6(OLD)) }, guarded);
+      expect(stale.summary).toContain('exact head');
+      expect(stale.conclusion).toBe('failure');
+      expect(
+        check({ ...world, comments: by(g6(HEAD)) }, guarded).conclusion,
+      ).toBe('success');
+    }
+  });
+
+  test.each([0, 300])(
+    'an incomplete comparison of %i files cannot carry G6 for a protected index',
+    (count) => {
+      const change = ahead(
+        Array.from({ length: count }, (_, i) => file('src/file-' + i + '.ts')),
+      );
+      const stale = check(
+        {
+          comments: by(g5(NUMBER, HEAD), g6(OLD)),
+          compares: { [HEAD]: change, [OLD]: change },
+        },
+        project,
+      );
+      expect(stale.conclusion).toBe('failure');
+      expect(stale.summary).toContain('exact head');
+    },
+  );
+
   test('an approval of an earlier head carries when the change is the same, with the clean-merge proof for G6', () => {
     const { deps: d, cleanMerges } = deps({
       comments: by(g5(NUMBER, OLD), g6(OLD)),

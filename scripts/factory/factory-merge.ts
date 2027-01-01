@@ -740,14 +740,32 @@ export function judgeGates(
   const approvedBy: GateJudgement['approvedBy'] = [];
   const reviewed: GateJudgement['reviewed'] = [{ head, change: change.files }];
   for (const reviewer of project.reviewers) {
-    const needed = fork
-      ? forkNeeds(reviewer)
-      : neededFor(reviewer, change.files, settingsOnly);
+    const exact = reviewer.exactHeadPath;
+    const touchesIndex =
+      exact &&
+      (change.files.length === 0 ||
+        change.files.length >= FILE_LIMIT ||
+        change.files.some(
+          ({ filename, previous_filename }) =>
+            filename === exact || previous_filename === exact,
+        ));
+    const needed = touchesIndex
+      ? 'it may change ' + exact
+      : fork
+        ? forkNeeds(reviewer)
+        : neededFor(reviewer, change.files, settingsOnly);
     if (needed === null) continue;
     const given = found.get(reviewer.name);
     const verdict = verdictProblem(reviewer, given, head, needed);
     if (verdict) {
       refused.push({ reviewer: reviewer.name, reason: verdict });
+      continue;
+    }
+    if (touchesIndex && given!.head !== head) {
+      refused.push({
+        reviewer: reviewer.name,
+        reason: `${exact} requires approval on the exact head ${short(head)}`,
+      });
       continue;
     }
     // A fork's approval counts on its exact head alone: a carry would read

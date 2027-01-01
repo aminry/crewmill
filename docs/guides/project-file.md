@@ -165,6 +165,35 @@ A head whose checks then fail stays out, and its owner is told once, or the lead
 A pull request already in the queue is not taken out, and a landing that only adds or changes files asks nothing.
 Without `sourcePaths`, nothing is asked again.
 
+## Reviewed role reminders
+
+List the exact `task.areas` file in `review.scriptReadMarkdown` and include `g6` in the default review gates.
+Land that protection before adding any reminders.
+The factory gate requires G6 on the current pull request head for this file, even after a clean merge.
+A project publishing its own Review gates must enforce the same rule for edits, deletions and both sides of renames, refusing carry when the list may be incomplete.
+Keep the index out of `carryPaths`.
+
+When a finding recurs, the lead writes an original, plain sentence about the check a role should make.
+Keep each project's advice in its own repository and leave pull request text, comments, verdicts, markup, links and control characters out.
+Add this section to the area index with one row per reminder, using the builder label shared by its slots or the session role for a standing seat.
+
+```markdown
+## Reviewed role reminders
+
+- backend 2027-03-31 Check both sides of each rename before selecting gates.
+```
+
+The date is the last UTC day to show the reminder.
+Use letters, numbers, spaces, commas, apostrophes and hyphens, with a single final period, question mark or exclamation point.
+The next heading ends the section.
+The advisory heading and up to four complete reminders in file order share a limit of five lines and 1,024 UTF-8 bytes.
+The factory reads a regular file of at most 256 KiB from the registered project's reviewed settings commit.
+A missing or unreadable index leaves the prompt alone.
+
+Report incorrect advice to the lead, who corrects or deletes the row by pull request.
+A new session or fresh handover picks up a landed correction when it loads that revision.
+An ordinary message or a resumed turn keeps the original session context.
+
 ## Reusing an approval
 
 The default for a guarded path is a full G6 review.
