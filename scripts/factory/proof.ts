@@ -13,6 +13,8 @@ export interface MainLog {
   landings: Map<number, { sha: string; at: string }>;
   /** Pull requests main has reverted and not restored since, and the reverts. */
   reverted: Set<number>;
+  /** Pull requests whose own landing on main was reverted and not restored since. */
+  undone: Set<number>;
 }
 
 export interface LandedPull {
@@ -236,7 +238,11 @@ export function readMain(
       for (const member of members.get(train) ?? []) reverted.add(member);
 
   /** The pull requests a revert took back, through any reverts between. */
-  const targets = (revert: Revert, seen = new Set<number>()): number[] => {
+  const targets = (
+    revert: Revert,
+    seen = new Set<number>(),
+    intermediate: number[] = [],
+  ): number[] => {
     const answer = answers.get(revert.key);
     if (answer) return answer;
     const unmatched = (reason: string) =>
@@ -286,6 +292,7 @@ export function readMain(
     // A revert of a revert reaches through to what the first one took back.
     if (!depthOf(title)) return [target];
     seen.add(target);
+    intermediate.push(target);
     return targets(
       {
         key: `#${target}`,
@@ -295,18 +302,33 @@ export function readMain(
         number: target,
       },
       seen,
+      intermediate,
     );
   };
+  const undone = new Set(reverted);
   // Oldest first, so the latest revert of a pull request has the last word.
-  for (const revert of reverts.sort((a, b) => a.at.localeCompare(b.at)))
-    for (const number of targets(revert))
-      if (depthOf(revert.title) % 2 || !depthOf(revert.title))
+  for (const revert of reverts.sort((a, b) => a.at.localeCompare(b.at))) {
+    const intermediate: number[] = [];
+    const depth = depthOf(revert.title);
+    for (const number of targets(revert, new Set(), intermediate)) {
+      if (depth % 2 || !depth) {
         reverted.add(number);
-      else reverted.delete(number);
+        undone.add(number);
+      } else {
+        reverted.delete(number);
+        undone.delete(number);
+      }
+    }
+    for (let index = 0; index < intermediate.length; index += 1) {
+      const target = intermediate[index]!;
+      if (index % 2 === 0) undone.add(target);
+      else undone.delete(target);
+    }
+  }
   // A revert's own landing proves nothing.
   for (const [number, title] of titles)
     if (depthOf(title) || named(number).length) reverted.add(number);
-  return { landings, reverted };
+  return { landings, reverted, undone };
 }
 
 /**
@@ -322,7 +344,10 @@ export function landedPulls(
 ): { pulls: LandedPull[]; main: MainLog } {
   const naming = namingPulls(state);
   if (!naming.length)
-    return { pulls: [], main: { landings: new Map(), reverted: new Set() } };
+    return {
+      pulls: [],
+      main: { landings: new Map(), reverted: new Set(), undone: new Set() },
+    };
   const main = readMain(state, run, directory);
   const pulls = naming.map(({ subject, criteria }) => {
     const pr = Number(subject.id);
