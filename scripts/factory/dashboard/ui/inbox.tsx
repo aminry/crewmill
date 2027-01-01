@@ -142,6 +142,7 @@ export function AskCardView({
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const live = interactive && !ask.gated;
+  const emptyChoice = ask.answerKind === 'choice' && !ask.options.length;
 
   function review(next: Pending) {
     setPending(next);
@@ -265,8 +266,9 @@ export function AskCardView({
       <>
         <IssueNote issue={ask.issue} />
         <p class="gate-note">
-          <b>{ask.gated}.</b> Give your approval in the desk session. Refer to{' '}
-          <code>ask:{ask.slug}</code> when you reply to the lead.
+          <b>{ask.gated}.</b> Give your approval in the desk session. Dashboard
+          answers are disabled for this approval class. Send{' '}
+          <code>ask:{ask.slug}</code> and your decision to the lead.
         </p>
       </>
     );
@@ -306,15 +308,19 @@ export function AskCardView({
     answer = (
       <div class="ask-controls" data-ask-slug={ask.slug}>
         {ask.answerKind === 'choice' ? options : null}
-        {ask.answerKind === 'choice' && ask.options.length ? (
+        {ask.answerKind === 'choice' ? (
           <div class="field">
-            <label for={`ask-other-${id}`}>Other answer</label>
+            <label for={`ask-other-${id}`}>
+              {emptyChoice ? 'Your answer' : 'Other answer'}
+            </label>
             <div class="inline">
               <input
                 type="text"
                 id={`ask-other-${id}`}
                 maxLength={500}
-                placeholder="Write another answer"
+                placeholder={
+                  emptyChoice ? 'Your answer' : 'Write another answer'
+                }
                 autoComplete="off"
                 value={other}
                 disabled={busy}
@@ -344,7 +350,11 @@ export function AskCardView({
                   else review(otherChoice);
                 }}
               >
-                Use other answer
+                {emptyChoice
+                  ? save
+                    ? 'Save draft'
+                    : 'Review answer'
+                  : 'Use other answer'}
               </button>
             </div>
           </div>
@@ -573,6 +583,16 @@ interface Draft {
   result?: string;
   sent?: boolean;
   blocked?: boolean;
+}
+
+function canBatch(card: AskCard & { interactive: boolean }) {
+  // Batch passkey validation requires two choices. Legacy cards can sign individually.
+  return (
+    card.interactive &&
+    !card.gated &&
+    !/^goal-\d+-[a-f0-9]{12}$/.test(card.slug) &&
+    (card.answerKind !== 'choice' || (card.boundOptions?.length ?? 0) >= 2)
+  );
 }
 
 function draftKey(card: AskCard) {
@@ -868,12 +888,7 @@ export function InboxView({
               </article>
             ))}
             {cards
-              .filter(
-                (card) =>
-                  !card.interactive ||
-                  card.gated ||
-                  /^goal-\d+-[a-f0-9]{12}$/.test(card.slug),
-              )
+              .filter((card) => !canBatch(card))
               .map((card) => (
                 <AskCardView
                   key={draftKey(card)}
@@ -884,12 +899,7 @@ export function InboxView({
             {views.interactive && (
               <AnswerQueue
                 review={activeReview}
-                cards={cards.filter(
-                  (card) =>
-                    card.interactive &&
-                    !card.gated &&
-                    !/^goal-\d+-[a-f0-9]{12}$/.test(card.slug),
-                )}
+                cards={cards.filter(canBatch)}
               />
             )}
           </div>

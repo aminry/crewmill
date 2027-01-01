@@ -588,6 +588,10 @@ function askDraft(
     one(parsed, 'kind') ?? (options.length ? 'choice' : 'text');
   if (!(ANSWER_KINDS as readonly string[]).includes(answerKind))
     throw new Usage(`--kind is one of ${ANSWER_KINDS.join(', ')}`);
+  if (answerKind === 'choice' && options.length < 2)
+    throw new Usage(
+      'a choice needs at least two --option "<id>: <label>" values',
+    );
   const fields: Record<string, unknown> = {
     for: forWhom,
     question,

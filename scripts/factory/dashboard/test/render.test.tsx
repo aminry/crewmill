@@ -1257,13 +1257,15 @@ describe('answer on the card: local link, tailnet controls and Seattle answered 
     state.subjects!['ask:prod-gate'] = {
       kind: 'ask',
       id: 'prod-gate',
-      title: 'Approve production cutover?',
       state: 'open',
       since: '2026-12-01T10:00:00Z',
       role: 'lead',
       fields: {
         for: 'owner',
-        question: 'Approve production cutover?',
+        question:
+          'Approve production cutover? ' +
+          'Review the plan. '.repeat(12) +
+          '\n\n- Check `status`',
         summary: 'Requires direct owner approval in the desk session.',
         answer_kind: 'choice',
         approval: 'production',
@@ -1319,7 +1321,64 @@ describe('answer on the card: local link, tailnet controls and Seattle answered 
       views(state, { interactive: true, log: [] }).inbox,
       'prod-gate',
     );
+    expect(tailnetGated).toMatch(
+      /<h3>Approve production cutover\?.{0,80}…<\/h3>/,
+    );
+    expect(tailnetGated).toContain('<li>Check <code>status</code></li>');
+    expect(tailnetGated).toContain('Dashboard answers are disabled');
     expect(tailnetGated).not.toMatch(/<button|<input/);
+  });
+
+  test('a legacy choice without options accepts a written answer on the tailnet', () => {
+    const { state } = tonight();
+    const ask = state.subjects!['ask:dashboard-push']!;
+    delete ask.title;
+    ask.fields = {
+      for: 'owner',
+      answer_kind: 'choice',
+      options: [],
+      question: 'OWNER: Proceed?\n\n- Run `check`\n- Wait <script>',
+    };
+    const card = askCard(
+      views(state, { interactive: true }).inbox,
+      'ask:dashboard-push',
+    );
+    expect(card).toContain('<h3>Proceed?</h3>');
+    expect(card).toContain('class="ask-body"');
+    expect(card).toContain('<li>Run <code>check</code></li>');
+    expect(card).toContain('&lt;script&gt;');
+    expect(card).toContain(
+      'for="ask-other-dashboard-push">Your answer</label>',
+    );
+    expect(card).toContain('Review answer</button>');
+    expect(card).not.toContain('Save draft');
+    expect(card).not.toContain('option-btn');
+    expect(askCard(views(state).inbox, 'ask:dashboard-push')).not.toMatch(
+      /<input|<button/,
+    );
+  });
+
+  test('a single legacy option signs separately and keeps a complete emoji in the heading', () => {
+    const { state } = tonight();
+    const ask = state.subjects!['ask:dashboard-push']!;
+    delete ask.title;
+    const prefix = 'a'.repeat(78) + '🌲';
+    ask.fields = {
+      for: 'owner',
+      answer_kind: 'choice',
+      options: [{ id: '1', label: 'Proceed' }],
+      question: prefix + ' and more',
+    };
+    const html = views(state, { interactive: true }).inbox;
+    const card = askCard(html, 'ask:dashboard-push');
+    expect(card).toContain('<h3>' + prefix + '…</h3>');
+    expect(card).toContain('option-btn');
+    expect(card).toContain('Use other answer</button>');
+    expect(card).not.toContain('Save draft');
+    expect(html).not.toMatch(
+      /class="draft-source"[^>]*><article[^>]*id="ask-dashboard-push"/,
+    );
+    expect(html.match(/id="ask-dashboard-push"/g)).toHaveLength(1);
   });
 
   test('tailnet view renders option buttons and the Other answer input', () => {
@@ -1329,6 +1388,9 @@ describe('answer on the card: local link, tailnet controls and Seattle answered 
       html,
     )?.[0];
     expect(card).toBeDefined();
+    expect(html).toMatch(
+      /class="draft-source"[^>]*><article[^>]*id="ask-dashboard-push"/,
+    );
     expect(card).toContain('class="ask-controls"');
     expect(card).toMatch(
       /<button type="button" class="option-btn"[^>]*>[^]*?Turn them on/,

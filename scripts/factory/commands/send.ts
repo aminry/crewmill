@@ -139,7 +139,9 @@ export async function routeMessage(
         env.FACTORY_AGENT_ROLE +
         ' "<answer>" or forward with crewmill-task decision ' +
         slug +
-        ' --for owner --question "<question>" --summary "<why it matters>".',
+        ' --for owner --question "<question>" --summary "<why it matters>"' +
+        ' --option "<id>: <label>" --option "<second-id>: <label>"' +
+        ' [--recommend "<id>" --why "<reason>"]. Omit the options for a free-text question.',
     ].join('\n'),
     true,
   );
