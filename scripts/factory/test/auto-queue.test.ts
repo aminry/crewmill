@@ -2244,6 +2244,45 @@ describe('a landing that deletes or renames source files', () => {
     expect(world.writes).toEqual([labelled]);
   });
 
+  test.each([
+    'current',
+    'coverage',
+    'ancestor',
+    'stale',
+    'missing',
+    'cancelled',
+    'failure',
+  ])(
+    'a requested suite skipped after an ask needs same-head green and a verified refresh (%s)',
+    (kind) => {
+      const { world, history, queue, asked } = recheck();
+      const configured = { ...settings, checks: ['Requested suite'] };
+      const landed = history.land(landedAt, moveCart);
+      world.heavy = 'success';
+      queue(at, configured);
+      expect(world.writes).toEqual([labelled]);
+
+      world.firstRunStarted = world.runStarted;
+      world.runOffset = 1;
+      world.runStarted = '2026-12-12T08:10:00Z';
+      if (kind === 'coverage') world.coverage = 'skipped';
+      else world.heavy = 'skipped';
+      if (kind === 'ancestor') history.world.headCommon = landed;
+      if (kind !== 'stale') history.world.checkoutBase = landed;
+      history.world.unreadableLog = kind === 'missing' || kind === 'ancestor';
+      if (kind === 'cancelled' || kind === 'failure')
+        world.workflowConclusion = kind;
+      queue('2026-12-12T08:12:00Z', configured);
+      if (['current', 'ancestor', 'coverage'].includes(kind)) {
+        expect(world.writes).toEqual([labelled, '@mergifyio queue']);
+        expect(asked()['3942']).toBeUndefined();
+      } else {
+        expect(world.writes).toEqual([labelled]);
+        expect(asked()['3942']).toBeDefined();
+      }
+    },
+  );
+
   test('a cheap current admission pass cannot inherit a skipped requested suite', () => {
     const { world, history, queue } = recheck();
     history.land(landedAt, moveCart);

@@ -207,7 +207,9 @@ In a project with `checks.request.sourcePaths` ([Check again after a landing mov
 It needs `kind: label`: the loader refuses `sourcePaths` on a dispatch request, whose run tests the branch head and which the pre-queue read does not see.
 Each auto-queue pass reads the base's head ref on GitHub (one request) and, when it moved, its commit list and the files of each first-parent landing since the last pass (`base-recheck.json`, whose first pass records the base only); `crewmill queue` and `crewmill requeue` read the same way.
 Both queue paths check whether the head already descends from the landing on GitHub or whether the deciding complete run's checkout log proves a test merge whose second parent is this head and whose first parent equals or descends from the landing.
-All required jobs must pass in the same attempt of a complete run; a newer partial run on the same head that skipped required jobs does not hide an already-proven complete pass and never counts as proof against a pre-landing pass.
+All required and requested jobs must pass together in one attempt on that head.
+The latest successful run can supply a newer checkout receipt if it passes Pre-queue checks, explicitly skips work covered by that complete pass and lists every admission job with only successful or skipped conclusions.
+The factory verifies the newer run's own test merge and records its run ID and attempt.
 An early pass on the right merge counts.
 After two minutes to let the merge settle, a head missing proof gets the same label request as `crewmill-task request-checks`, under `base-recheck.lock`.
 If the new run checked out a stale merge, the workflow refresh worker uses its guarded close and reopen once for that attempt.
