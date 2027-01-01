@@ -208,7 +208,8 @@ It needs `kind: label`: the loader refuses `sourcePaths` on a dispatch request, 
 Each auto-queue pass reads the base's head ref on GitHub (one request) and, when it moved, its commit list and the files of each first-parent landing since the last pass (`base-recheck.json`, whose first pass records the base only); `crewmill queue` and `crewmill requeue` read the same way.
 Both queue paths check whether the head already descends from the landing on GitHub or whether the deciding complete run's checkout log proves a test merge whose second parent is this head and whose first parent equals or descends from the landing.
 All required and requested jobs must pass together in one attempt on that head.
-The latest successful run can supply a newer checkout receipt if it passes Pre-queue checks, explicitly skips work covered by that complete pass and lists every admission job with only successful or skipped conclusions.
+The latest successful run can supply a newer checkout receipt if it passes Pre-queue checks, explicitly skips work covered by that complete pass and lists each admission job by its exact name.
+Every job in that run must succeed or be skipped.
 The factory verifies the newer run's own test merge and records its run ID and attempt.
 An early pass on the right merge counts.
 After two minutes to let the merge settle, a head missing proof gets the same label request as `crewmill-task request-checks`, under `base-recheck.lock`.
