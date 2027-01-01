@@ -189,10 +189,11 @@ node scripts/factory/task.ts incident <slug> --severity prod --summary "..."
 node scripts/factory/task.ts list --kind pr --state ready
 ```
 
-From the owner shell or the registered local lead, run `crewmill --project <id> decision-search shipping date` to find the ten newest accepted answers containing both words across the question, answer and chosen label.
+From the owner shell or the registered local lead, run `crewmill --project <id> decision-search shipping date` to find the ten newest accepted answers containing every search word across the question, answer and chosen label.
 On a single-project installation omit `--project <id>`.
 Each escaped JSON line includes the ask reference, answer date, recorded writer and channel.
-The desk marks a matching resolution active, a reopened or withdrawn ruling inactive and uncertain state unknown.
+Accepted answers are final and appear as active because the desk permits withdrawal only while the question is open.
+If the local owner key registry is unavailable, search warns that signed answers may be missing.
 Search replays the local event log with the installed owner keys and excludes retired history.
 Keep results in the local terminal since they can include private decisions.
 The relay refuses this command.

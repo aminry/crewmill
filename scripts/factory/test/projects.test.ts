@@ -1706,15 +1706,24 @@ esac
     const search = ['decision-search', 'shipping'];
     const blog = ['--project', 'blog', ...search];
     const lead = { PASEO_AGENT_ID: f.blogLead, FACTORY_AGENT_ROLE: 'lead' };
-    expect(f.command(search).status).toBe(2);
-    expect(
-      f.command(blog, { ...lead, FACTORY_AGENT_ROLE: 'backend-a' }).status,
-    ).toBe(2);
-    expect(
-      f.command(blog, { ...lead, PASEO_AGENT_ID: f.shopLead }).status,
-    ).toBe(2);
+    const ambiguous = f.command(search);
+    expect(ambiguous.status).toBe(2);
+    expect(ambiguous.stderr).toContain('name one with --project');
+    for (const denied of [
+      f.command(blog, { ...lead, FACTORY_AGENT_ROLE: 'backend-a' }),
+      f.command(blog, { ...lead, PASEO_AGENT_ID: f.shopLead }),
+    ]) {
+      expect(denied.status).toBe(2);
+      expect(denied.stderr).toContain('owner shell or current lead session');
+      expect(denied.stdout).toBe('');
+    }
 
-    function answer(id: string, value: string, by = 'lead:db9944b3') {
+    function answer(
+      id: string,
+      value: string,
+      by = 'lead:db9944b3',
+      relayed = false,
+    ) {
       const subject = 'ask:' + id;
       return [
         {
@@ -1722,12 +1731,17 @@ esac
           op: 'ask',
           by: 'platform:b1b75648',
           fields: {
-            for: 'lead',
+            for: relayed ? 'owner' : 'lead',
             question: 'Shipping date?',
             answer_kind: 'text',
           },
         },
-        { subject, op: 'resolve', by, fields: { answer: value } },
+        {
+          subject,
+          op: 'resolve',
+          by,
+          fields: { answer: value, ...(relayed ? { relayed: true } : {}) },
+        },
       ];
     }
     function log(home: string, events: object[]) {
@@ -1746,24 +1760,32 @@ esac
           .join('\n') + '\n',
       );
     }
+    const [opening, lateAnswer] = answer('spanning', 'answered after the cut');
+    const friday = 'Friday\n\x1b[31m\u009b\u202e\u{e0067}';
     log(f.root, answer('sibling', 'private'));
     log(f.blogHome, [
       ...answer('old', 'retired'),
+      opening!,
       {
         op: 'repository',
         by: 'collector:repository',
         subject: 'collector:repository',
-        fields: { id: 1, slug: 'acme/blog', cut: '2026-01-01T00:00:01Z' },
+        fields: { id: 1, slug: 'acme/blog', cut: '2026-01-01T00:00:02Z' },
       },
+      lateAnswer!,
       ...answer('denied', 'unauthorized', 'platform:b1b75648'),
-      ...answer('ship', 'Friday\n\x1b[31m'),
+      ...answer('ship', friday),
     ]);
     for (const result of [f.command(blog), f.command(search, lead)]) {
       expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain('ask:spanning');
       expect(result.stdout).not.toContain('\x1b');
+      expect(result.stdout).not.toContain('\u009b');
+      expect(result.stdout).not.toContain('\u202e');
+      expect(result.stdout).not.toContain('\u{e0067}');
       expect(JSON.parse(result.stdout)).toMatchObject({
         reference: 'ask:ship',
-        answer: 'Friday\n\x1b[31m',
+        answer: friday,
         status: 'active',
         by: 'lead:db9944b3',
         via: 'direct',
@@ -1772,6 +1794,22 @@ esac
     expect(
       f.command(['--project', 'blog', 'decision-search', 'FRIDAY']).stdout,
     ).toContain('ask:ship');
+    log(f.blogHome, answer('forwarded', 'Tuesday', 'lead:db9944b3', true));
+    // Keep Git available for project selection but hide the installed key ref.
+    standIn(
+      join(f.root, 'bin', 'git'),
+      `#!/bin/sh
+if [ "$*" = "rev-parse --verify origin/main" ]; then exit 1; fi
+PATH=\${PATH#*:} exec git "$@"
+`,
+    );
+    const missingKeys = f.command(blog);
+    expect(missingKeys.stderr).toContain('Cannot verify signed owner answers');
+    expect(JSON.parse(missingKeys.stdout)).toMatchObject({
+      reference: 'ask:forwarded',
+      via: 'lead-relay',
+      status: 'active',
+    });
     log(
       f.blogHome,
       Array.from({ length: 12 }, (_, index) =>

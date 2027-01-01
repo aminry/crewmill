@@ -28,7 +28,14 @@ export default {
       // Escape terminal controls, including C1 and bidirectional overrides.
       const line = JSON.stringify(result).replace(
         /[\u007f-\u009f\p{Cf}\u2028\u2029]/gu,
-        (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'),
+        (char) =>
+          char
+            .split('')
+            .map(
+              (unit) =>
+                '\\u' + unit.charCodeAt(0).toString(16).padStart(4, '0'),
+            )
+            .join(''),
       );
       process.stdout.write(line + '\n');
     }

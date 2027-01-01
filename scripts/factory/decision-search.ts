@@ -1,3 +1,4 @@
+import process from 'node:process';
 import { emptyState, foldLines, type SubjectState } from './fold.ts';
 import type { Paths } from './log.ts';
 import { loadOwnerKeysFromGit } from './passkey.ts';
@@ -15,6 +16,8 @@ function ruling(ask: SubjectState, line: number) {
   const label = options.find((option) => option.id === fields.answer)?.label;
   return {
     line,
+    // Only an open ask can be resolved, and accepted resolutions are final.
+    status: 'active',
     date: String(fields.answered_at),
     reference: 'ask:' + ask.id,
     by: fields.answered_by,
@@ -41,6 +44,10 @@ export function searchDecisions(paths: Paths, words: string[]) {
   // Replay from the beginning so a snapshot cannot hide an opening or its cut.
   // Use only the registry already installed locally, including its checkpoints.
   const registry = loadOwnerKeysFromGit({ skipFetch: true });
+  if (registry.error)
+    process.stderr.write(
+      'Cannot verify signed owner answers with the installed registry. Results may be incomplete.\n',
+    );
   const { tail, ownerRevocations } = loadRevocationTail(
     paths,
     0,
@@ -75,15 +82,5 @@ export function searchDecisions(paths: Paths, words: string[]) {
       return words.every((word) => content.includes(word));
     })
     .sort((a, b) => Date.parse(b.date) - Date.parse(a.date) || b.line - a.line)
-    .slice(0, 10)
-    .map((row) => {
-      const ask = state.subjects[row.reference]!;
-      const status =
-        ask.state === 'resolved' && ask.fields.answered_at === row.date
-          ? 'active'
-          : ask.state === 'withdrawn' || ask.state === 'open'
-            ? 'inactive'
-            : 'unknown';
-      return { ...row, status };
-    });
+    .slice(0, 10);
 }
