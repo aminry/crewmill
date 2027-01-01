@@ -962,7 +962,9 @@ A bare number is a pull request and a plan task ID is a task; anything else is `
 ## Routing questions to the owner
 
 Send `crewmill send lead "OWNER: <question>"` from a builder session.
-The live lead receives the question with commands to answer the builder directly or forward it with `crewmill-task decision <slug> --for owner --question "<question>" --summary "<why it matters>"`.
+The live lead receives the question with commands to answer the builder directly or forward it with `crewmill-task decision <slug> --for owner --question "<question>" --summary "<why it matters>" --option "1: <label>" --option "2: <label>"`.
+For a choice, provide at least two options and optionally add `--recommend 1 --why "<reason>"`.
+Omit options for a written answer.
 When the roster has no live lead, the factory opens the owner message directly.
 If session lookup or delivery fails without establishing that the lead is absent, check the error and retry.
 

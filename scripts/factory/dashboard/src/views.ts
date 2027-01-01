@@ -102,11 +102,18 @@ export function askCard(
   options: { tailnetOrigin?: string; project?: string } = {},
 ): AskCard {
   const slug = ask.slug ?? ask.key.replace(/^ask:/, '');
+  // Keep the original question for passkey binding.
+  const question = ask.question.trim().replace(/^OWNER:\s*/, '');
+  const heading =
+    ask.title.trim().replace(/^OWNER:\s*/, '') || question || slug;
+  const firstLine = heading.split(/[\r\n]/, 1)[0]!.trim();
+  const title =
+    firstLine.length > 80 ? firstLine.slice(0, 79).trimEnd() + '…' : firstLine;
   const bodySource =
     ask.body && ask.body.trim()
       ? ask.body
-      : ask.question && ask.question.trim() !== ask.title.trim()
-        ? ask.question
+      : question && question !== title
+        ? question
         : '';
   return {
     instance: ask.instance,
@@ -114,7 +121,7 @@ export function askCard(
     boundOptions: ask.options,
     key: ask.key,
     slug,
-    title: ask.title,
+    title,
     ...(ask.summary ? { summary: ask.summary } : {}),
     ...(bodySource ? { bodyHtml: renderMarkdown(bodySource) } : {}),
     ...(ask.issue ? { issue: ask.issue } : {}),

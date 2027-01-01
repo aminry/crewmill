@@ -992,6 +992,29 @@ test('only the current lead session on the roster may open, update or resolve qu
   });
 });
 
+test.each([{ args: [] }, { args: ['--option', '1: Proceed'] }])(
+  'incomplete choices return usage errors ($args)',
+  ({ args }) => {
+    const { task } = setup();
+    expect(
+      task(
+        'decision',
+        'incomplete',
+        '--for',
+        'owner',
+        '--question',
+        'Proceed?',
+        '--summary',
+        'Pick a route.',
+        '--kind',
+        'choice',
+        ...args,
+      ),
+    ).toBe(2);
+    expect(task.err[0]).toContain('at least two --option');
+  },
+);
+
 test('resolve accepts --answer other --text on choice asks and refuses invalid options or missing/extra --text', () => {
   const { paths, task, as } = setup();
   const lead = as('lead', '69d7e7e6');
@@ -1178,6 +1201,9 @@ describe('owner inbox boundaries', () => {
           expect(skip).toBe(true);
           expect(notice).toContain('crewmill send platform');
           expect(notice).toContain('crewmill-task decision owner-msg-');
+          expect(notice).toContain('--option "<id>: <label>" --option');
+          expect(notice).toContain('--recommend');
+          expect(notice).toContain('--why');
           return result;
         },
       );
