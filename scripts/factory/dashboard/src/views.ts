@@ -96,6 +96,14 @@ function tailnetAskUrl(
   return `${parsed.origin}/${query}#ask-${encodeURIComponent(slug)}`;
 }
 
+function questionHeading(question: string) {
+  const firstLine = question.split(/[\r\n]/, 1)[0]!.trim();
+  const characters = Array.from(firstLine);
+  return characters.length > 80
+    ? characters.slice(0, 79).join('').trimEnd() + '…'
+    : firstLine;
+}
+
 /** An ask as its card shows it: the body rendered, only safe links kept. */
 export function askCard(
   ask: AskView,
@@ -104,14 +112,12 @@ export function askCard(
   const slug = ask.slug ?? ask.key.replace(/^ask:/, '');
   // Keep the original question for passkey binding.
   const question = ask.question.trim().replace(/^OWNER:\s*/, '');
-  const heading =
-    ask.title.trim().replace(/^OWNER:\s*/, '') || question || slug;
-  const firstLine = heading.split(/[\r\n]/, 1)[0]!.trim();
-  const characters = Array.from(firstLine);
+  const heading = ask.title.trim().replace(/^OWNER:\s*/, '');
+  // A distinct authored title may contain details absent from the question.
   const title =
-    characters.length > 80
-      ? characters.slice(0, 79).join('').trimEnd() + '…'
-      : firstLine;
+    heading && heading !== question
+      ? heading
+      : questionHeading(question || slug);
   const bodySource =
     ask.body && ask.body.trim()
       ? ask.body
