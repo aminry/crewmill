@@ -5,6 +5,8 @@
 // severe red pauses affected product task starts for at most two hours
 // (task-runner.ts), one standing issue records the streak, and the watch tells
 // the lead. A project opts in with `mainHealth` in its `.factory/project.yml`.
+import type { QuarantineOptions } from './project-types.ts';
+import { createHash } from 'node:crypto';
 import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -271,6 +273,7 @@ export interface HealthState extends Health {
   standing?: Standing;
   /** The last quarantine list that could be read. */
   quarantine?: Quarantined[];
+  quarantineBranch?: string;
   /** The labels this job added, by issue number, so a clear removes only them. */
   labelled: Labelled;
   synced?: { at: number; key: string };
@@ -284,6 +287,9 @@ export interface RecordContext {
 }
 
 export interface HealthGitHub {
+  /** Read nightly evidence even before the latest green safety net or release. */
+  trackQuarantineStreaks?: boolean;
+  quarantineBranch?: string;
   /** The completed full runs on main, or null when the list cannot be read. */
   runs(): FullRun[] | null;
   /** One run's verdict and failures, or null to read it again later. */
@@ -1336,6 +1342,7 @@ export function mainHealthTick({
           (other) =>
             other.verdict !== 'skip' && !other.unread && isNewer(other, run),
         );
+      let streakOnly = false;
       for (const run of newest) {
         const had = known.get(run.id);
         if (
@@ -1356,16 +1363,23 @@ export function mainHealthTick({
             // green that clears, so nothing is judged for now. A run read
             // before whose second read fails keeps its record and holds nothing.
             else if (
+              !streakOnly &&
               (!had ||
                 had.updated !== run.updated ||
                 had.attempt !== run.attempt) &&
               at - Date.parse(run.updated) < UNREAD_WAIT_MS
             )
               unreadRecent = true;
-          } else partial = true;
+          } else if (streakOnly) break;
+          else partial = true;
         }
-        // Nothing older than the newest green run can change the answer.
-        if (known.get(run.id)?.verdict === 'green') break;
+        // A green safety net or release settles health but says nothing about
+        // consecutive nightlies. Keep reading up to the latest green nightly.
+        if (known.get(run.id)?.verdict === 'green') {
+          if (!github.trackQuarantineStreaks || run.kind === 'nightly') break;
+          // Older evidence is best effort and must never delay health.
+          streakOnly = true;
+        }
       }
       // A retrying run disappears from `listed` while attempt 2 runs, or if
       // attempt 2 is cancelled. Re-check once 60 minutes have passed so an
@@ -1425,8 +1439,12 @@ export function mainHealthTick({
       return;
     }
     const quarantine = github.quarantine();
-    if (quarantine) state.quarantine = quarantine;
-    else out('The quarantine list could not be read; using the last one.');
+    if (quarantine) {
+      state.quarantine = quarantine;
+      if (github.quarantineBranch)
+        state.quarantineBranch = github.quarantineBranch;
+      else delete state.quarantineBranch;
+    } else out('The quarantine list could not be read; using the last one.');
     const before = state.status;
     const redSince = state.redSince;
     const infra = latestInfra(state.records);
@@ -1553,13 +1571,71 @@ export function mainHealthLine(root: string, now: Date): string {
   ].join('; ');
 }
 
+function streakId(key: string) {
+  return createHash('sha256').update(key).digest('hex').slice(0, 16);
+}
+
+function quarantineSummary(
+  state: HealthState,
+  now: Date,
+  options: QuarantineOptions,
+) {
+  const active = (state.quarantine ?? []).filter(
+    (entry) => endOf(entry.expires) > now.getTime(),
+  );
+  const slots = options.quarantineCap
+    ? `${active.length}/${options.quarantineCap}`
+    : String(active.length);
+  const streaks = new Map<string, { test: FailedTest; count: number }>();
+  if (options.quarantineFailureStreak && active.length) {
+    const nightly = state.records
+      .filter((run) => run.kind === 'nightly' && run.verdict !== 'skip')
+      .sort(byStart)
+      .reverse();
+    for (const [index, run] of nightly.entries()) {
+      if (run.unread || run.verdict === 'green') break;
+      for (const test of run.tests) {
+        const key = testKey(test);
+        const previous = streaks.get(key);
+        if (
+          previous?.count === index ||
+          (index === 0 && quarantinedTest(test, active, now))
+        )
+          streaks.set(key, { test, count: index + 1 });
+      }
+    }
+  }
+  return { occupied: active.length, slots, streaks };
+}
+
 /** Routed lift notices and the daily reminder after 12 h without a green run. */
-export function mainHealthAlerts(root: string, now: Date): string[] {
+export function mainHealthAlerts(
+  root: string,
+  now: Date,
+  options: QuarantineOptions = {},
+): string[] {
   if (existsSync(offFile(root))) return [];
   const state = readHealth(root);
   const hours = state && hoursSince(state.since, now);
   if (!state) return [];
   const lines: string[] = [];
+  const { occupied, slots, streaks } = quarantineSummary(state, now, options);
+  const warnAt = options.quarantineWarnAt ?? options.quarantineCap;
+  if (warnAt && occupied >= warnAt)
+    lines.push(
+      `ACTION quarantine-pressure ref:main-health high ${occupied} quarantine slots occupied: ${slots} (warning at ${warnAt})`,
+    );
+  for (const [key, { test, count }] of streaks) {
+    if (
+      !options.quarantineFailureStreak ||
+      count < options.quarantineFailureStreak
+    )
+      continue;
+    const id = streakId(key);
+    lines.push(
+      `ACTION quarantine-streak test:${id} failing ${count} consecutive nightly failures for ${code(test.file)} (test ${id}); see quarantine in status`,
+    );
+  }
   for (const lift of state.lifts ?? []) {
     if (
       (lift.run !== undefined &&
@@ -1604,11 +1680,23 @@ const endOf = (expires: string) =>
  * entry that ends within 24 h is flagged: once it lapses its failures count
  * against main's health again.
  */
-export function quarantineLines(root: string, now: Date): string[] {
+export function quarantineLines(
+  root: string,
+  now: Date,
+  options: QuarantineOptions = {},
+): string[] {
   const state = readHealth(root);
   const list = state?.quarantine;
-  if (!list) return [];
-  if (!list.length) return ['Quarantine list: empty'];
+  if (!state || !list) return [];
+  const { slots, streaks } = quarantineSummary(state, now, options);
+  const summary =
+    state.quarantineBranch ||
+    options.quarantineCap ||
+    options.quarantineWarnAt ||
+    options.quarantineFailureStreak
+      ? `, ${slots} active${state.quarantineBranch ? ' on origin/' + state.quarantineBranch : ''}`
+      : '';
+  if (!list.length) return [`Quarantine list: empty${summary}`];
   const at = now.getTime();
   const rows = [...list]
     .sort((a, b) => a.expires.localeCompare(b.expires))
@@ -1630,7 +1718,12 @@ export function quarantineLines(root: string, now: Date): string[] {
     (entry) => endOf(entry.expires) - at <= 24 * HOUR,
   ).length;
   return [
-    `Quarantine list: ${list.length} test${list.length === 1 ? '' : 's'}${soon ? `, ${soon} expired or expiring within 24 h` : ''}`,
+    `Quarantine list: ${list.length} test${list.length === 1 ? '' : 's'}${summary}${soon ? `, ${soon} expired or expiring within 24 h` : ''}`,
+    ...Array.from(
+      streaks,
+      ([key, { test, count }]) =>
+        `  ${streakId(key)} ${code([test.project, test.file, test.title].filter(Boolean).join(' › '))}: ${count} consecutive nightly failures`,
+    ),
     ...rows,
   ];
 }
