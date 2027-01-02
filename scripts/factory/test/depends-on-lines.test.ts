@@ -2,7 +2,11 @@
 // filed with `Depends on: issue N` lines read as no dependencies, so builders
 // started tasks before their prerequisites landed, and nothing said so.
 import { describe, expect, test } from 'vitest';
-import { issueFacts } from '../collectors/backlog.ts';
+import {
+  dependsOn,
+  dependsOnTable,
+  issueFacts,
+} from '../collectors/backlog.ts';
 import { unreadDependsOn } from '../claims.ts';
 import { emptyState, type SubjectState } from '../fold.ts';
 import {
@@ -162,5 +166,150 @@ describe('Depends on lines', () => {
       ['9', ['Depends on: PR #4']],
       ['31', ['- Depends on: #3']],
     ]);
+  });
+
+  test('Markdown Depends on table rows extract issue numbers, plan IDs, mixed lists, placeholders, and unread cells', () => {
+    const facts = (
+      body: string,
+      labels: string[] = ['role:platform'],
+      title = 'Work',
+    ) =>
+      issueFacts({
+        number: 50,
+        title,
+        labels: labels.map((name) => ({ name })),
+        body,
+      }).fields;
+
+    // Issue references in table rows populate issue_dependencies.
+    expect(
+      facts('| Field | Value |\n| --- | --- |\n| Depends on | #123 |\n'),
+    ).toMatchObject({
+      depends_on: [],
+      issue_dependencies: ['123'],
+      depends_on_unread: null,
+    });
+    expect(facts('| Depends on | #123, issue 456, Issue #789 |')).toMatchObject(
+      {
+        depends_on: [],
+        issue_dependencies: ['123', '456', '789'],
+        depends_on_unread: null,
+      },
+    );
+    expect(
+      facts(
+        '| **Depends on** | `#123`, `issue 456` |\r\nDepends on: #456, #999',
+      ),
+    ).toMatchObject({
+      depends_on: [],
+      issue_dependencies: ['123', '456', '999'],
+      depends_on_unread: null,
+    });
+    expect(facts('| Depends on | `#123, #124` |')).toMatchObject({
+      depends_on: [],
+      issue_dependencies: ['123', '124'],
+      depends_on_unread: null,
+    });
+
+    // Mixed plan IDs and issue numbers populate both depends_on and issue_dependencies on type:task issues.
+    expect(
+      facts(
+        '| Depends on | 0-INF-03, #123, issue 456, 2a-E1-04 |',
+        ['type:task', 'role:backend', 'wave:2a'],
+        '2a-E1-05 Follow-up task',
+      ),
+    ).toMatchObject({
+      plan_id: '2a-E1-05',
+      depends_on: ['0-INF-03', '2a-E1-04'],
+      issue_dependencies: ['123', '456'],
+      depends_on_unread: null,
+    });
+    expect(dependsOn('| Depends on | 0-INF-03, #123, 2a-E1-04 |')).toEqual([
+      '0-INF-03',
+      '2a-E1-04',
+    ]);
+
+    // Existing plan-ID-only rows keep working unchanged.
+    expect(
+      facts(
+        '| Depends on | 0-INF-03, 2b-E3-10 |',
+        ['type:task', 'role:backend', 'wave:2b'],
+        '2b-E3-11 Task',
+      ),
+    ).toMatchObject({
+      depends_on: ['0-INF-03', '2b-E3-10'],
+      issue_dependencies: [],
+      depends_on_unread: null,
+    });
+
+    // Explicit none / empty placeholders are ignored without emitting unread warnings.
+    for (const placeholder of [
+      '',
+      '   ',
+      'none',
+      'None',
+      'NONE',
+      '`none`',
+      '-',
+      '--',
+      '\u2013',
+      '\u2014',
+      'n/a',
+      'N/A',
+    ]) {
+      expect(facts(`| Depends on | ${placeholder} |`)).toMatchObject({
+        depends_on: [],
+        issue_dependencies: [],
+        depends_on_unread: null,
+      });
+    }
+
+    // Unrecognized non-empty table cells record the row in depends_on_unread.
+    for (const bad of [
+      '| Depends on | waiting on auth migration |',
+      '| Depends on | PR #456 |',
+      '| Depends on | #123, PR #456 |',
+      '| Depends on | acme/other#123 |',
+      '| Depends on | 123 |',
+      '| Depends on | #0 |',
+      '| Depends on | #123 (the schema) |',
+    ]) {
+      expect(facts(bad)).toMatchObject({
+        depends_on: [],
+        issue_dependencies: [],
+        depends_on_unread: [bad],
+      });
+    }
+
+    // A plan ID on a non-type:task issue is not read by dispatch, so it warns.
+    expect(facts('| Depends on | 0-INF-03 |', ['role:platform'])).toMatchObject(
+      {
+        depends_on: [],
+        issue_dependencies: [],
+        depends_on_unread: ['| Depends on | 0-INF-03 |'],
+      },
+    );
+
+    // Unread table rows on plan-task issues also surface so dispatch does not silently ignore them.
+    expect(
+      facts(
+        '| Depends on | schema rollout |',
+        ['type:task', 'role:backend', 'wave:2a'],
+        '2a-E1-06 Plan task',
+      ),
+    ).toMatchObject({
+      plan_id: '2a-E1-06',
+      depends_on: [],
+      issue_dependencies: [],
+      depends_on_unread: ['| Depends on | schema rollout |'],
+    });
+
+    // Terminal escapes and long unread rows are sanitized and clipped.
+    expect(
+      dependsOnTable('| Depends on | \u001b[2Jbad \u202eevil |').unread,
+    ).toEqual(['| Depends on | \\u001b[2Jbad \\u202eevil |']);
+    const clipped = dependsOnTable(`| Depends on | ${'x'.repeat(500)} |`);
+    expect(clipped.unread[0]).toHaveLength(120);
+    expect(clipped.unread[0]!.endsWith('...')).toBe(true);
   });
 });

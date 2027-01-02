@@ -117,11 +117,12 @@ export function workItemChecks(
         };
         if (!eligible(state)) continue;
         const task = read(store, id);
+        const taskFacts = issueFacts(task).fields;
         if (
           task.state !== 'open' ||
           !task.body ||
-          issueFacts(task).fields?.plan_id ||
-          issueFacts(task).fields?.backlog === false
+          taskFacts.plan_id ||
+          taskFacts.backlog === false
         )
           continue;
         const body = task.body;
@@ -155,26 +156,31 @@ export function workItemChecks(
           );
           continue;
         }
-        const deps = issueBodyDependencyLines(body);
+        const depIds = taskFacts.issue_dependencies;
         if (
           !fields.blocked_label ||
           fields.desk_label_owned ||
           fields.desk_handoff ||
           decisions.has(id) ||
-          deps.unread.length ||
-          !deps.ids.length ||
+          taskFacts.depends_on_unread ||
+          taskFacts.depends_on.length ||
+          !depIds.length ||
           fields.plan_id
         )
           continue;
         const ready = (source: TaskStore) => {
           const latest = read(source, id);
+          const latestFacts = latest ? issueFacts(latest).fields : null;
           if (
             latest?.state !== 'open' ||
             latest.body !== body ||
             !latest.labels.includes(PRODUCT.labels.blocked) ||
             latest.commentCount === undefined ||
-            issueFacts(latest).fields?.plan_id ||
-            issueFacts(latest).fields?.backlog === false ||
+            !latestFacts ||
+            latestFacts.plan_id ||
+            latestFacts.backlog === false ||
+            latestFacts.depends_on_unread ||
+            latestFacts.depends_on.length ||
             latestLeadHandoff(
               () => {
                 throw new Error('unexpected runner');
@@ -188,7 +194,8 @@ export function workItemChecks(
           const blockers = source.blockers(latest);
           return (
             blockers.ids.every((n) => blockers.completed.get(n) === true) &&
-            deps.ids.every((n) => {
+            latestFacts.issue_dependencies.length > 0 &&
+            latestFacts.issue_dependencies.every((n) => {
               const dep = read(source, n);
               return dep?.state === 'closed' && dep.stateReason === 'completed';
             })
@@ -197,7 +204,7 @@ export function workItemChecks(
         if (ready(store))
           propose(
             key + ' completed dependencies',
-            key + ' remove blocked after ' + deps.ids.join(', '),
+            key + ' remove blocked after ' + depIds.join(', '),
             () => {
               const fresh = write();
               const now = current(paths);

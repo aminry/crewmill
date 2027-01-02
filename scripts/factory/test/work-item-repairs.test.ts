@@ -235,6 +235,26 @@ test('open, cancelled, unknown and held dependencies retain the block', () => {
     'Depends on: #8\nDepends on: someday',
   );
   expect(unread.checks()).toEqual([]);
+  const unreadTable = fixture(
+    { blocked_label: true },
+    'Depends on: #8\n| Depends on | someday |',
+  );
+  expect(unreadTable.checks()).toEqual([]);
+  const openTable = fixture(
+    { blocked_label: true },
+    'Depends on: #8\n| Depends on | #10 |',
+  );
+  openTable.store.get = (id) =>
+    id === '9'
+      ? (openTable.task as never)
+      : id === '10'
+        ? ({ state: 'open', stateReason: null } as never)
+        : ({ state: 'closed', stateReason: 'completed' } as never);
+  expect(openTable.checks()).toEqual([]);
+  const doneTable = fixture({ blocked_label: true }, '| Depends on | #8 |');
+  expect(doneTable.checks().map((c) => c.name)).toEqual([
+    'issue:9 completed dependencies',
+  ]);
   const held = fixture({ blocked_label: true });
   held.task.commentCount = 1;
   held.store.comments = () => [
