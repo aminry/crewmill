@@ -16,6 +16,7 @@ import type { FactoryState, SubjectState } from '../fold.ts';
 import { factoryLogin, GOAL_LABEL } from '../goal/records.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
 import { refsOf } from '../pr-description.ts';
+import { printable } from '../printable.ts';
 import { type MainLog, readMain } from '../proof.ts';
 import type { Runner } from '../runner.ts';
 import {
@@ -144,13 +145,101 @@ export function closedIssues(
 }
 
 const { labels: LABELS } = PRODUCT;
-/** The plan's issue body is a table; its "Depends on" row names the tasks. */
-const DEPENDS_ON = /^\|\s*Depends on\s*\|(.*)\|\s*$/im;
+/**
+ * A Markdown table row whose first cell is `Depends on` (plain or bold, with
+ * an optional trailing colon). Checked line by line so `\r` and multiline
+ * boundaries stay contained.
+ */
+const DEPENDS_ON_ROW =
+  /^[ \t]*\|[ \t]*(?:\*\*Depends on(?::\*\*|\*\*:?)|__Depends on(?::__|__:?)|Depends on:?)[ \t]*\|(.*)$/i;
+/** Explicit "no dependencies" cell values in a Markdown `Depends on` row. */
+const TABLE_NONE_CELL = /^(?:none|n\/a|-+|\u2013|\u2014)$/i;
+/** One issue a `Depends on` table cell names: `#N`, `issue N` or `issue #N`. */
+const TABLE_ISSUE_REF = /^(?:#|issue[ \t]+#?)([1-9]\d*)$/i;
+/** Longest an unread `Depends on` row is kept, matching `store.ts`. */
+const UNREAD_LINE_MAX = 120;
+
+function stripBackticks(value: string): string {
+  const trimmed = value.trim();
+  return trimmed.length >= 3 &&
+    trimmed.startsWith('`') &&
+    trimmed.endsWith('`') &&
+    !trimmed.slice(1, -1).includes('`')
+    ? trimmed.slice(1, -1).trim()
+    : trimmed;
+}
+
+function clipUnread(line: string): string {
+  const text = printable(line.trim());
+  return text.length > UNREAD_LINE_MAX
+    ? `${text.slice(0, UNREAD_LINE_MAX - 3)}...`
+    : text;
+}
+
+export interface DependsOnTable {
+  planIds: string[];
+  issueIds: string[];
+  unread: string[];
+}
+
+/**
+ * Parse every `| Depends on | ... |` Markdown table row in an issue body.
+ * Extracts plan task IDs (`PLAN_ID.words`) and `#N` / `issue N` / `issue #N`
+ * issue references from comma-separated cells, ignores empty or `none` / `-` /
+ * `n/a` placeholders, and records any non-empty, non-placeholder row whose
+ * cell is not wholly valid (or yields neither a dispatch-read plan task ID nor
+ * an issue number) in `unread`.
+ */
+export function dependsOnTable(
+  body: string | null | undefined,
+  options: { readPlanIds?: boolean } = {},
+): DependsOnTable {
+  const readPlanIds = options.readPlanIds ?? true;
+  const planIds = new Set<string>();
+  const issueIds = new Set<string>();
+  const unread: string[] = [];
+  for (const line of (body ?? '').split(/\r?\n/)) {
+    const row = DEPENDS_ON_ROW.exec(line);
+    if (!row) continue;
+    const rawCell = row[1]!.trim().replace(/\|$/, '').trim();
+    const cell = stripBackticks(rawCell);
+    if (!cell || TABLE_NONE_CELL.test(cell)) continue;
+    const rowPlans = [...new Set(rawCell.match(PLAN_ID.words) ?? [])];
+    if (readPlanIds) for (const id of rowPlans) planIds.add(id);
+    const parts = cell.split(',').map(stripBackticks);
+    const rowIssues: string[] = [];
+    let allValid = parts.length > 0;
+    for (const part of parts) {
+      if (!part) {
+        allValid = false;
+        break;
+      }
+      const issue = TABLE_ISSUE_REF.exec(part)?.[1];
+      if (issue) {
+        rowIssues.push(issue);
+        continue;
+      }
+      if (!readPlanIds || !PLAN_ID.exact.test(part)) {
+        allValid = false;
+        break;
+      }
+    }
+    if (allValid) for (const id of rowIssues) issueIds.add(id);
+    const effectivePlans = readPlanIds ? rowPlans.length : 0;
+    const effectiveIssues = allValid ? rowIssues.length : 0;
+    if (!allValid || (effectivePlans === 0 && effectiveIssues === 0))
+      unread.push(clipUnread(line));
+  }
+  return {
+    planIds: [...planIds],
+    issueIds: [...issueIds],
+    unread,
+  };
+}
 
 /** The plan tasks an issue says it depends on, in the order written. */
 export function dependsOn(body: string | null | undefined): string[] {
-  const row = DEPENDS_ON.exec(body ?? '');
-  return row ? [...new Set(row[1].match(PLAN_ID.words) ?? [])] : [];
+  return dependsOnTable(body).planIds;
 }
 
 /**
@@ -473,10 +562,13 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
       ? value
       : null;
   const planId = planIdOf(taskItem);
-  // A plan task's dependencies are its plan's, so its body's lines are not read.
+  // A plan task's dependencies are its plan's, so standalone `Depends on:` lines
+  // are not read, while its Markdown `| Depends on | ... |` table row is read.
   const lines = planId
     ? { ids: [], unread: [] }
     : issueBodyDependencyLines(taskItem.body);
+  const table = dependsOnTable(taskItem.body, { readPlanIds: task });
+  const unread = [...table.unread, ...lines.unread];
   const ranks = labels.flatMap((label) => {
     const rank = /^rank:([1-9])$/.exec(label)?.[1];
     return rank ? [Number(rank)] : [];
@@ -512,12 +604,15 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
       wave: value(LABELS.wave),
       epic: value(LABELS.epic),
       plan_id: planId,
-      depends_on: task ? dependsOn(taskItem.body) : [],
-      issue_dependencies: [...new Set([...lines.ids, ...blockers])],
-      // A `Depends on:` line that names nothing the dispatcher reads, so the
-      // issue would start without waiting (issue 362): the status report and
-      // the watch's `issue-depends-unread` tell the lead.
-      depends_on_unread: lines.unread.length ? lines.unread.slice(0, 3) : null,
+      depends_on: table.planIds,
+      issue_dependencies: [
+        ...new Set([...table.issueIds, ...lines.ids, ...blockers]),
+      ],
+      // A `Depends on:` line or `| Depends on | ... |` table row that names
+      // nothing the dispatcher reads, so the issue would start without waiting
+      // (issue 362): the status report and the watch's `issue-depends-unread`
+      // tell the lead.
+      depends_on_unread: unread.length ? unread.slice(0, 3) : null,
       rank: ranks.length ? Math.min(...ranks) : null,
       blocked_label: labels.includes(LABELS.blocked) || null,
       // Not due yet: it waits for wave 2b, or the lead parked it.
