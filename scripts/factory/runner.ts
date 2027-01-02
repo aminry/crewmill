@@ -4,7 +4,7 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
-import { noteCommand, tickProfileEnabled } from './tick-metrics.ts';
+import { noteCommand, tickCommandMetricsEnabled } from './tick-metrics.ts';
 import {
   ghWrites,
   installedGuard,
@@ -98,7 +98,7 @@ export const realRunner: Runner = (command, args, options) => {
           ? { signal: result.signal }
           : {}),
     };
-    if (tickProfileEnabled || !isMainThread)
+    if (tickCommandMetricsEnabled() || !isMainThread)
       noteCommand(command, args, response);
     return response;
   }
@@ -123,7 +123,8 @@ export const realRunner: Runner = (command, args, options) => {
     stderr: result.error ? String(result.error) : (result.stderr ?? ''),
     ...(result.signal ? { signal: result.signal } : {}),
   };
-  if (tickProfileEnabled || !isMainThread) noteCommand(command, args, response);
+  if (tickCommandMetricsEnabled() || !isMainThread)
+    noteCommand(command, args, response);
   return response;
 };
 

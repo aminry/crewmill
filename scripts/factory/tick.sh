@@ -169,8 +169,18 @@ if [[ $phase == all ]]; then
 fi
 
 if [[ $phase == all || $phase == work ]]; then
+  collect_status=0
   FACTORY_WRITE_FORK_SECURITY=1 FACTORY_REPAIR_PR_OWNERS=1 FACTORY_TICK_PARALLEL=1 profile_pass collect node --disable-warning=ExperimentalWarning --experimental-strip-types \
-    "$factory_scripts/factory.ts" collect
+    "$factory_scripts/factory.ts" collect || collect_status=$?
+  if [[ $collect_status == 132 || $collect_status == 139 ]]; then
+    collect_signal=SIGILL
+    if [[ $collect_status == 139 ]]; then collect_signal=SIGSEGV; fi
+    echo "$(date -u +%FT%TZ) parallel collect terminated by $collect_signal (exit $collect_status); retrying serially"
+    collect_status=0
+    FACTORY_WRITE_FORK_SECURITY=1 FACTORY_REPAIR_PR_OWNERS=1 FACTORY_TICK_PARALLEL=0 profile_pass collect-serial node --disable-warning=ExperimentalWarning --experimental-strip-types \
+      "$factory_scripts/factory.ts" collect || collect_status=$?
+  fi
+  if [[ $collect_status != 0 ]]; then exit "$collect_status"; fi
   collect_observed=1
   # Refresh stale pull-request test merges before considering queue admission.
   profile_pass refresh-workflows node --disable-warning=ExperimentalWarning --experimental-strip-types \

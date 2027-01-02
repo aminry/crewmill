@@ -71,16 +71,19 @@ function setup(prefix: string) {
   return home;
 }
 
-test('the scheduled tick collect waits for a short holder of the collect lock instead of skipping', async () => {
-  const home = setup('collect-lock-wait-tick-');
-  const { done } = await holdLock(home, 4_000);
-  const result = collect(home, { FACTORY_TICK_PARALLEL: '1' });
-  await done;
+test.each(['1', '0'])(
+  'the scheduled tick collect waits for a short holder of the collect lock instead of skipping (FACTORY_TICK_PARALLEL=%s)',
+  async (parallel) => {
+    const home = setup(`collect-lock-wait-tick-${parallel}-`);
+    const { done } = await holdLock(home, 4_000);
+    const result = collect(home, { FACTORY_TICK_PARALLEL: parallel });
+    await done;
 
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout).not.toContain('another collect run is in progress');
-  expect(result.stdout).toMatch(/^.* plan: /m);
-});
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('another collect run is in progress');
+    expect(result.stdout).toMatch(/^.* plan: /m);
+  },
+);
 
 test('an interactive collect still skips at once while another run holds the lock', async () => {
   const home = setup('collect-lock-wait-interactive-');
