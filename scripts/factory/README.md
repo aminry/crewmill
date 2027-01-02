@@ -1349,7 +1349,8 @@ Its successor reads the current part of the private `handover/lead.md` and start
 Messages routed to the desk by the factory include owner decisions opened since its last turn.
 
 The owner can answer routine decisions in the desk session or with a passkey on the tailnet dashboard.
-Approval-class decisions are answered in the desk session.
+Production changes also accept an individual passkey answer on the tailnet dashboard.
+All other approval classes require the desk session.
 The factory sends the resolution and optional note to the live session that opened the ask and tells the desk.
 The dashboard labels answers recorded by the desk as relayed and unverified.
 

@@ -1268,7 +1268,7 @@ describe('answer on the card: local link, tailnet controls and Seattle answered 
           '\n\n- Check `status`',
         summary: 'Requires direct owner approval in the desk session.',
         answer_kind: 'choice',
-        approval: 'production',
+        approval: 'billing',
         options: [
           { id: '1', label: 'Cut over now' },
           { id: '2', label: 'Wait' },
@@ -1583,21 +1583,37 @@ test('the dashboard counts the same open owner items as the shell and gives each
   ]);
 });
 
-test.each([
-  'production',
-  'secret',
-  'billing',
-  'data',
-  'standing-exception',
-  'unknown',
-  '',
-])('%s directs the owner to the lead without a passkey control', (approval) => {
-  const { state } = tonight();
-  state.subjects!['ask:dashboard-push']!.fields!.approval = approval;
-  const card = askCard(
-    views(state, { interactive: true }).inbox,
-    'ask:dashboard-push',
-  );
-  expect(card).toContain('Give your approval in the desk session.');
-  expect(card).not.toContain('<button');
-});
+test.each(['text', 'choice'] as const)(
+  'production %s asks without options offer a separate passkey answer',
+  (answerKind) => {
+    const { state } = tonight();
+    const fields = state.subjects!['ask:dashboard-push']!.fields!;
+    fields.approval = 'production';
+    fields.answer_kind = answerKind;
+    if (answerKind === 'choice') fields.options = [];
+    else delete fields.options;
+    delete fields.recommend;
+    const card = askCard(
+      views(state, { interactive: true }).inbox,
+      'ask:dashboard-push',
+    );
+    expect(card).toContain('Production change');
+    expect(card).toContain('Review answer');
+    expect(card).not.toContain('Save draft');
+    expect(card).not.toContain('option-btn');
+  },
+);
+
+test.each(['secret', 'billing', 'data', 'standing-exception', 'unknown', ''])(
+  '%s directs the owner to the lead without a passkey control',
+  (approval) => {
+    const { state } = tonight();
+    state.subjects!['ask:dashboard-push']!.fields!.approval = approval;
+    const card = askCard(
+      views(state, { interactive: true }).inbox,
+      'ask:dashboard-push',
+    );
+    expect(card).toContain('Give your approval in the desk session.');
+    expect(card).not.toContain('<button');
+  },
+);

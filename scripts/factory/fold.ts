@@ -20,6 +20,7 @@ import {
   stateAllowed,
   type Kind,
   type Writer,
+  deskOnlyApproval,
   requiresVerifiedAnswer,
 } from './schema.ts';
 import { isBuilderRole, PRODUCT_REPO, TASK_PROJECT } from './project.ts';
@@ -553,8 +554,7 @@ export function applyEvent(
         `answer for ${event.subject} names a different issue than its opening`,
       ];
     if (writer.type === 'owner') {
-      // G6 condition 6: approval-class asks are never answered via passkey.
-      if (existing.fields.approval !== undefined)
+      if (deskOnlyApproval(existing.fields.approval))
         return [
           `unverified owner resolve for ${event.subject}: approval asks (${String(existing.fields.approval)}) cannot be answered through the dashboard (G6 condition 6)`,
         ];
@@ -576,7 +576,8 @@ export function applyEvent(
       const repository = PRODUCT_REPO.toLowerCase();
       if (
         passkey.repository === undefined
-          ? options.allowLegacyOwnerProof === false
+          ? options.allowLegacyOwnerProof === false ||
+            existing.fields.approval === 'production'
           : passkey.repository !== repository
       )
         return [
@@ -597,6 +598,7 @@ export function applyEvent(
         ];
       const payload = buildAskChallengePayload({
         repository: passkey.repository === undefined ? undefined : repository,
+        approval: existing.fields.approval,
         ask: id,
         instance,
         question: String(existing.fields.question ?? ''),

@@ -84,6 +84,8 @@ function httpCall(
 
 async function setup(
   opts: {
+    approval?: string;
+    extraEvents?: Record<string, unknown>[];
     batchProject?: string;
     revoked?: () => boolean;
     useWallTime?: boolean;
@@ -132,7 +134,7 @@ async function setup(
         for: 'owner',
         question: 'Deploy to production?',
         answer_kind: 'choice',
-        approval: 'production',
+        approval: opts.approval ?? 'production',
         options: [
           { id: '1', label: 'Deploy' },
           { id: '2', label: 'Hold' },
@@ -165,6 +167,7 @@ async function setup(
         answer_kind: 'text',
       },
     },
+    ...(opts.extraEvents ?? []),
   ];
   writeFileSync(
     paths.log,
@@ -742,7 +745,25 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     expect(bootOf(localPage.body).views.interactive).toBe(false);
     expect(inboxOf(localPage.body)).not.toContain('class="option-btn"');
 
-    // Local POST to challenge and answer returns 405 and changes nothing.
+    const inbox = inboxOf(localPage.body);
+    const production = inbox.slice(
+      inbox.indexOf('id="ask-prod-deploy"'),
+      inbox.indexOf('</article>', inbox.indexOf('id="ask-prod-deploy"')),
+    );
+    expect(production).toContain('Production change');
+    expect(production).toContain(`href="${ORIGIN}/#ask-prod-deploy"`);
+    expect(production).not.toContain('<button');
+    const localChallenge = await httpCall(t.ports.local, '/api/ask/challenge', {
+      method: 'POST',
+      headers: {
+        Origin: `http://127.0.0.1:${t.ports.local}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ask: 'prod-deploy', answer: '1' }),
+    });
+    expect(localChallenge.status).toBe(405);
+
+    // Routine asks are read-only too.
     const ch = await httpCall(t.ports.local, '/api/ask/challenge', {
       method: 'POST',
       headers: {
@@ -815,8 +836,8 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     expect((await httpCall(t.ports.tailnet, path, post)).status).toBe(200);
   });
 
-  test('tailnet listener renders buttons for routine asks and Passkey registration, never for approval asks', async () => {
-    const t = await setup();
+  test('tailnet listener renders buttons for routine asks and Passkey registration, never for desk-only asks', async () => {
+    const t = await setup({ approval: 'billing' });
     const page = await httpCall(t.ports.tailnet, '/', {
       headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
     });
@@ -826,7 +847,7 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     const inbox = inboxOf(page.body);
     expect(inbox).toContain('data-ask-slug="fleet-routing"');
     expect(inbox).toContain('data-option-id="1"');
-    // Approval ask has NO controls, NO options, and NO data-ask-slug.
+    // A desk-only ask has NO controls, NO options, and NO data-ask-slug.
     const prodCard = inbox.slice(
       inbox.indexOf('data-key="ask:prod-deploy"'),
       inbox.indexOf('</article>', inbox.indexOf('data-key="ask:prod-deploy"')),
@@ -847,6 +868,123 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     );
     expect(routineCard).not.toContain('<p class="question">');
   });
+
+  test.each(['secret', 'billing', 'data', 'standing-exception', 'unknown'])(
+    'keeps %s in the desk session',
+    async (approval) => {
+      const t = await setup({ approval });
+      const page = await httpCall(t.ports.tailnet, '/', {
+        headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
+      });
+      const inbox = inboxOf(page.body);
+      expect(inbox).not.toContain('data-ask-slug="prod-deploy"');
+      const result = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+        method: 'POST',
+        headers: t.tailnetHeaders,
+        body: JSON.stringify({ ask: 'prod-deploy', answer: '1' }),
+      });
+      expect(result.status).toBe(approval === 'unknown' ? 409 : 403);
+    },
+  );
+
+  test('signs a production text ask without options separately on the tailnet', async () => {
+    const t = await setup({
+      extraEvents: [
+        {
+          v: 1,
+          ts: '2026-12-10T04:54:00Z',
+          by: 'lead:12345678',
+          op: 'ask',
+          subject: 'ask:prod-note',
+          title: 'Confirm production target',
+          fields: {
+            for: 'owner',
+            question: 'Confirm production target',
+            answer_kind: 'text',
+            approval: 'production',
+          },
+        },
+      ],
+    });
+    const page = await httpCall(t.ports.tailnet, '/', {
+      headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
+    });
+    const inbox = inboxOf(page.body);
+    const start = inbox.indexOf('data-key="ask:prod-note"');
+    const card = inbox.slice(start, inbox.indexOf('</article>', start));
+    expect(card).toContain('Production change');
+    expect(card).toContain('Review answer');
+    expect(card).not.toContain('Save draft');
+    const draft = { ask: 'prod-note', answer: 'Deploy v2' };
+    const challenge = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify(draft),
+    });
+    expect(challenge.status).toBe(200);
+    const { nonce, challenge: digest } = JSON.parse(challenge.body);
+    const result = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ...draft,
+        nonce,
+        assertion: makeAssertion(t.key, digest),
+      }),
+    });
+    expect(result.status, result.body).toBe(200);
+    const replay = current(t.paths, {
+      ownerKeys: [t.key.ownerKey],
+      ownerOrigin: ORIGIN,
+    });
+    expect(replay.subjects['ask:prod-note']).toMatchObject({
+      state: 'resolved',
+      fields: { answer: 'Deploy v2', answered_by: 'owner:iphone' },
+    });
+  });
+
+  test.each(['1', '2'])(
+    'signs production option %s separately on the tailnet and verifies it on replay',
+    async (answer) => {
+      const t = await setup();
+      const page = await httpCall(t.ports.tailnet, '/', {
+        headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
+      });
+      const inbox = inboxOf(page.body);
+      const start = inbox.indexOf('data-key="ask:prod-deploy"');
+      const card = inbox.slice(start, inbox.indexOf('</article>', start));
+      expect(card).toContain('Production change');
+      expect(card).toContain('data-ask-slug="prod-deploy"');
+      expect(card).not.toContain('Save draft');
+      expect(card).toContain(`data-option-id="${answer}"`);
+      const draft = { ask: 'prod-deploy', answer };
+      const challenge = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+        method: 'POST',
+        headers: t.tailnetHeaders,
+        body: JSON.stringify(draft),
+      });
+      expect(challenge.status).toBe(200);
+      const { nonce, challenge: digest } = JSON.parse(challenge.body);
+      const result = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+        method: 'POST',
+        headers: t.tailnetHeaders,
+        body: JSON.stringify({
+          ...draft,
+          nonce,
+          assertion: makeAssertion(t.key, digest),
+        }),
+      });
+      expect(result.status, result.body).toBe(200);
+      const replay = current(t.paths, {
+        ownerKeys: [t.key.ownerKey],
+        ownerOrigin: ORIGIN,
+      });
+      expect(replay.subjects['ask:prod-deploy']).toMatchObject({
+        state: 'resolved',
+        fields: { answer, answered_by: 'owner:iphone' },
+      });
+    },
+  );
 
   test('full choice, ack, and text flows verify ES256 assertion, update state, and notify lead with slug+option only (G6 V4)', async () => {
     const t = await setup();
@@ -1066,7 +1204,7 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
   });
 
   test('refuses missing assertion, forged Origin, approval ask, expired challenge, note edit, UV off, and wrong ask', async () => {
-    const t = await setup();
+    const t = await setup({ approval: 'billing' });
 
     // Missing assertion (agent case) -> refused & logged, changes nothing.
     const noAssertion = await httpCall(t.ports.tailnet, '/api/ask/answer', {
@@ -1085,7 +1223,7 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     });
     expect(badOrigin.status).toBe(403);
 
-    // Approval ask -> 403 (G6 condition 6).
+    // Desk-only approval ask -> 403.
     const approvalCh = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
       method: 'POST',
       headers: t.tailnetHeaders,
@@ -1246,7 +1384,7 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
   });
 
   test('local page links each open non-gated card to configured tailnetOrigin regardless of Host, and never links gated asks', async () => {
-    const t = await setup();
+    const t = await setup({ approval: 'billing' });
     const localPage = await httpCall(t.ports.local, '/', {
       headers: { Host: `localhost:${t.ports.local}` },
     });
@@ -1271,7 +1409,7 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
   });
 
   test('choice ask accepts passkey-verified "other" free-text answer, refuses invalid/missing/tampered text, and renders answered card in Seattle time', async () => {
-    const t = await setup();
+    const t = await setup({ approval: 'billing' });
     // 1. Refuse answer not in options and not "other".
     const invalidOpt = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
       method: 'POST',
@@ -1300,7 +1438,7 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     });
     expect(extraText.status).toBe(400);
 
-    // 4. Refuse "other" on an approval-class (gated) ask.
+    // 4. Refuse "other" on a desk-only ask.
     const gatedOther = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
       method: 'POST',
       headers: t.tailnetHeaders,

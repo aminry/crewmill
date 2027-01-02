@@ -39,8 +39,9 @@ export interface AskCard {
   recommend?: string;
   recommendWhy?: string;
   answerKind: string;
-  /** Why only the lead can answer it (an approval-class ask). */
+  /** Why the owner must answer in the desk session. */
   gated?: string;
+  production?: boolean;
   /** Links to `https://github.com/` only. */
   links: { label: string; url: string }[];
   /** The tailnet page's card, from this Mac's read-only page. */

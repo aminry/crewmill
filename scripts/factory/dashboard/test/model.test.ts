@@ -88,6 +88,16 @@ describe('Needs you', () => {
     ).toBe('Needs the lead');
   });
 
+  test('marks production asks for individual passkey confirmation instead of gating them', () => {
+    const { state } = tonight();
+    state.subjects!['ask:dashboard-push']!.fields!.approval = 'production';
+    const ask = ownerAsks(state).find(
+      (item) => item.key === 'ask:dashboard-push',
+    );
+    expect(ask?.production).toBe(true);
+    expect(ask?.gated).toBeUndefined();
+  });
+
   test('carries the options and the recommended one', () => {
     const ask = ownerAsks(tonight().state).find(
       (item) => item.key === 'ask:dashboard-push',

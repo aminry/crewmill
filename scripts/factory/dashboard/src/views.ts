@@ -148,6 +148,7 @@ export function askCard(
     ...(ask.recommend ? { recommend: ask.recommend.id } : {}),
     ...(ask.recommendWhy ? { recommendWhy: ask.recommendWhy } : {}),
     answerKind: ask.answerKind,
+    ...(ask.production ? { production: true } : {}),
     ...(ask.gated ? { gated: ask.gated } : {}),
     links: (ask.links ?? []).flatMap((link) => {
       const safe = safeGithubUrl(link.url);
