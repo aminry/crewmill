@@ -133,10 +133,7 @@ esac
   );
 
   const signalWorker = join(root, 'signal-worker.ts');
-  writeFileSync(
-    signalWorker,
-    `process.once('message', () => { process.kill(process.pid, 'SIGTERM'); });\n`,
-  );
+  writeFileSync(signalWorker, `process.kill(process.pid, 'SIGTERM');\n`);
 
   const home = join(root, 'state');
   mkdirSync(home);
@@ -175,5 +172,115 @@ esac
     { name: 'actions', ok: false, error: 'collector worker failed', events: 0 },
     { name: 'deploys', ok: false, error: 'collector worker failed', events: 0 },
     { name: 'backlog', ok: true, events: 1, calls: 2 },
+  ]);
+});
+
+test('a large folded state (>128 KB) still runs lanes concurrently with synchronous github and strips tick env from context', () => {
+  const root = testTempDir('collect-parallel-large-state-');
+  const settings = parse(defaultProjectYaml());
+  const actions = 'scripts/ops/watch/actions.ts';
+  settings.ops.watchProbes = [
+    { id: 'actions', source: 'product', entrypoint: actions },
+  ];
+  const checkout = projectFixture(join(root, 'product'), stringify(settings));
+  const laneStarted = join(root, 'lane-started');
+  mkdirSync(join(checkout, 'scripts/ops/watch'), { recursive: true });
+  writeFileSync(
+    join(checkout, actions),
+    `
+      import { writeFileSync } from 'node:fs';
+      writeFileSync(${JSON.stringify(laneStarted)}, 'started');
+      console.log(JSON.stringify({
+        calls: 0,
+        observations: [{ subject: 'gate:99', state: 'running', fields: {} }],
+      }));
+    `,
+  );
+  fixtureGit(checkout, 'add', 'scripts');
+  fixtureGit(checkout, 'commit', '--quiet', '-m', 'Add large-state hook');
+  fixtureGit(checkout, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+
+  const home = join(root, 'state');
+  mkdirSync(home);
+  // Seed >128 KB of folded state (well above macOS Unix socketpair buffers).
+  const events: string[] = [];
+  for (let i = 1; i <= 250; i++) {
+    events.push(
+      JSON.stringify({
+        v: 1,
+        by: 'collector:backlog',
+        ts: '2026-12-20T00:00:00Z',
+        op: 'set',
+        subject: `issue:${i}`,
+        state: 'open',
+        title: `Issue ${i} ${'x'.repeat(500)}`,
+      }),
+    );
+  }
+  writeFileSync(join(home, 'events.jsonl'), events.join('\n') + '\n');
+
+  const driver = join(root, 'large-state-driver.mjs');
+  writeFileSync(
+    driver,
+    `
+      import { existsSync, readdirSync } from 'node:fs';
+      import { collectParallel, runLane } from ${JSON.stringify(new URL('../collect-parallel.ts', import.meta.url).href)};
+      import { COLLECT_LANES } from ${JSON.stringify(new URL('../collect-lanes.ts', import.meta.url).href)};
+      import { factoryPaths } from ${JSON.stringify(new URL('../log.ts', import.meta.url).href)};
+      const sleeper = new Int32Array(new SharedArrayBuffer(4));
+      let laneEnvLeaked = false;
+      const github = {
+        name: 'github',
+        collect() {
+          const deadline = Date.now() + 8_000;
+          while (!existsSync(${JSON.stringify(laneStarted)}) && Date.now() < deadline) {
+            Atomics.wait(sleeper, 0, 0, 25);
+          }
+          if (!existsSync(${JSON.stringify(laneStarted)})) {
+            throw new Error('lane stalled behind synchronous github');
+          }
+          return { observations: [] };
+        },
+      };
+      const actionsCollector = COLLECT_LANES.flat().find((c) => c.name === 'actions');
+      const reports = await collectParallel(
+        [github, actionsCollector],
+        { paths: factoryPaths() },
+        (input) => {
+          if (input.context.env.FACTORY_TICK_PROFILE || input.context.env.FACTORY_TICK_ACCOUNTING) {
+            laneEnvLeaked = true;
+          }
+          return runLane(input);
+        },
+      );
+      const leftovers = readdirSync(${JSON.stringify(home)}).filter((name) => name.startsWith('.collect-lane-'));
+      console.log(JSON.stringify({ reports, laneEnvLeaked, leftovers }));
+    `,
+  );
+
+  const result = spawnSync(process.execPath, [driver], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH!,
+      HOME: root,
+      FACTORY_HOME: home,
+      FACTORY_PRODUCT_DIR: checkout,
+      FACTORY_TICK_PROFILE: '1',
+      FACTORY_TICK_ACCOUNTING: '1',
+      VITEST: '1',
+    },
+  });
+
+  expect(result.status, result.stderr).toBe(0);
+  const payload = JSON.parse(result.stdout) as {
+    reports: Array<{ name: string; ok: boolean; error?: string }>;
+    laneEnvLeaked: boolean;
+    leftovers: string[];
+  };
+  expect(payload.laneEnvLeaked).toBe(false);
+  expect(payload.leftovers).toEqual([]);
+  expect(payload.reports).toMatchObject([
+    { name: 'github', ok: true },
+    { name: 'actions', ok: true, events: 1 },
   ]);
 });

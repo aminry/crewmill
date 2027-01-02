@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
+import { deserialize } from 'node:v8';
 import { type Collected, type Context, observeCollector } from './collect.ts';
 import { COLLECT_LANES } from './collect-lanes.ts';
 import { isEntryPoint } from './entry-point.ts';
@@ -47,16 +49,10 @@ function runLaneInput({ names, context, configCommit, config }: LaneInput) {
 if (isEntryPoint(import.meta.url) && typeof process.send === 'function') {
   const send = process.send.bind(process);
   enableTickCommandMetrics();
-  let received = false;
-  process.once('disconnect', () => {
-    if (!received) process.exitCode = 1;
-  });
-  process.once('message', (input: LaneInput) => {
-    received = true;
-    const output = runLaneInput(input);
-    send(output, undefined, undefined, (error) => {
-      if (error) process.exitCode = 1;
-      process.disconnect();
-    });
+  const input = deserialize(readFileSync(0)) as LaneInput;
+  const output = runLaneInput(input);
+  send(output, undefined, undefined, (error) => {
+    if (error) process.exitCode = 1;
+    process.disconnect();
   });
 }

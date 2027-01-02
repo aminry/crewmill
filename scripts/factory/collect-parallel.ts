@@ -1,5 +1,15 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import {
+  closeSync,
+  constants,
+  mkdirSync,
+  openSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { serialize } from 'node:v8';
 import {
   appendCollected,
   collectContext,
@@ -26,6 +36,34 @@ function laneEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
+ * Serialize lane input into an unlinked 0o600 file and return a read-only fd at
+ * offset 0. Passing input on stdin avoids IPC socketpair buffer stalls when a
+ * large folded state is sent right before synchronous parent work (`github`).
+ */
+function openLaneInput(input: LaneInput): number {
+  mkdirSync(input.context.paths.root, { recursive: true });
+  const inputPath = join(
+    input.context.paths.root,
+    `.collect-lane-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  const writeFd = openSync(
+    inputPath,
+    constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+    0o600,
+  );
+  try {
+    writeFileSync(writeFd, serialize(input));
+    return openSync(
+      inputPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    );
+  } finally {
+    closeSync(writeFd);
+    rmSync(inputPath, { force: true });
+  }
+}
+
+/**
  * Run one collector lane in a separate Node child process over IPC.
  * Separate processes avoid concurrent `worker_threads` `.ts` startup under
  * `--experimental-strip-types`, which can hit V8 Wasm/icache SIGILL crashes
@@ -37,7 +75,9 @@ export function runLane(
 ): Promise<LaneOutput | undefined> {
   return new Promise((resolve) => {
     let child: ChildProcess;
+    let readFd: number | undefined;
     try {
+      readFd = openLaneInput(input);
       child = spawn(
         process.execPath,
         [
@@ -48,7 +88,7 @@ export function runLane(
         {
           // Overwriting slot 3 with the IPC channel ensures the child (and
           // hooks it spawns) never inherits the tick's accounting fd 3.
-          stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+          stdio: [readFd, 'ignore', 'ignore', 'ipc'],
           serialization: 'advanced',
           env: laneEnv(process.env),
         },
@@ -56,6 +96,8 @@ export function runLane(
     } catch {
       resolve(undefined);
       return;
+    } finally {
+      if (readFd !== undefined) closeSync(readFd);
     }
     let result: LaneOutput | undefined;
     let settled = false;
@@ -80,17 +122,6 @@ export function runLane(
     child.once('close', (code, signal) =>
       finish(code === 0 && signal === null ? result : undefined),
     );
-    try {
-      child.send(input, (error) => {
-        if (error) {
-          result = undefined;
-          child.kill();
-        }
-      });
-    } catch {
-      result = undefined;
-      child.kill();
-    }
   });
 }
 
@@ -113,7 +144,7 @@ export async function collectParallel(
   const pending = lanes.map(async (lane) => {
     const output = await observeLane({
       names: lane.map(({ name }) => name),
-      context: { state, paths, env, now },
+      context: { state, paths, env: laneEnv(env), now },
       configCommit: PRODUCT_CONFIG_COMMIT,
       config: PROJECT_CONFIG,
     });
