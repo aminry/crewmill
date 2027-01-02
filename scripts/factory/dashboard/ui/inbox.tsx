@@ -144,6 +144,8 @@ export function AskCardView({
   const live = interactive && !ask.gated;
   const emptyChoice = ask.answerKind === 'choice' && !ask.options.length;
 
+  const needsReview = ask.production || Boolean(note.trim());
+
   function review(next: Pending) {
     setPending(next);
     setStatus('');
@@ -151,7 +153,7 @@ export function AskCardView({
 
   function choose(choice: Pending) {
     if (save) save(choice, note);
-    else if (note.trim()) review(choice);
+    else if (needsReview) review(choice);
     else void submit(choice);
   }
 
@@ -260,8 +262,6 @@ export function AskCardView({
 
   let answer;
   if (ask.gated) {
-    // G6 condition 6: approval-class asks never get an answer control, and
-    // list no options: the approval is given in the desk session.
     answer = (
       <>
         <IssueNote issue={ask.issue} />
@@ -276,7 +276,10 @@ export function AskCardView({
     answer = (
       <div class="ask-confirm">
         <p class="ask-confirm-summary">
-          Confirm your answer: <strong>{pending.label}</strong>
+          {ask.production
+            ? 'Confirm production change:'
+            : 'Confirm your answer:'}{' '}
+          <strong>{pending.label}</strong>
         </p>
         {note.trim() ? (
           <p class="ask-confirm-note">Note: {note.trim()}</p>
@@ -404,7 +407,7 @@ export function AskCardView({
             >
               {save
                 ? 'Save draft'
-                : note.trim()
+                : needsReview
                   ? 'Review answer'
                   : 'Sign answer'}
             </button>
@@ -475,6 +478,12 @@ export function AskCardView({
           class="ask-body"
           dangerouslySetInnerHTML={{ __html: ask.bodyHtml }}
         />
+      ) : null}
+      {ask.production ? (
+        <p class="gate-note">
+          <b>Production change.</b> This decision requires its own passkey
+          confirmation.
+        </p>
       ) : null}
       {answer}
       {ask.gated ? null : <IssueNote issue={ask.issue} />}
@@ -586,10 +595,11 @@ interface Draft {
 }
 
 function canBatch(card: AskCard & { interactive: boolean }) {
-  // Batch passkey validation requires two choices. Legacy cards can sign individually.
+  // Production and design approvals each need their own confirmation.
   return (
     card.interactive &&
     !card.gated &&
+    !card.production &&
     !/^goal-\d+-[a-f0-9]{12}$/.test(card.slug) &&
     (card.answerKind !== 'choice' || (card.boundOptions?.length ?? 0) >= 2)
   );

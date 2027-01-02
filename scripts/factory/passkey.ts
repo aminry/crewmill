@@ -94,6 +94,7 @@ export interface AskOptionBound {
  * 32-byte WebAuthn challenge (G6 ruling A).
  */
 export interface AskChallengePayload {
+  approval?: 'production';
   v: 1 | 2;
   repository?: string;
   ask: string;
@@ -611,6 +612,7 @@ export function loadOwnerKeysFromGit(
 
 /** Build the canonical challenge payload strictly from an ask subject's fold state. */
 export function buildAskChallengePayload(input: {
+  approval?: unknown;
   repository?: string;
   ask: string;
   instance: number;
@@ -628,6 +630,9 @@ export function buildAskChallengePayload(input: {
   return {
     v: input.repository === undefined ? 1 : 2,
     ...(input.repository === undefined ? {} : { repository: input.repository }),
+    ...(input.approval === 'production'
+      ? { approval: 'production' as const }
+      : {}),
     ask: input.ask,
     instance: input.instance,
     question: input.question,

@@ -5,7 +5,9 @@ It reads the event log and folded state that `crewmill collect` writes (`.superp
 The design, the owner's decisions and G6's access model are in `.superpowers/program/factory/dashboard/`.
 
 Phase 1 is read-only on `127.0.0.1:8796`.
-Phase 2 enables passkey-authenticated owner answers on the tailnet HTTPS origin only (`127.0.0.1:8791` behind `tailscale serve`), and only for routine asks; production, secret, billing and data changes and standing-approval exceptions (`fields.approval`) are always refused on the server and in the fold and must be answered through the lead.
+The tailnet HTTPS origin (`127.0.0.1:8791` behind `tailscale serve`) accepts owner passkey answers for routine asks and individually confirmed production changes.
+The signature covers the production class as well as the repository, ask instance, question, options and answer.
+All other approval classes require the desk session, including unknown classes.
 Registered passkey public keys live in `scripts/factory/owner-keys.json` and are always read from factory `origin/main`'s committed blob after a fresh fetch (never from a working tree). A repository ruleset on factory `main` (pull request required, no force push or deletion, no bypass actor) is required before the first key is added, and key-chaining (each subsequent key signed by an already registered key) is required before lifting G6 condition 6 at C2. Run `crewmill doctor` to list the registered key fingerprints and check `events.jsonl` for unverified owner resolves.
 
 ## The views
