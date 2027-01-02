@@ -250,7 +250,8 @@ Historical landed-body reads can return 404 for numbers inherited from older rep
 The collector retries those after a day and uses its forty-read allowance for other history in the meantime, while retrying transient errors the next tick.
 With several projects, preparation (including the shared app update and subscription poll) and factory merge/task closing stay in priority order.
 The work between them runs for up to two projects at a time, with distinct project homes and checkouts.
-Inside collection, the read-only collector lanes observe the same starting fold and reviewed settings, while the parent retains the collect lock and appends observations in collector order.
+Inside collection, the read-only collector lanes run in isolated child processes over IPC rather than concurrent `worker_threads`, avoiding macOS arm64 V8/Wasm `SIGILL` crashes under `--experimental-strip-types` while observing the same starting fold and reviewed settings; the parent retains the collect lock and appends observations in collector order.
+As defense in depth, `tick.sh` logs and retries `collect` once serially (`FACTORY_TICK_PARALLEL=0`) if the parallel pass exits from `SIGILL` (132) or `SIGSEGV` (139), and still exits non-zero if the retry fails or on ordinary non-zero exit codes.
 The installation reserves the start of heavy collection and factory merging at least 400 seconds apart in `collect-start`, including failed attempts, to preserve the old hourly GitHub command rate as ticks get shorter.
 After a pass, the measured direct GitHub command count can extend the next start to project no more than 1,600 commands per hour at that cost, including when only one project is enabled or no registry exists.
 Only a private inherited descriptor carries counts into the reservation; the numeric summaries in the log are for observation.

@@ -102,7 +102,8 @@ export default {
     // GitHub calls never stack up. The scheduled tick has already reserved
     // its paced start, so it waits briefly for a short holder (the truth job's
     // fresh collect) instead of losing a whole pacing interval.
-    const scheduled = process.env.FACTORY_TICK_PARALLEL === '1';
+    const parallel = process.env.FACTORY_TICK_PARALLEL === '1';
+    const scheduled = parallel || process.env.FACTORY_TICK_PARALLEL === '0';
     try {
       await withAsyncLock(
         join(paths.root, 'collect.lock'),
@@ -148,7 +149,7 @@ export default {
             run: realRunner,
             forceHeartbeat: tickAccountingEnabled,
           };
-          const reports = scheduled
+          const reports = parallel
             ? await (
                 await import('../collect-parallel.ts')
               ).collectParallel(collectors, options)

@@ -1,10 +1,12 @@
-import { parentPort, workerData } from 'node:worker_threads';
+import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
+import { deserialize } from 'node:v8';
 import { type Collected, type Context, observeCollector } from './collect.ts';
 import { COLLECT_LANES } from './collect-lanes.ts';
+import { isEntryPoint } from './entry-point.ts';
 import { PRODUCT_CONFIG_COMMIT, PROJECT_CONFIG } from './project.ts';
 import { realRunner } from './runner.ts';
-import { tickMetrics } from './tick-metrics.ts';
+import { enableTickCommandMetrics, tickMetrics } from './tick-metrics.ts';
 
 export interface LaneInput {
   names: string[];
@@ -19,29 +21,38 @@ export interface LaneOutput {
   moved?: true;
 }
 
-if (parentPort) {
-  const { names, context, configCommit, config } = workerData as LaneInput;
+function runLaneInput({ names, context, configCommit, config }: LaneInput) {
   if (
     PRODUCT_CONFIG_COMMIT !== configCommit ||
     !isDeepStrictEqual(PROJECT_CONFIG, config)
   ) {
-    // An update raced worker startup. The parent still holds the config
+    // An update raced lane startup. The parent still holds the config
     // that it started with; do not observe using a different one.
-    parentPort.postMessage({
+    return {
       observed: [],
       metrics: tickMetrics(),
       moved: true,
-    } satisfies LaneOutput);
-  } else {
-    const lane = COLLECT_LANES.flat();
-    const observed = names.map((name) => {
-      const collector = lane.find((one) => one.name === name);
-      if (!collector) throw new Error('unknown concurrent collector');
-      return observeCollector(collector, { ...context, run: realRunner });
-    });
-    parentPort.postMessage({
-      observed,
-      metrics: tickMetrics(),
-    } satisfies LaneOutput);
+    } satisfies LaneOutput;
   }
+  const lane = COLLECT_LANES.flat();
+  const observed = names.map((name) => {
+    const collector = lane.find((one) => one.name === name);
+    if (!collector) throw new Error('unknown concurrent collector');
+    return observeCollector(collector, { ...context, run: realRunner });
+  });
+  return {
+    observed,
+    metrics: tickMetrics(),
+  } satisfies LaneOutput;
+}
+
+if (isEntryPoint(import.meta.url) && typeof process.send === 'function') {
+  const send = process.send.bind(process);
+  enableTickCommandMetrics();
+  const input = deserialize(readFileSync(0)) as LaneInput;
+  const output = runLaneInput(input);
+  send(output, undefined, undefined, (error) => {
+    if (error) process.exitCode = 1;
+    process.disconnect();
+  });
 }

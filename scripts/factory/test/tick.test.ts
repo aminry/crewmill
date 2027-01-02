@@ -106,7 +106,17 @@ if (process.argv[2] === 'collect' && process.env.FACTORY_TEST_OVERHANG) {
 }
 if (process.argv[2] === 'collect' && process.env.FACTORY_COLLECT_ADMITTED) console.log('admission flag leaked');
 if (process.argv[2] === 'capacity' && process.env.FACTORY_TICK_ACCOUNTING) console.log('accounting flag leaked');
-console.log('${release}', ...process.argv.slice(2));
+if (process.argv[2] === 'collect' && process.env.FACTORY_TEST_LOG_PARALLEL) {
+  console.log('${release}', 'collect', 'parallel=' + (process.env.FACTORY_TICK_PARALLEL ?? ''));
+} else {
+  console.log('${release}', ...process.argv.slice(2));
+}
+if (process.argv[2] === 'collect') {
+  const parallelCode = Number(process.env.FACTORY_TEST_COLLECT_PARALLEL_EXIT || 0);
+  const serialCode = Number(process.env.FACTORY_TEST_COLLECT_SERIAL_EXIT || 0);
+  if (process.env.FACTORY_TICK_PARALLEL === '1' && parallelCode) process.exit(parallelCode);
+  if (process.env.FACTORY_TICK_PARALLEL === '0' && serialCode) process.exit(serialCode);
+}
 if (process.argv[2] === 'project' && process.argv[3] === 'collect-start') process.exitCode = Number(process.env.FACTORY_TEST_PACE_STATUS || 0);
 if (process.argv[2] === 'host-offline' && process.env.FACTORY_TEST_FAIL_OFFLINE) process.exitCode = 1;\n`,
     );
@@ -427,4 +437,91 @@ test('the finish phase runs only factory merge and task closing', () => {
     'previous factory-merge --write',
     'previous close-tasks --write',
   ]);
+});
+
+test.each([
+  [132, 'SIGILL'],
+  [139, 'SIGSEGV'],
+])(
+  'a %i (%s) crash in parallel collect retries once serially and finishes the tick',
+  (code, signal) => {
+    const { run } = setup(true, true);
+    const result = run(undefined, 0, {
+      FACTORY_TEST_LOG_PARALLEL: '1',
+      FACTORY_TEST_COLLECT_PARALLEL_EXIT: String(code),
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(
+      `parallel collect terminated by ${signal} (exit ${code}); retrying serially`,
+    );
+    expect(result.stdout).toMatch(
+      new RegExp(`tick profile collect: \\d+ s, exit ${code}`),
+    );
+    expect(result.stdout).toMatch(/tick profile collect-serial: \d+ s, exit 0/);
+    const lines = commandLines(result.stdout);
+    expect(lines).toContain('candidate collect parallel=1');
+    expect(lines).toContain('candidate collect parallel=0');
+    expect(lines).toContain('candidate refresh-workflows --write');
+    expect(lines).toContain('candidate close-tasks --write');
+    expect(lines).toContain('candidate project collect-finish 1');
+  },
+);
+
+test('a SIGILL crash in the work phase retries once serially and completes the work passes', () => {
+  const { run } = setup(true, true);
+  const result = run('work', 0, {
+    FACTORY_TEST_LOG_PARALLEL: '1',
+    FACTORY_TEST_COLLECT_PARALLEL_EXIT: '132',
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain(
+    'parallel collect terminated by SIGILL (exit 132); retrying serially',
+  );
+  const lines = commandLines(result.stdout);
+  expect(lines).toEqual([
+    'tick previous',
+    'previous collect parallel=1',
+    expect.stringContaining(
+      'parallel collect terminated by SIGILL (exit 132); retrying serially',
+    ),
+    'previous collect parallel=0',
+    'previous refresh-workflows --write',
+    'previous auto-queue --write',
+    'previous landed --write',
+    'previous host-offline --write',
+  ]);
+});
+
+test('a failing serial retry after SIGILL exits non-zero without running post-collect passes', () => {
+  const { run } = setup(true, true);
+  const result = run(undefined, 0, {
+    FACTORY_TEST_LOG_PARALLEL: '1',
+    FACTORY_TEST_COLLECT_PARALLEL_EXIT: '132',
+    FACTORY_TEST_COLLECT_SERIAL_EXIT: '132',
+  });
+  expect(result.status, result.stderr).toBe(132);
+  const lines = commandLines(result.stdout);
+  expect(lines.filter((line) => line.startsWith('candidate collect '))).toEqual(
+    ['candidate collect parallel=1', 'candidate collect parallel=0'],
+  );
+  expect(result.stdout).not.toContain('refresh-workflows');
+  expect(result.stdout).not.toContain('close-tasks');
+  expect(lines).toContain('candidate project collect-finish 0');
+});
+
+test('an ordinary non-zero collect failure does not retry serially', () => {
+  const { run } = setup(true, true);
+  const result = run(undefined, 0, {
+    FACTORY_TEST_LOG_PARALLEL: '1',
+    FACTORY_TEST_COLLECT_PARALLEL_EXIT: '1',
+  });
+  expect(result.status, result.stderr).toBe(1);
+  const lines = commandLines(result.stdout);
+  expect(lines.filter((line) => line.startsWith('candidate collect '))).toEqual(
+    ['candidate collect parallel=1'],
+  );
+  expect(result.stdout).not.toContain('retrying serially');
+  expect(result.stdout).not.toContain('tick profile collect-serial:');
+  expect(result.stdout).not.toContain('refresh-workflows');
+  expect(lines).toContain('candidate project collect-finish 0');
 });
