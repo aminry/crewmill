@@ -379,4 +379,62 @@ describe('Depends on lines through the backlog collector', () => {
     ).toBe(false);
     expect(listsUnread(after)).toBe(false);
   });
+
+  test('a Markdown Depends on table row holds dispatch on open issues and warns on unread cells', () => {
+    const tableWaiting = issue(35, {
+      body: '| Field | Value |\n| --- | --- |\n| Depends on | #12, issue 11 |\n',
+    });
+    const tableNone = issue(36, {
+      body: '| Field | Value |\n| --- | --- |\n| Depends on | - |\n',
+    });
+    const tableUnread = issue(37, {
+      body: '| Field | Value |\n| --- | --- |\n| Depends on | auth migration |\n',
+    });
+    const w = world([...blockers, tableWaiting, tableNone, tableUnread]);
+    const { state } = w.sync();
+
+    expect(state.subjects['issue:35']?.fields.issue_dependencies).toEqual([
+      '12',
+      '11',
+    ]);
+    expect(waiting(state, 35)).toEqual(['12']);
+    expect(state.subjects['issue:35']?.fields).not.toHaveProperty(
+      'depends_on_unread',
+    );
+    expect(state.subjects['issue:36']?.fields.issue_dependencies).toEqual([]);
+    expect(state.subjects['issue:36']?.fields).not.toHaveProperty(
+      'depends_on_unread',
+    );
+    expect(state.subjects['issue:37']?.fields.depends_on_unread).toEqual([
+      '| Depends on | auth migration |',
+    ]);
+
+    const offered = candidates(state, 'platform', now).map(({ id }) => id);
+    expect(offered).not.toContain('35');
+    expect(offered).toContain('36');
+
+    expect(
+      watchLines(state, now).filter((line) =>
+        line.startsWith('ACTION issue-depends-unread '),
+      ),
+    ).toEqual(['ACTION issue-depends-unread issue:37 unread 0']);
+    const lines = report(state);
+    const at = lines.findIndex((line) =>
+      line.startsWith('Unread Depends on lines: '),
+    );
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(lines[at + 1]).toBe(
+      '  #37: "| Depends on | auth migration |" names nothing dispatch reads, so it starts without waiting (Work 37)',
+    );
+
+    // Replacing the unread cell with an issue number clears the warning and waits on it.
+    tableUnread.body =
+      '| Field | Value |\n| --- | --- |\n| Depends on | #12 |\n';
+    const after = w.sync().state;
+    expect(after.subjects['issue:37']?.fields).not.toHaveProperty(
+      'depends_on_unread',
+    );
+    expect(waiting(after, 37)).toEqual(['12']);
+    expect(listsUnread(after)).toBe(false);
+  });
 });
