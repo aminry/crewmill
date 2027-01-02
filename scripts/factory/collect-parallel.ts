@@ -1,4 +1,5 @@
-import { Worker } from 'node:worker_threads';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   appendCollected,
   collectContext,
@@ -13,27 +14,83 @@ import { PRODUCT_CONFIG_COMMIT, PROJECT_CONFIG } from './project.ts';
 import { realRunner } from './runner.ts';
 import { mergeTickMetrics } from './tick-metrics.ts';
 
-export function runLane(input: LaneInput): Promise<LaneOutput | undefined> {
+const WORKER_SCRIPT = fileURLToPath(
+  new URL('./collect-worker.ts', import.meta.url),
+);
+
+function laneEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = { ...source };
+  delete env.FACTORY_TICK_PROFILE;
+  delete env.FACTORY_TICK_ACCOUNTING;
+  return env;
+}
+
+/**
+ * Run one collector lane in a separate Node child process over IPC.
+ * Separate processes avoid concurrent `worker_threads` `.ts` startup under
+ * `--experimental-strip-types`, which can hit V8 Wasm/icache SIGILL crashes
+ * on macOS arm64, and isolate any fatal lane signal from the parent process.
+ */
+export function runLane(
+  input: LaneInput,
+  workerScript = WORKER_SCRIPT,
+): Promise<LaneOutput | undefined> {
   return new Promise((resolve) => {
-    let worker: Worker;
+    let child: ChildProcess;
     try {
-      worker = new Worker(new URL('./collect-worker.ts', import.meta.url), {
-        workerData: input,
-      });
+      child = spawn(
+        process.execPath,
+        [
+          '--disable-warning=ExperimentalWarning',
+          '--experimental-strip-types',
+          workerScript,
+        ],
+        {
+          // Overwriting slot 3 with the IPC channel ensures the child (and
+          // hooks it spawns) never inherits the tick's accounting fd 3.
+          stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+          serialization: 'advanced',
+          env: laneEnv(process.env),
+        },
+      );
     } catch {
       resolve(undefined);
       return;
     }
     let result: LaneOutput | undefined;
-    worker.on('message', (output: LaneOutput) => {
+    let settled = false;
+    const finish = (output: LaneOutput | undefined) => {
+      if (settled) return;
+      settled = true;
+      resolve(output);
+    };
+    child.on('message', (output: LaneOutput) => {
       result = output;
     });
-    worker.on('error', () => {
+    child.on('error', () => {
       result = undefined;
+      if (child.pid === undefined) {
+        finish(undefined);
+      } else {
+        child.kill();
+      }
     });
-    // Keep the collect lock until all workers have exited. A failed worker
-    // gets the same heartbeat treatment as a collector that threw.
-    worker.once('exit', (code) => resolve(code === 0 ? result : undefined));
+    // Keep the collect lock until all lane processes have exited. A failed
+    // lane gets the same heartbeat treatment as a collector that threw.
+    child.once('close', (code, signal) =>
+      finish(code === 0 && signal === null ? result : undefined),
+    );
+    try {
+      child.send(input, (error) => {
+        if (error) {
+          result = undefined;
+          child.kill();
+        }
+      });
+    } catch {
+      result = undefined;
+      child.kill();
+    }
   });
 }
 

@@ -5,6 +5,16 @@ import { writeSync } from 'node:fs';
 export const tickProfileEnabled = process.env.FACTORY_TICK_PROFILE === '1';
 export const tickAccountingEnabled =
   process.env.FACTORY_TICK_ACCOUNTING === '1';
+let commandMetricsEnabled = tickProfileEnabled;
+
+/** Count runner commands inside a lane child process without setting env vars hooks can read. */
+export function enableTickCommandMetrics() {
+  commandMetricsEnabled = true;
+}
+
+export function tickCommandMetricsEnabled() {
+  return commandMetricsEnabled;
+}
 
 /** Descriptor 3 belongs to the scheduled caller, separate from logs. */
 export function writeTickAccounting(kind: 'start' | 'gh', value: number) {
