@@ -151,7 +151,7 @@ const { labels: LABELS } = PRODUCT;
  * boundaries stay contained.
  */
 const DEPENDS_ON_ROW =
-  /^[ \t]*\|[ \t]*(?:\*\*Depends on:?\*\*|__Depends on:?__|Depends on:?)[ \t]*\|(.*)$/i;
+  /^[ \t]*\|[ \t]*(?:\*\*Depends on(?::\*\*|\*\*:?)|__Depends on(?::__|__:?)|Depends on:?)[ \t]*\|(.*)$/i;
 /** Explicit "no dependencies" cell values in a Markdown `Depends on` row. */
 const TABLE_NONE_CELL = /^(?:none|n\/a|-+|\u2013|\u2014)$/i;
 /** One issue a `Depends on` table cell names: `#N`, `issue N` or `issue #N`. */
@@ -186,8 +186,9 @@ export interface DependsOnTable {
  * Parse every `| Depends on | ... |` Markdown table row in an issue body.
  * Extracts plan task IDs (`PLAN_ID.words`) and `#N` / `issue N` / `issue #N`
  * issue references from comma-separated cells, ignores empty or `none` / `-` /
- * `n/a` placeholders, and records non-empty cells that yield neither a
- * dispatch-read plan task ID nor an issue number in `unread`.
+ * `n/a` placeholders, and records any non-empty, non-placeholder row whose
+ * cell is not wholly valid (or yields neither a dispatch-read plan task ID nor
+ * an issue number) in `unread`.
  */
 export function dependsOnTable(
   body: string | null | undefined,
@@ -226,7 +227,7 @@ export function dependsOnTable(
     if (allValid) for (const id of rowIssues) issueIds.add(id);
     const effectivePlans = readPlanIds ? rowPlans.length : 0;
     const effectiveIssues = allValid ? rowIssues.length : 0;
-    if (effectivePlans === 0 && effectiveIssues === 0)
+    if (!allValid || (effectivePlans === 0 && effectiveIssues === 0))
       unread.push(clipUnread(line));
   }
   return {

@@ -210,6 +210,16 @@ describe('Depends on lines', () => {
       issue_dependencies: ['123', '124'],
       depends_on_unread: null,
     });
+    expect(facts('| **Depends on**: | #123 |')).toMatchObject({
+      depends_on: [],
+      issue_dependencies: ['123'],
+      depends_on_unread: null,
+    });
+    expect(facts('| __Depends on__: | issue 456 |')).toMatchObject({
+      depends_on: [],
+      issue_dependencies: ['456'],
+      depends_on_unread: null,
+    });
 
     // Mixed plan IDs and issue numbers populate both depends_on and issue_dependencies on type:task issues.
     expect(
@@ -289,6 +299,23 @@ describe('Depends on lines', () => {
         depends_on_unread: ['| Depends on | 0-INF-03 |'],
       },
     );
+
+    // Mixed plan-ID rows with any unrecognized or annotated token warn instead of silently dropping entries.
+    for (const partial of [
+      '| Depends on | 0-INF-03, #123, PR #456 |',
+      '| Depends on | 0-INF-03, #123 (the schema) |',
+      '| Depends on | 0-INF-03 #123 |',
+      '| Depends on | 0-INF-03, waiting on auth migration |',
+    ]) {
+      expect(
+        facts(partial, ['type:task', 'role:backend', 'wave:2a'], '2a-E1-06'),
+      ).toMatchObject({
+        plan_id: '2a-E1-06',
+        depends_on: ['0-INF-03'],
+        issue_dependencies: [],
+        depends_on_unread: [partial],
+      });
+    }
 
     // Unread table rows on plan-task issues also surface so dispatch does not silently ignore them.
     expect(

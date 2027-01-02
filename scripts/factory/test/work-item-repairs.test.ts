@@ -251,6 +251,11 @@ test('open, cancelled, unknown and held dependencies retain the block', () => {
         ? ({ state: 'open', stateReason: null } as never)
         : ({ state: 'closed', stateReason: 'completed' } as never);
   expect(openTable.checks()).toEqual([]);
+  const planDepTable = fixture(
+    { blocked_label: true },
+    '| Depends on | 0-INF-03, #8 |',
+  );
+  expect(planDepTable.checks()).toEqual([]);
   const doneTable = fixture({ blocked_label: true }, '| Depends on | #8 |');
   expect(doneTable.checks().map((c) => c.name)).toEqual([
     'issue:9 completed dependencies',
