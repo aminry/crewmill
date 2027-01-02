@@ -3531,11 +3531,17 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
     const [endless, other] = placeTwo(t);
     const handle = handler(t.work, 100);
     const cli = join(t.work, 'cli');
+    const gate = join(t.work, 'flood');
+    const shGate = `'${gate.replaceAll("'", `'\\''`)}'`;
     standIn(
       cli,
       `#!/bin/sh
 case "$(cat)" in
-  *first*) while :; do head -c 32768 /dev/zero | tr '\\000' ' '; echo; sleep 0.02; done ;;
+  *first*)
+    head -c 32768 /dev/zero | tr '\\000' ' '; echo
+    while [ ! -f ${shGate} ]; do sleep 0.01; done
+    while :; do head -c 32768 /dev/zero | tr '\\000' ' '; echo; sleep 0.02; done
+    ;;
 esac
 echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"result":"done"}'
 `,
@@ -3553,6 +3559,14 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
       },
     });
     try {
+      // Wait for at least one chunk to land locally before unleashing the
+      // endless loop so a slow first poll cannot cross the cap on an empty file.
+      const keptPath = join(t.store.turnPath(endless, 1), 'output.jsonl');
+      await until(
+        supervisor,
+        () => existsSync(keptPath) && statSync(keptPath).size > 0,
+      );
+      writeFileSync(gate, '');
       await until(supervisor, () => !!t.store.read(endless).held);
       const record = t.store.read(endless);
       expect(record.turn).toBeUndefined();
@@ -3560,9 +3574,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
         'turn 1 on host build-1 wrote more than the 256 KiB cap on its output.jsonl: stopped it and kept what arrived',
       );
       // Bounded: no byte past the cap, and every byte kept is the runner's own.
-      const kept = readFileSync(
-        join(t.store.turnPath(endless, 1), 'output.jsonl'),
-      );
+      const kept = readFileSync(keptPath);
       expect(kept.length).toBeGreaterThan(0);
       expect(kept.length).toBeLessThanOrEqual(cap);
       const spool = join(t.work, 'sessions', endless, 'turns', '1');
@@ -3585,9 +3597,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
       const size = statSync(join(spool, 'output.jsonl')).size;
       await sleep(200);
       expect(statSync(join(spool, 'output.jsonl')).size).toBe(size);
-      expect(
-        statSync(join(t.store.turnPath(endless, 1), 'output.jsonl')).size,
-      ).toBe(kept.length);
+      expect(statSync(keptPath).size).toBe(kept.length);
     } finally {
       // Never leave the endless CLI running, whatever failed.
       try {
