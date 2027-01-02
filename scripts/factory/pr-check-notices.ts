@@ -766,7 +766,7 @@ function checkResult(
   request?: Requested & { unrequested: Set<string> },
   last?: Delivery['workflow'],
   reportRunning = false,
-  admission?: { refresh?: RefreshRun },
+  admission?: { refresh?: RefreshRun; probe?: RefreshRun },
 ): Notice | null {
   // The listing is scoped to one workflow and head, newest first. Only
   // retire a stored red when this listing proves its exact attempt was
@@ -846,14 +846,21 @@ function checkResult(
       );
     // Remember only the latest refresh. Keep walking for a full pass on
     // this exact head before allowing any explicitly skipped work to count.
+    if (admission && request && run === newest && result === 'green') {
+      if (reusableRefresh(jobs, config.requiredJobs, request.checks))
+        admission.refresh = { runId: run.id, attempt: run.run_attempt, jobs };
+      else if (
+        !admissionPassed(jobs, config.requiredJobs, request.checks) &&
+        preQueuePassedCleanly(jobs)
+      )
+        admission.probe = { runId: run.id, attempt: run.run_attempt, jobs };
+    }
     if (
       admission &&
-      request &&
-      run === runs[0] &&
       result === 'green' &&
-      reusableRefresh(jobs, config.requiredJobs, request.checks)
+      jobs.some((job) => failures.has(job.conclusion ?? ''))
     )
-      admission.refresh = { runId: run.id, attempt: run.run_attempt, jobs };
+      return null;
     if (result === 'green' && !hasRequiredJobs) continue;
     if (
       result === 'green' &&
@@ -1049,7 +1056,7 @@ function checksNotice(
 // Here every job requested by the label must be present in this attempt.
 // Other consumers of requestedPassed allow a separate workflow to supply it.
 function admissionPassed(
-  jobs: Job[],
+  jobs: readonly Job[],
   required: readonly string[],
   requested: readonly string[],
 ) {
@@ -1073,35 +1080,120 @@ interface RefreshRun {
   jobs: Job[];
 }
 
+function expressionLiterals(expression: string): string[] {
+  const literals: string[] = [];
+  for (let i = 0; i < expression.length; i++) {
+    if (expression[i] !== "'") continue;
+    let value = '';
+    let closed = false;
+    for (i++; i < expression.length; i++) {
+      if (expression[i] === "'") {
+        if (expression[i + 1] === "'") {
+          value += "'";
+          i++;
+          continue;
+        }
+        closed = true;
+        break;
+      }
+      value += expression[i]!;
+    }
+    if (closed) literals.push(value);
+  }
+  return literals;
+}
+
+function parseExpressionTemplate(name: string): {
+  parts: string[];
+  expressions: string[];
+} {
+  const parts: string[] = [];
+  const expressions: string[] = [];
+  let cursor = 0;
+  for (const match of name.matchAll(/\$\{\{([\s\S]*?)\}\}/g)) {
+    const index = match.index!;
+    parts.push(name.slice(cursor, index));
+    expressions.push(match[1]!);
+    cursor = index + match[0].length;
+  }
+  parts.push(name.slice(cursor));
+  return { parts, expressions };
+}
+
+function literalMatchesCheck(literal: string, target: string): boolean {
+  if (literal === target) return true;
+  if (target.startsWith(`${literal} (`) && target.endsWith(')')) return true;
+  const formatParts = literal.split(/\{\d+\}/);
+  return (
+    formatParts.length > 1 &&
+    formatParts.some((part) => part.trim().length > 0) &&
+    fillsTemplate(formatParts, target)
+  );
+}
+
+function skippedJobMatches(jobName: string, check: string): boolean {
+  const { parts, expressions } = parseExpressionTemplate(jobName);
+  const matchesTarget = (target: string): boolean => {
+    if (jobName === target) return true;
+    if (expressions.length === 0) return false;
+    if (parts.some((part) => part.trim().length > 0))
+      return fillsTemplate(parts, target);
+    const literals = expressions
+      .flatMap(expressionLiterals)
+      .filter((literal) => literal.length > 0);
+    return (
+      literals.length === 0 ||
+      literals.some((literal) => literalMatchesCheck(literal, target))
+    );
+  };
+  if (matchesTarget(check)) return true;
+  for (
+    let at = check.indexOf(' / ');
+    at >= 0;
+    at = check.indexOf(' / ', at + 1)
+  )
+    if (matchesTarget(check.slice(0, at))) return true;
+  return false;
+}
+
+function matchesRefreshJob(job: Job, check: string): boolean {
+  if (job.name === check) return true;
+  return job.conclusion === 'skipped' && skippedJobMatches(job.name, check);
+}
+
+function preQueuePassedCleanly(jobs: readonly Job[]) {
+  return (
+    !jobs.some(
+      (job) =>
+        job.status !== 'completed' ||
+        (job.conclusion !== 'success' && job.conclusion !== 'skipped'),
+    ) && admissionPassed(jobs, [preQueueCheck], [])
+  );
+}
+
 function reusableRefresh(
-  jobs: Job[],
+  jobs: readonly Job[],
   required: readonly string[],
   requested: readonly string[],
 ) {
-  if (
-    jobs.some(
-      (job) => job.conclusion !== 'success' && job.conclusion !== 'skipped',
-    )
-  )
-    return false;
-  if (!admissionPassed(jobs, [preQueueCheck], [])) return false;
-  // A missing job or an unresolved matrix name cannot establish reuse.
-  const names = [...required, ...requested];
+  if (!preQueuePassedCleanly(jobs)) return false;
+  // Every admission job must appear by exact name or as a skipped job whose
+  // unevaluated expression name can expand to that check.
+  const names = [...new Set([...required, ...requested])];
   return (
     jobs.some(
-      (job) => job.conclusion === 'skipped' && names.includes(job.name),
-    ) &&
-    names.every(
-      (name) =>
-        jobs.some((job) => job.name === name) &&
-        jobs.every((job) => !standsFor(job, name) || job.name === name),
-    )
+      (job) =>
+        job.conclusion === 'skipped' &&
+        names.some((name) => matchesRefreshJob(job, name)),
+    ) && names.every((name) => jobs.some((job) => matchesRefreshJob(job, name)))
   );
 }
 
 /** How a head's Pre-queue checks stand, by the newest decisive run of its Draft checks. */
 export interface PreQueueChecks {
   refresh?: RefreshRun;
+  /** Latest passing Pre-queue run with no failed/cancelled jobs, inspected for stale merges only. */
+  staleProbe?: RefreshRun;
   runId: number;
   attempt: number;
   /** Newest workflow run observed on the head, even if it skipped required jobs. */
@@ -1151,7 +1243,7 @@ export function preQueueChecks(
   const latest = runs[0];
   if (!latest) return null;
   const pending = runs.some((run) => run.status !== 'completed');
-  const admission: { refresh?: RefreshRun } = {};
+  const admission: { refresh?: RefreshRun; probe?: RefreshRun } = {};
   const notice = checkResult(
     api,
     product,
@@ -1191,11 +1283,17 @@ export function preQueueChecks(
     completeRun &&
     notice?.result === 'green' &&
     admission.refresh &&
-    chosen.id < latest.id
+    chosen.id < admission.refresh.runId
       ? admission.refresh
+      : undefined;
+  const probe = admission.refresh ?? admission.probe;
+  const staleProbe =
+    !refresh && probe && (!decisive || chosen.id < probe.runId)
+      ? probe
       : undefined;
   return {
     ...(refresh ? { refresh } : {}),
+    ...(staleProbe ? { staleProbe } : {}),
     result: held || !notice ? 'held' : notice.result,
     since,
     decidedAt,

@@ -5,7 +5,11 @@ import {
   finishSourceRefresh,
   includesLanding,
 } from './base-recheck.ts';
-import { checkedOutMerge, hasCheckout } from './checkout-merge.ts';
+import {
+  checkedOutMerge,
+  hasCheckout,
+  MAX_CHECKOUT_LOGS,
+} from './checkout-merge.ts';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import type { FactoryState } from './fold.ts';
@@ -981,6 +985,7 @@ function verifyPrequeue(
             return true;
           let sha: string | null = null;
           let current: boolean | null = null;
+          let threw = false;
           try {
             sha = checkedOutMerge(run, number, finished);
             if (sha)
@@ -993,8 +998,24 @@ function verifyPrequeue(
                 sha,
               );
           } catch {
+            threw = true;
             // An unreadable log or commit leaves the ordinary checks in charge.
           }
+          // While other jobs are still running, a base-only checkout job may
+          // have finished before the job that checks out pull/N/merge.
+          const checkedCount = finished.filter(
+            (job) =>
+              Number.isSafeInteger(job.id) &&
+              job.id! > 0 &&
+              (hasCheckout(job) || job.steps === undefined),
+          ).length;
+          if (
+            running &&
+            !threw &&
+            sha === null &&
+            checkedCount < MAX_CHECKOUT_LOGS
+          )
+            return true;
           if (current === null) {
             say(
               `#${number} merge unknown for Draft checks run ${id}; judging by checks alone`,

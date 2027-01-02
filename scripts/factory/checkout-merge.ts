@@ -8,6 +8,9 @@ interface Job {
   steps?: { name?: string }[];
 }
 
+/** At most this many job logs are read per attempt in search of a test merge receipt. */
+export const MAX_CHECKOUT_LOGS = 5;
+
 // The Actions run's head_sha is the branch tip. Its linked pull's base
 // moves even on historical runs. Read the checkout receipt instead.
 export const hasCheckout = (entry: Job) =>
@@ -19,22 +22,27 @@ export function checkedOutMerge(run: Runner, number: number, jobs: Job[]) {
     `^\\S+Z +\\* \\[new (?:ref|branch)\\] +([a-f0-9]{40}) -> pull/${number}/merge\\s*$`,
     'm',
   );
-  // One bounded log per attempt. Prefer the job with an explicit checkout.
+  // Bounded logs per attempt. Prefer jobs with an explicit checkout step,
+  // then fall back to jobs whose steps were omitted.
   const candidates = jobs.filter(
     (entry) =>
       entry.conclusion !== 'skipped' &&
       Number.isSafeInteger(entry.id) &&
       entry.id! > 0,
   );
-  const job =
-    candidates.find(hasCheckout) ??
-    candidates.find((job) => job.steps === undefined);
-  if (!job) return null;
-  const log = jobLog(run, PRODUCT.repo, job.id!, 512 * 1024);
-  if (log.code !== 0 && !log.truncated) return null;
-  // spawnSync can return one extra chunk when it reports ENOBUFS.
-  const prefix = Buffer.from(log.stdout)
-    .subarray(0, 512 * 1024)
-    .toString('utf8');
-  return receipt.exec(prefix)?.[1] ?? null;
+  const ordered = [
+    ...candidates.filter(hasCheckout),
+    ...candidates.filter((job) => job.steps === undefined),
+  ];
+  for (const job of ordered.slice(0, MAX_CHECKOUT_LOGS)) {
+    const log = jobLog(run, PRODUCT.repo, job.id!, 512 * 1024);
+    if (log.code !== 0 && !log.truncated) continue;
+    // spawnSync can return one extra chunk when it reports ENOBUFS.
+    const prefix = Buffer.from(log.stdout)
+      .subarray(0, 512 * 1024)
+      .toString('utf8');
+    const match = receipt.exec(prefix)?.[1];
+    if (match) return match;
+  }
+  return null;
 }

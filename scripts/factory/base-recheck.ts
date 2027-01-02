@@ -522,17 +522,22 @@ export function recheckHold(
     checks!.runId !== latestRun &&
     !newerThanAsk;
   let proof =
-    !checks?.completeRun || checks.running
+    !checks || checks.running
       ? { reason: 'waiting for required jobs' }
       : !asked && checks.result === 'red'
         ? { reason: 'waiting for required jobs' }
-        : cached && !supersededByAsk
-          ? { reason: null }
-          : containsCommit(deps.run, pull.head, moved.commit) === true
+        : !checks.completeRun
+          ? checks.result === 'green' &&
+            containsCommit(deps.run, pull.head, moved.commit) === true
             ? { reason: null }
-            : supersededByAsk
-              ? { reason: 'waiting for required jobs' }
-              : evidence(deps.run, pull, checks, moved.commit);
+            : { reason: 'waiting for required jobs' }
+          : cached && !supersededByAsk
+            ? { reason: null }
+            : containsCommit(deps.run, pull.head, moved.commit) === true
+              ? { reason: null }
+              : supersededByAsk
+                ? { reason: 'waiting for required jobs' }
+                : evidence(deps.run, pull, checks, moved.commit);
   // Only a complete green on this head can supply skipped jobs. Verify
   // the refresh's own checkout and bind the receipt to its run and attempt.
   if (
@@ -547,6 +552,23 @@ export function recheckHold(
     proof = hasReceipt(checks)
       ? { reason: null }
       : evidence(deps.run, pull, checks, moved.commit);
+  }
+  // A newer passing Pre-queue run that cannot prove admission on its own can
+  // still prove a stale test merge so the guarded reopen runs instead of holding.
+  if (
+    proof.reason &&
+    !proof.stale &&
+    checks?.staleProbe &&
+    !checks.running &&
+    asked &&
+    !asked.refresh &&
+    isNewerRun(asked, checks.staleProbe)
+  ) {
+    const probed = evidence(deps.run, pull, checks.staleProbe, moved.commit);
+    if (probed.stale) {
+      checks = { ...checks, ...checks.staleProbe };
+      proof = probed;
+    }
   }
   if (checks && !proof.reason && checks.result === 'green' && !asked?.refresh) {
     if (
