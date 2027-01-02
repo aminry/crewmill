@@ -50,7 +50,13 @@ export function baseHistory(firstAt: string) {
     merge: 'a'.repeat(40),
     jobMerges: new Map<
       number,
-      { merge: string; base: string; head?: string; pull?: number }
+      {
+        merge: string;
+        base: string;
+        head?: string;
+        pull?: number;
+        log?: string;
+      }
     >(),
 
     reads: 0,
@@ -102,7 +108,9 @@ export function baseHistory(firstAt: string) {
         : {
             code: 0,
             stderr: '',
-            stdout: `2026-12-12T08:00:00Z * [new ref]   ${merge} -> pull/${pullNumber}/merge`,
+            stdout:
+              custom?.log ??
+              `2026-12-12T08:00:00Z * [new ref]   ${merge} -> pull/${pullNumber}/merge`,
           };
     }
     for (const custom of world.jobMerges.values()) {

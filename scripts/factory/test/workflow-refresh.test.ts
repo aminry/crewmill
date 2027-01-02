@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { checkedOutMerge } from '../checkout-merge.ts';
+import { checkedOutMerge, MAX_CHECKOUT_LOGS } from '../checkout-merge.ts';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { FACTORY, G6_APPROVAL, PRODUCT } from '../project.ts';
@@ -449,6 +449,54 @@ test('a checkout needs a valid pull number and no fallback over explicit non-che
     checkedOutMerge(run, 1, [{ id: 1, steps: [{ name: 'Publish results' }] }]),
   ).toBeNull();
   expect(run).not.toHaveBeenCalled();
+});
+
+test('checkedOutMerge reads past a base-only checkout job, returns null when none has a receipt, and enforces the log limit', () => {
+  const merge = 'a'.repeat(40);
+  const base = 'b'.repeat(40);
+  const baseLog = `2026-12-15T08:00:00Z * [new branch] ${base} -> origin/main\n`;
+  const prLog = `2026-12-15T08:00:01Z * [new ref]   ${merge} -> pull/1/merge\n`;
+  const logs = new Map<number, string>([
+    [10, baseLog],
+    [12, prLog],
+    [20, baseLog],
+    [21, baseLog],
+  ]);
+  const readIds: number[] = [];
+  const run: Runner = (_cmd, args) => {
+    const id = Number(args[1]?.split('/').at(-2));
+    readIds.push(id);
+    return { code: 0, stdout: logs.get(id) ?? baseLog, stderr: '' };
+  };
+  const checkoutStep = [{ name: 'Run actions/checkout@v4' }];
+  expect(
+    checkedOutMerge(run, 1, [
+      { id: 10, conclusion: 'success', steps: checkoutStep },
+      { id: 11, conclusion: 'success', steps: [{ name: 'Publish results' }] },
+      { id: 12, conclusion: 'success', steps: checkoutStep },
+    ]),
+  ).toBe(merge);
+  expect(readIds).toEqual([10, 12]);
+
+  readIds.length = 0;
+  expect(
+    checkedOutMerge(run, 1, [
+      { id: 20, conclusion: 'success', steps: checkoutStep },
+      { id: 21, conclusion: 'success', steps: checkoutStep },
+    ]),
+  ).toBeNull();
+  expect(readIds).toEqual([20, 21]);
+
+  readIds.length = 0;
+  const manyJobs = Array.from({ length: MAX_CHECKOUT_LOGS + 2 }, (_, idx) => ({
+    id: 100 + idx,
+    conclusion: 'success',
+    steps: checkoutStep,
+  }));
+  logs.set(100 + MAX_CHECKOUT_LOGS, prLog);
+  expect(checkedOutMerge(run, 1, manyJobs)).toBeNull();
+  expect(readIds).toHaveLength(MAX_CHECKOUT_LOGS);
+  expect(readIds).not.toContain(100 + MAX_CHECKOUT_LOGS);
 });
 
 function requestSourceRefresh(number = 1) {
@@ -1496,6 +1544,40 @@ describe('after a refresh the head must end with a successful Pre-queue checks',
     expect(f.tick()).toBe(true);
     expect(f.writes).toHaveLength(4);
     expect(f.logLimits).toHaveLength(1);
+  });
+
+  test('a base-only checkout job finishing first does not hide a later stale pull checkout in the same run', () => {
+    const f = refreshed();
+    f.at(later(2));
+    f.draftRuns.set(f.head, [
+      { id: 68, status: 'in_progress', run_started_at: later(1) },
+    ]);
+    const helper = {
+      ...job(68, 'Fetch helper', 'success'),
+      steps: [{ name: 'Run actions/checkout@v4' }],
+    };
+    const build = {
+      ...job(69, 'Build', 'success'),
+      steps: [{ name: 'Check out PR' }],
+    };
+    f.receipts.set(
+      68,
+      `${elapsed}  * [new branch] ${'b'.repeat(40)} -> origin/main`,
+    );
+    f.staleJobs.add(69);
+    f.runJobs.set(68, [helper, { ...build, status: 'in_progress' }]);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(2);
+    expect(f.lines.filter((line) => line.includes('merge unknown'))).toEqual(
+      [],
+    );
+    f.runJobs.set(68, [
+      helper,
+      build,
+      { ...job(70, 'Tests', null), status: 'queued' },
+    ]);
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toHaveLength(4);
   });
 
   test('unknown evidence cannot admit a prior stale success within the clock allowance', () => {

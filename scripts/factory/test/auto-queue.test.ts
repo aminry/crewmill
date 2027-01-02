@@ -127,6 +127,7 @@ function fixture(draft = false) {
             name: string;
             status: string;
             conclusion: string | null;
+            steps?: { name: string }[];
           }[];
         }[]
       | undefined,
@@ -2354,6 +2355,239 @@ describe('a landing that deletes or renames source files', () => {
             staleRun: refreshId,
             stale: '2'.repeat(40),
           });
+      }
+    },
+  );
+
+  test.each([
+    'fresh ternary',
+    'fresh template',
+    'stale ternary',
+    'ancestor ternary',
+    'ancestor failed job',
+    'ancestor cancelled job',
+    'missing receipt',
+    'no prior complete fresh',
+    'no prior complete stale',
+    'unrelated ternary omitted',
+  ])(
+    'expression-named skipped jobs in reuse runs handle fresh, stale, ancestry and unsafe cases (%s)',
+    (kind) => {
+      const { world, history, queue, asked } = recheck();
+      const configured = { ...settings, checks: ['Requested suite'] };
+      const oldBase = history.head();
+      const landed = history.land(landedAt, moveCart);
+      world.heavy = 'success';
+      queue(at, configured);
+      expect(world.writes).toEqual([labelled]);
+      const cutoff = (asked()['3942'] as { run: number }).run;
+      const refreshId = cutoff + 1;
+      const isStale =
+        kind === 'stale ternary' || kind === 'no prior complete stale';
+      history.world.jobMerges.set(9001, {
+        merge: '1'.repeat(40),
+        base: oldBase,
+        pull: 3942,
+      });
+      history.world.jobMerges.set(9002, {
+        merge: '2'.repeat(40),
+        base: isStale ? oldBase : landed,
+        pull: 3942,
+      });
+      if (kind.startsWith('ancestor')) history.world.headCommon = landed;
+      history.world.unreadableLog =
+        kind === 'missing receipt' || kind.startsWith('ancestor');
+      const job = (name: string, conclusion = 'success') => ({
+        name,
+        status: 'completed',
+        conclusion,
+      });
+      const exprName =
+        kind === 'fresh template'
+          ? "Requested suite${{ needs.plan.outputs.reuse == 'true' && ' (reused)' || '' }}"
+          : kind === 'unrelated ternary omitted'
+            ? "${{ needs.plan.outputs.deploy == 'true' && 'Deploy preview' || 'Skip deploy' }}"
+            : "${{ needs.plan.outputs.reuse == 'true' && 'Requested suite (reused)' || 'Requested suite' }}";
+      const refresh = {
+        id: refreshId,
+        created_at: '2026-12-12T08:10:00Z',
+        conclusion: 'success',
+        jobs: [
+          { ...job('Draft checks'), id: 9002 },
+          job(
+            "${{ needs.plan.outputs.reuse == 'true' && 'Draft criterion coverage (reused)' || 'Draft criterion coverage' }}",
+            'skipped',
+          ),
+          job('Pre-queue checks'),
+          job(
+            exprName,
+            kind === 'ancestor failed job'
+              ? 'failure'
+              : kind === 'ancestor cancelled job'
+                ? 'cancelled'
+                : 'skipped',
+          ),
+        ],
+      };
+      const priorComplete = {
+        id: cutoff - 2,
+        created_at: world.runStarted,
+        conclusion: 'success',
+        jobs: [
+          { ...job('Draft checks'), id: 9001 },
+          job('Draft criterion coverage'),
+          job('Pre-queue checks'),
+          job('Requested suite'),
+        ],
+      };
+      world.customRuns = kind.startsWith('no prior complete')
+        ? [refresh]
+        : [refresh, priorComplete];
+      queue('2026-12-12T08:12:00Z', configured);
+      if (
+        ['fresh ternary', 'fresh template', 'ancestor ternary'].includes(kind)
+      ) {
+        expect(world.writes).toEqual([labelled, '@mergifyio queue']);
+        expect(asked()['3942']).toBeUndefined();
+      } else {
+        expect(world.writes).toEqual([labelled]);
+        expect(asked()['3942']).toBeDefined();
+        if (isStale)
+          expect(asked()['3942']).toMatchObject({
+            staleRun: refreshId,
+            stale: '2'.repeat(40),
+            refresh: Date.parse('2026-12-12T08:12:00Z'),
+          });
+        else expect(asked()['3942']).not.toHaveProperty('refresh');
+      }
+    },
+  );
+
+  test('recheckHold evaluates head ancestry for a green non-complete check result and still holds held results', () => {
+    const { world, history, run, paths } = recheck();
+    const landed = history.land(landedAt, moveCart);
+    history.world.headCommon = landed;
+    const pull = {
+      number: 3942,
+      head: readyHead,
+      base: PRODUCT.base,
+      branch: world.pull.head.ref,
+      labels: [],
+    };
+    const deps = {
+      root: paths.root,
+      run,
+      settings,
+      now: new Date(at),
+      write: true,
+      out: vi.fn(),
+    };
+    observeLandings({ ...deps, out: vi.fn() });
+    const baseCheck = {
+      runId: 48948865705,
+      attempt: 1,
+      latestRunId: 48948865706,
+      latestAttempt: 1,
+      jobs: [],
+      completeRun: false,
+      running: false,
+      since: Date.parse(world.runStarted),
+      decidedAt: Date.parse(world.runStarted),
+      link: `https://github.com/${PRODUCT.repo}/actions/runs/48948865705`,
+    };
+    expect(recheckHold(deps, pull, { ...baseCheck, result: 'held' })).toContain(
+      'asked again',
+    );
+    expect(
+      recheckHold(deps, pull, { ...baseCheck, result: 'green' }),
+    ).toBeNull();
+  });
+
+  test.each(['fresh', 'stale', 'none'] as const)(
+    'base-recheck reads past a base-only checkout job to the pull merge receipt (%s)',
+    (kind) => {
+      const { world, history, queue, asked } = recheck();
+      const configured = { ...settings, checks: ['Requested suite'] };
+      const oldBase = history.head();
+      const landed = history.land(landedAt, moveCart);
+      world.heavy = 'success';
+      queue(at, configured);
+      expect(world.writes).toEqual([labelled]);
+      const cutoff = (asked()['3942'] as { run: number }).run;
+      const refreshId = cutoff + 1;
+      history.world.jobMerges.set(9001, {
+        merge: '1'.repeat(40),
+        base: oldBase,
+        pull: 3942,
+      });
+      history.world.jobMerges.set(9101, {
+        merge: '3'.repeat(40),
+        base: oldBase,
+        pull: 3942,
+        log: `2026-12-12T08:10:00Z * [new branch] ${oldBase} -> origin/${PRODUCT.base}`,
+      });
+      history.world.jobMerges.set(9102, {
+        merge: '4'.repeat(40),
+        base: kind === 'stale' ? oldBase : landed,
+        pull: 3942,
+        ...(kind === 'none'
+          ? {
+              log: `2026-12-12T08:10:05Z * [new branch] ${landed} -> origin/${PRODUCT.base}`,
+            }
+          : {}),
+      });
+      const job = (name: string, conclusion = 'success') => ({
+        name,
+        status: 'completed',
+        conclusion,
+      });
+      world.customRuns = [
+        {
+          id: refreshId,
+          created_at: '2026-12-12T08:10:00Z',
+          conclusion: 'success',
+          jobs: [
+            {
+              ...job('Prepare base helper'),
+              id: 9101,
+              steps: [{ name: 'Run actions/checkout@v4' }],
+            },
+            {
+              ...job('Draft checks'),
+              id: 9102,
+              steps: [{ name: 'Check out PR' }],
+            },
+            job('Draft criterion coverage'),
+            job('Pre-queue checks'),
+            job('Requested suite', 'skipped'),
+          ],
+        },
+        {
+          id: cutoff - 2,
+          created_at: world.runStarted,
+          conclusion: 'success',
+          jobs: [
+            { ...job('Draft checks'), id: 9001 },
+            job('Draft criterion coverage'),
+            job('Pre-queue checks'),
+            job('Requested suite'),
+          ],
+        },
+      ];
+      queue('2026-12-12T08:12:00Z', configured);
+      if (kind === 'fresh') {
+        expect(world.writes).toEqual([labelled, '@mergifyio queue']);
+        expect(asked()['3942']).toBeUndefined();
+      } else {
+        expect(world.writes).toEqual([labelled]);
+        expect(asked()['3942']).toBeDefined();
+        if (kind === 'stale')
+          expect(asked()['3942']).toMatchObject({
+            staleRun: refreshId,
+            stale: '4'.repeat(40),
+            refresh: Date.parse('2026-12-12T08:12:00Z'),
+          });
+        else expect(asked()['3942']).not.toHaveProperty('refresh');
       }
     },
   );
